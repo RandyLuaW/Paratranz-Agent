@@ -131,6 +131,9 @@ def test_mock_app_without_state_dir_does_not_touch_cwd(tmp_path, monkeypatch):
         assert state.is_dir()
         assert tmp_path not in state.parents and state != tmp_path
     finally:
+        # 没走 lifespan（没用 TestClient）就没有 close：usage.db 还开着，
+        # Windows 上 rmtree 会因文件锁失败并留下残壳。所以先关再删。
+        app.state.ctx.close()
         shutil.rmtree(Path(app.state.ctx.state_dir), ignore_errors=True)
 
 
