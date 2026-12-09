@@ -209,7 +209,11 @@ def register(app: FastAPI, d: Deps) -> None:
 
     @app.put("/api/routing")
     def put_routing(body: dict) -> dict:
-        store.save_routing(body or {})
+        try:
+            store.save_routing(body or {})
+        except ValueError as exc:
+            # 认不出的形状要 400 说清楚，不能 500 也不能静默丢弃
+            raise HTTPException(400, str(exc)) from exc
         ctx.logs.add("更新任务路由", source="model")
         return {"ok": True, **_providers_view()}
 
