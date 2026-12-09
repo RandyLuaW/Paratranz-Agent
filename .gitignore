@@ -6,6 +6,8 @@
 .env
 config/agent.yaml
 *.local.yaml
+# 本机专用启动补丁（信任库 shim / 代理变量 / 额外 PYTHONPATH），由 *.bat call
+local-env.bat
 
 # 本地调试的中间产物
 .audit/

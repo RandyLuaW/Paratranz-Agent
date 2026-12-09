@@ -3,12 +3,11 @@ chcp 65001 >nul
 cd /d "%~dp0"
 set PYTHONIOENCODING=utf-8
 set PYTHONPATH=%~dp0src
-rem [emudhra-fix 2026-10-21] Prepend the hardened trust-store shim dir.
-rem Original PYTHONPATH (src) is preserved. Set EMUDHRA_FIX_OFF=1 to bypass.
-if not exist "C:\Agent\workspace\emudhra-cert-audit\fix\sitecustomize.py" goto emudhra_fix_done
-if defined EMUDHRA_FIX_OFF goto emudhra_fix_done
-set "PYTHONPATH=C:\Agent\workspace\emudhra-cert-audit\fix;%~dp0src"
-:emudhra_fix_done
+
+rem Machine-local hook (git-ignored). Anything specific to one machine --
+rem trust-store shims, extra PYTHONPATH entries, proxy variables -- belongs in
+rem local-env.bat next to this file, not in the repository.
+if exist "%~dp0local-env.bat" call "%~dp0local-env.bat"
 
 rem NOTE: keep every line ASCII-only. chcp 65001 + CJK comments get truncated
 rem by cmd and the tail is executed as a command.
