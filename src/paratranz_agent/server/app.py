@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -54,13 +55,29 @@ def _host_only(raw: str) -> str:
     return h
 
 
+def _resolve_state_dir(state_dir: Path | None, mock: bool) -> Path:
+    """决定状态目录。**mock 状态绝不允许落进真实状态目录**。
+
+    默认值曾经是 `cwd / ".ptz-state"`，于是测试里 `create_app(mock=True)`
+    不传 state_dir 就把假平台的样例项目（6896）写进了开发机的真实账本，
+    污染了「任务 → 词条下钻」与「最近写入」两条报表 —— 报表数字必须是事实，
+    假数据混进来就等于在骗人。所以 mock 且没显式给目录时，一律给一个
+    进程私有的临时目录（不进 cwd、不进用户状态目录）。
+    """
+    if state_dir is not None:
+        return Path(state_dir)
+    if mock:
+        return Path(tempfile.mkdtemp(prefix="ptz-mock-"))
+    return Path.cwd() / ".ptz-state"
+
+
 def create_app(
     state_dir: Path | None = None,
     mock: bool = False,
     *,
     allowed_hosts: set[str] | None = None,
 ) -> FastAPI:
-    state_dir = Path(state_dir or Path.cwd() / ".ptz-state")
+    state_dir = _resolve_state_dir(state_dir, mock)
     state_dir.mkdir(parents=True, exist_ok=True)
 
     store = SettingsStore(state_dir / "settings.json")
