@@ -190,7 +190,10 @@ class RuntimeSettings(BaseModel):
     llm_max_tokens: int = 0
     llm_timeout: float = 120.0
     llm_max_retries: int = 3
-    llm_fallback_models: str = ""
+    # 这里曾有 `llm_fallback_models`（单模型时代的「备用模型名列表」）：只被
+    # `GET /api/models` 回显，运行时没有任何消费点 —— 界面上写着能配、实际
+    # 永不生效。现在真正的回退链是 `routing.fallback`（由 `FallbackLLM` 执行），
+    # 所以字段与 property 一并删掉；老 settings.json 里的残留键在 `load()` 里剔除。
     # 这里曾经还有 llm_context_max_turns / llm_keep_recent_ratio / agent_max_steps /
     # agent_tool_timeout：四个「界面能存、代码从不读」的死配置（只被 GET /api/models
     # 回显）。死配置比没配置更坑 —— 用户以为调了参。要恢复上下文裁剪/步数上限，
@@ -228,10 +231,6 @@ class RuntimeSettings(BaseModel):
     per_run_limit: int = 200
 
     # ------------------------------------------------------------------ 查询
-    @property
-    def fallback_models(self) -> list[str]:
-        return [m.strip() for m in self.llm_fallback_models.split(",") if m.strip()]
-
     def prompt_for(self, task: str) -> str:
         """取某环节的 system prompt（含总前置）。返回空串表示用 pipeline 内置默认。"""
         base = (getattr(self.prompts, task, "") or "").strip()
@@ -336,13 +335,19 @@ class RuntimeSettings(BaseModel):
         return f"任务路由指向的模型 {ref} 已停用，请到「模型」页启用它或改选其它模型。"
 
     def chain_for(self, task: str = "") -> list[tuple[ProviderCfg, ModelCfg]]:
-        """主 + 回退链（只含启用、有 key、模型启用的）。"""
+        """主 + 回退链（只含启用、有 key、模型启用的）。
+
+        **主模型解析失败时返回空链**，绝不拿 fallback 顶替主模型：
+        「配了 A 却跑 B」和「A 跑挂了临时用 B」是两件事，后者才是回退链的语义。
+        回退链只解决运行时故障（超时/429/5xx），不掩盖配置错误。
+        """
         out: list[tuple[ProviderCfg, ModelCfg]] = []
         seen: set[str] = set()
         primary = self.resolve_for(task)
-        if primary:
-            out.append(primary)
-            seen.add(join_ref(primary[0].id, primary[1].id))
+        if primary is None:
+            return []
+        out.append(primary)
+        seen.add(join_ref(primary[0].id, primary[1].id))
         for ref in self.routing.fallback:
             got = self.resolve(ref)
             if not got:
@@ -481,6 +486,12 @@ class SettingsStore:
                 raw = os.getenv("PTZ_PROJECT_ID", "")
                 if raw.isdigit():
                     data["project_id"] = int(raw)
+
+            # 遗留键在 validate 之前剔除：`RuntimeSettings` 是 `extra="forbid"`，
+            # 字段删了但老 settings.json 里还留着它（`model_dump` 会写全部字段），
+            # 不剔除就会让「打开设置页」直接校验失败。
+            for _stale in ("llm_fallback_models",):
+                data.pop(_stale, None)
 
             data["providers"] = self._migrate_providers(data)
             self._cache = RuntimeSettings.model_validate(data)
@@ -670,17 +681,40 @@ class SettingsStore:
             return self._persist(s)
 
     def save_routing(self, payload: dict[str, Any]) -> RuntimeSettings:
+        """保存任务路由。
+
+        **三个键语义一致：不传 = 不变，显式给空 = 清空。** 原来 `default`
+        缺省时保留、而 `fallback` / `by_tool` 缺省时会被清空 —— 同一个接口两种
+        语义，脚本里「只改默认模型」一次 PUT 就顺手把回退链抹掉了。
+        `fallback` 必须是字符串数组：传 `"a::m1, b::m2"` 这种逗号串会被当成
+        逐字符的 list，链上全是幻影源（静默失效），所以直接拒绝。
+        """
         with self._lock:
             s = self.load()
+            if "fallback" in payload:
+                raw = payload["fallback"]
+                if raw is None:
+                    raw = []
+                if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
+                    raise ValueError("fallback 必须是字符串数组，例如 [\"pid::mid\"]")
+                fallback = [x for x in raw if x]
+            else:
+                fallback = list(s.routing.fallback)
+            if "by_tool" in payload:
+                raw_tool = payload["by_tool"] or {}
+                if not isinstance(raw_tool, dict):
+                    raise ValueError("by_tool 必须是对象，例如 {\"translate\": \"pid::mid\"}")
+                by_tool = {
+                    k: v for k, v in raw_tool.items()
+                    if k in MODEL_TASKS and isinstance(v, str) and v
+                }
+            else:
+                by_tool = dict(s.routing.by_tool)
             s.routing = RoutingCfg.model_validate(
                 {
                     "default": payload.get("default", s.routing.default),
-                    "fallback": [x for x in (payload.get("fallback") or []) if isinstance(x, str)],
-                    "by_tool": {
-                        k: v
-                        for k, v in (payload.get("by_tool") or {}).items()
-                        if k in MODEL_TASKS and isinstance(v, str) and v
-                    },
+                    "fallback": fallback,
+                    "by_tool": by_tool,
                 }
             )
             return self._persist(s)

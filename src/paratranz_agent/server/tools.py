@@ -16,7 +16,7 @@ from typing import Any, Callable
 from ..client import ParaTranzClient
 from ..config import AgentConfig, LLMCfg
 from ..errors import BudgetExceeded
-from ..llm import BaseLLM, UsageEvent, UnavailableLLM, build_llm
+from ..llm import BaseLLM, FallbackLLM, UsageEvent, UnavailableLLM, build_llm
 from ..pipelines import (
     GlossaryPipeline,
     PlanPipeline,
@@ -201,25 +201,42 @@ class AppContext:
         return self._store
 
     def llm_of(self, p, m) -> BaseLLM:
-        """按 (provider, model) 取实例（测试连接时用）。"""
-        if p is None or m is None or not p.api_key:
-            return UnavailableLLM()
+        """按 (provider, model) 取实例（「测试连接」用）。
+
+        参数缺失或源没有 Key 时给带原因的占位实现：这条路径的失败原因与
+        「路由没配好」不同，笼统说「尚未配置模型 API」会让人去改路由。
+        """
+        if p is None or m is None:
+            return UnavailableLLM("测试连接缺少源或模型参数，请刷新页面后重试。")
+        if not p.api_key:
+            return UnavailableLLM(f"源 {p.id} 没有填写 API Key，无法测试连接。")
         return self._build_llm(p, m)
 
     def llm_for(self, task: str = "") -> BaseLLM:
-        """按任务取模型实例。每个 provider::model 一份实例并缓存。
+        """按任务取模型实例。
 
         解析不出可用模型时返回带**具体原因**的 `UnavailableLLM`
-        （路由指向的模型被停用 / 源停用 / 目标不存在），而不是笼统的
-        「尚未配置」——那句在「配了但配坏了」的场景里会把人引去重填 Key。
+        （路由指向的模型被停用 / 源停用 / 目标不存在 / 没填 Key），而不是
+        笼统的「尚未配置」——那句在「配了但配坏了」的场景里会把人引去重填 Key。
+
+        配了 `routing.fallback` 且链上多于一项时返回 `FallbackLLM`：
+        主模型**运行时**失败才切下一个，每次切换写一条 warn 日志
+        （随任务日志一起落盘，不然就是「悄悄换了模型」）。
         """
-        got = self.settings.resolve_for(task)
-        if not got:
+        chain = self.settings.chain_for(task)
+        if not chain:
             return UnavailableLLM(self.settings.routing_problem(task))
-        p, m = got
-        if not p.api_key:
-            return UnavailableLLM(self.settings.routing_problem(task))
-        return self._build_llm(p, m)
+        items = [(join_ref(p.id, m.id), self._build_llm(p, m)) for p, m in chain]
+        if len(items) == 1:
+            return items[0][1]
+        return FallbackLLM(items, on_switch=self._on_llm_switch)
+
+    def _on_llm_switch(self, frm: str, to: str, exc: Exception) -> None:
+        self.logs.add(
+            f"模型 {frm} 调用失败（{type(exc).__name__}: {str(exc)[:120]}），已切到 {to}",
+            level="warn",
+            source="model",
+        )
 
     def _build_llm(self, p, m) -> BaseLLM:
         # 并发调用（多个 worker 同时首批）时，`_llms` 的读写必须加锁：

@@ -633,6 +633,107 @@ class UnavailableLLM(BaseLLM):
         raise LLMNotConfigured(self.message)
 
 
+class FallbackLLM(BaseLLM):
+    """按顺序尝试的模型链：**主模型运行时失败**才切下一个。
+
+    与「隐式回退」的区别（这条区别就是它存在的理由）：
+    - 主模型本身配不好（源停用 / 没 Key / 模型停用 / 目标被删）时**不进链**，
+      照旧明确报错 —— 那是「配置错了」，不是「临时故障」；
+    - 只有主模型真的跑失败（超时 / 429 / 5xx / 坏响应）才切，且**每次都上报**
+      （`on_switch`），因为「跑的是备用模型」必须出现在任务日志里。
+
+    链由 `routing.fallback` 显式配置，不是代码里猜的默认值。
+
+    用量记账不用管：每个子 `LLM` 自己的 `on_usage` 已由 `_build_llm` 挂好，
+    切到谁就记谁；`usage.model` 记的是真实出力的模型。
+    """
+
+    name = "fallback"
+
+    def __init__(
+        self,
+        items: Sequence[tuple[str, BaseLLM]],
+        on_switch: Callable[[str, str, Exception], None] | None = None,
+    ) -> None:
+        super().__init__()
+        # items = [(ref, llm)]，ref 形如 `pid::mid`，只用于日志与报表
+        self.items = [(ref, llm) for ref, llm in items if llm is not None]
+        self.on_switch = on_switch
+        self.used: list[str] = []  # 真正出过力的 ref（第一项是主模型）
+        # `name` 会被诊断输出（`ptz doctor`）打印，给链就别只写 "fallback"
+        self.name = " → ".join(ref for ref, _ in self.items) or "fallback"
+
+    def available(self) -> bool:
+        return any(llm.available() for _, llm in self.items)
+
+    def label(self) -> str:
+        """链的可读描述，例如 `a::m1 → b::m2`。"""
+        return " → ".join(ref for ref, _ in self.items)
+
+    def chat(
+        self,
+        messages: Sequence[dict],
+        *,
+        json_mode: bool = False,
+        json_schema: dict | None = None,
+        temperature: float | None = None,
+        max_tokens: float | None = None,
+    ) -> str:
+        return self._run(
+            "chat",
+            messages,
+            json_mode=json_mode,
+            json_schema=json_schema,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+    def chat_json(
+        self, messages: Sequence[dict], *, json_schema: dict | None = None, **kw: Any
+    ) -> Any:
+        return self._run("chat_json", messages, json_schema=json_schema, **kw)
+
+    def _run(self, meth: str, *args: Any, **kwargs: Any) -> Any:
+        last: Exception | None = None
+        fails: list[str] = []
+        for idx, (ref, llm) in enumerate(self.items):
+            try:
+                out = getattr(llm, meth)(*args, **kwargs)
+            except LLMNotConfigured:
+                # 配置类错误：换一个模型也救不了，直接暴露给用户
+                raise
+            except LLMError as exc:
+                last = exc
+                fails.append(f"{ref}: {type(exc).__name__}: {str(exc)[:120]}")
+                if idx + 1 < len(self.items) and self.on_switch is not None:
+                    self.on_switch(ref, self.items[idx + 1][0], exc)
+                continue
+            if ref not in self.used:
+                self.used.append(ref)
+            self._sync_warnings()
+            return out
+        self._sync_warnings()
+        if last is None:  # 空链（构造时就该被拦住，这里兜住类型）
+            raise LLMNotConfigured("回退链上没有可用模型。")
+        # 最终抛的是**最后一个**错误，但排障需要知道前面谁先挂的 ——
+        # 用 add_note 附加而不是改写文本，异常类型与消息保持原样。
+        last.add_note("回退链各段失败：" + " | ".join(fails))
+        raise last
+
+    def _sync_warnings(self) -> None:
+        """把子模型的 json 协商说明汇总到自身。
+
+        `pipeline` 用 `getattr(llm, "json_warnings", [])` 读，读的是**包装对象**
+        的属性；不汇总就会把「网关不支持 json_object」这条降级说明吞掉。
+        """
+        merged: list[str] = []
+        for _, llm in self.items:
+            for note in getattr(llm, "json_warnings", []) or []:
+                if note not in merged:
+                    merged.append(note)
+        self.json_warnings = merged
+
+
 def build_llm(cfg: LLMCfg) -> BaseLLM:
     """有 key 用真模型，没 key 返回占位实现（调用即报错）。"""
     if not cfg.api_key:
