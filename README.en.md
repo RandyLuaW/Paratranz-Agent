@@ -53,8 +53,8 @@ This is what distinguishes the tool from the platform's own client: **extraction
    └─────────────────────── writeback (replace in place by key) ◀────────────────────────────────────┘
 ```
 
-- **Extraction**: a pluggable extractor protocol — one directory maps to an `extractor.yaml` and an entry script, and outputs JSONL. Three extractors are built in (generic JSON, generic regex, and RPG Maker MV/MZ), and an agent can also read a game directory, generate an extractor, and trial-run it automatically.
-- **Writeback**: writes confirmed translations that **meet the threshold** (default: checked) back into the game files, producing a directory that runs as a localized build.
+- **Extraction**: a pluggable extractor protocol — one directory maps to an `extractor.yaml` and an entry script, and outputs JSONL. Three extractors are built in (generic JSON with declarative path rules & schema probing, generic regex, and RPG Maker MV/MZ); supports 1:1 mirrored directory export and batch upload of 5-field ParaTranz JSON arrays (preserving `context`), and an agent can read a game directory, consult active local skills, generate an extractor, and trial-run writeback compatibility automatically.
+- **Writeback**: writes confirmed translations that **meet the threshold** (default: checked) back into the game files with RFC 6901 JSON Pointer precision, pre-write placeholder parity checks, post-write syntax checks, and optional static override directory overlay (fonts/images), producing a runnable localized build.
 
 **Key design: the key is the locator.** During extraction, the relative file path and the position within that file are encoded into the key (for example `data/Actors.json::[12].name`, `Map001.json::ev3p0[45]`, `cfg/ui.txt::L123#1`). Writeback therefore never has to re-parse a game format: it returns to the original position by key and replaces the text there.
 
@@ -85,7 +85,8 @@ Translation and review modify remote data in batches, so failures need to be vis
 
 - **Dark and light themes**: follow the system or switch manually; both palettes are chosen against contrast standards
 - **Observability**: live logs over SSE, the job queue, usage and spend statistics, and data pages for strings, TM, glossary, and ledger
-- **Extension slots**: plugin, SKILL, and MCP management panes (interfaces reserved)
+- **Native OS file & folder picker**: every directory/file input in the WebUI includes a "Browse…" button that opens the native OS file manager (including Windows portable builds)
+- **Local plugin & skill dynamic linking**: auto-discovers local skill/plugin roots (following symlinks and Windows Junctions), supports zero-copy dynamic injection into Agent with on-demand loading or one-click local copy import, plus batch selection and management for SKILLs, plugins, and MCP servers
 - **Configurable prompts**: the system prompt for each of the six stages can be replaced in the UI; leaving a field empty falls back to the built-in default
 
 ---
