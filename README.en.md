@@ -124,7 +124,7 @@ Download `paratranz-agent-x.y.z-win64.zip` from
 
 **No Python installation and no online dependency install required**: the archive bundles the official Python runtime and all dependencies, about 20 MB in total.
 
-- To preview the interface first: `web.bat --mock` (a built-in fake platform that exercises all five pipelines without touching a real project)
+- To preview the interface first: `web.bat --mock` (a built-in fake platform that exercises all five pipelines without touching a real project). This mode **simulates only the ParaTranz platform, not the model**: translation and review still require a working model API
 - Data lives in `.ptz-state\` inside the extracted directory (tokens, keys, jobs, and extraction records); copying that directory is a complete backup, and moving it carries everything to another machine
 - Uninstalling means deleting that directory: nothing is written to the registry and no system service is installed
 - The package includes `快速上手.txt` (quick start), covering first-run configuration, common problems, and uninstall instructions
@@ -143,7 +143,7 @@ Python 3.11 or newer is required. Then run:
 
 ```bash
 ptz serve            # open http://127.0.0.1:8787
-ptz serve --mock     # demo mode, no token required
+ptz serve --mock     # demo mode: no token required; the model API is still required
 ```
 
 On Windows you can also double-click `web.bat` in the repository.
