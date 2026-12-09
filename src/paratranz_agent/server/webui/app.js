@@ -81,6 +81,78 @@ async function api(method, path, body) {
   return data;
 }
 
+/* ----------------------------------------------------------- 系统目录/文件选择器 */
+function browseBtnHtml(targetSelector, opts) {
+  const o = opts || {};
+  const kind = o.kind === 'file' ? 'file' : 'dir';
+  const label = o.label || (kind === 'file' ? '选择文件…' : '浏览…');
+  const title = o.title || (kind === 'file' ? '选择文件' : '选择目录');
+  const exts = o.exts || '';
+  return `<button type="button" class="btn btn-browse" data-pick-target="${esc(targetSelector)}"
+    data-pick-kind="${esc(kind)}" data-pick-title="${esc(title)}"
+    ${exts ? `data-pick-exts="${esc(exts)}"` : ''}
+    title="${esc(t(title))}">${esc(t(label))}</button>`;
+}
+
+async function pickLocalPath(inputEl, opts) {
+  const o = opts || {};
+  const kind = o.kind === 'file' ? 'file' : 'dir';
+  const btn = o.btn || null;
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t('等待选择…');
+  }
+  try {
+    const initialDir = (inputEl && inputEl.value ? String(inputEl.value).trim() : '')
+      || String(o.initialDir || '').trim();
+    const res = await api('POST', '/api/fs/pick', {
+      kind,
+      title: o.title || '',
+      initial_dir: initialDir,
+      exts: o.exts || '',
+    });
+    if (res && res.path && inputEl) {
+      inputEl.value = res.path;
+      if (typeof inputEl.dispatchEvent === 'function' && typeof Event === 'function') {
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        if (typeof inputEl.oninput === 'function') inputEl.oninput();
+        if (typeof inputEl.onchange === 'function') inputEl.onchange();
+      }
+      return res.path;
+    }
+    return '';
+  } catch (e) {
+    toast(e.message, true);
+    return '';
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+function wireBrowseButtons(scope) {
+  const root = scope || document;
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('[data-pick-target]').forEach((btn) => {
+    btn.onclick = () => {
+      const sel = btn.dataset.pickTarget;
+      const input = $(sel, root) || $(sel);
+      if (!input) return;
+      pickLocalPath(input, {
+        kind: btn.dataset.pickKind || 'dir',
+        title: btn.dataset.pickTitle || '',
+        exts: btn.dataset.pickExts || '',
+        btn,
+      });
+    };
+  });
+}
+
 /* ------------------------------------------------------------------ 视图元信息 */
 const VIEWS = {
   overview:   { group: '工作台', name: '概览' },
@@ -504,10 +576,17 @@ async function sendAgent() {
   }
 }
 
-/* Agent 回复区：把「需要人工确认的危险动作」明写出来，别静默丢弃 */
+/* Agent 回复区：把「动态调用的本机技能」与「需要人工确认的危险动作」明写出来，别静默丢弃 */
 function agentReplyHtml(res) {
   const steps = res.steps || [];
   const needs = res.needs_confirm || [];
+  const skills = res.used_skills || [];
+  const skillLine = skills.length
+    ? `<div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
+         <span class="dim" style="font-size:11.5px">${t('已按需加载本机能力：')}</span>
+         ${skills.map((s) => `<span class="tag ok" title="${esc(s.target_path || s.path || '')}">${esc(s.id)} · ${esc(s.source === 'discovered' ? t('动态链接') : t('已导入'))}</span>`).join('')}
+       </div>`
+    : '';
   const stepLine = steps.length
     ? `<div class="mono muted" style="margin-top:6px">${steps
         .map((s) => `${esc(s.tool)}(${esc(JSON.stringify(s.args || {}))})`).join(' → ')}</div>`
@@ -525,7 +604,7 @@ function agentReplyHtml(res) {
       </div>
     </div>` : '';
   return `${esc(res.reply || '')} <span class="tag">${esc(res.source || '')}</span>`
-    + stepLine + needBox;
+    + skillLine + stepLine + needBox;
 }
 
 /* ------------------------------------------------------------------ 任务 */
@@ -1808,8 +1887,11 @@ function renderSettings(main) {
       <div class="card">
         <h3 style="margin-top:0">回写</h3>
         <div class="formrow"><label class="lbl">汉化版输出目录</label>
-          <input class="field" id="s_wbout" value="${esc(s.writeback_out_dir || '')}"
-                 placeholder="留空 = 游戏目录旁的 &lt;游戏目录&gt;_cn">
+          <div class="row">
+            <input class="field" id="s_wbout" style="flex:1" value="${esc(s.writeback_out_dir || '')}"
+                   placeholder="留空 = 游戏目录旁的 &lt;游戏目录&gt;_cn">
+            ${browseBtnHtml('#s_wbout', { title: '选择汉化版输出目录' })}
+          </div>
           <div class="muted" style="font-size:11.5px;margin-top:4px">
             这里只是默认值，单次回写可以在弹窗里改，不影响此项。
           </div></div>
@@ -1831,6 +1913,7 @@ function renderSettings(main) {
 
   $('#saveSettings').onclick = saveSettings;
   $('#testSettings').onclick = testSettings;
+  wireBrowseButtons(main);
 }
 
 async function saveSettings() {
@@ -3043,8 +3126,11 @@ function agentScriptDialog(mode, ext, main) {
       <div class="modal-body">
         <div class="formrow">
           <label class="lbl">${t('游戏目录（Agent 要读这里的文件）')}</label>
-          <input class="field" id="ag_game" placeholder="例如 D:\\Games\\MyGame"
-                 value="${esc((($('#x_game') || {}).value || '').trim())}">
+          <div class="row">
+            <input class="field" id="ag_game" style="flex:1" placeholder="例如 D:\\Games\\MyGame"
+                   value="${esc((($('#x_game') || {}).value || '').trim())}">
+            ${browseBtnHtml('#ag_game', { title: '选择游戏目录' })}
+          </div>
         </div>
         <div class="formrow">
           <label class="lbl">${isGen ? t('额外要求（可选）') : t('想改进什么（可选）')}</label>
@@ -3074,15 +3160,27 @@ function agentScriptDialog(mode, ext, main) {
   const close = () => { aborted = true; el.remove(); };
   el.onclick = (ev) => { if (ev.target === el) close(); };
   $('#ag_cancel', el).onclick = close;
+  wireBrowseButtons(el);
 
   const out = $('#ag_out', el);
   const msg = $('#ag_msg', el);
 
   const renderResult = (r) => {
-    const t = r.trial || {};
-    const v = t.validate || {};
+    const tr = r.trial || {};
+    const v = tr.validate || {};
     const st = v.stats || {};
-    const sample = (t.sample || []).map((e) => `<tr>
+    const wc = tr.writeback_compat || null;
+    const wcTotal = wc ? (Number(wc.supported || 0) + Number(wc.unsupported || 0)) : 0;
+    const wcTag = wc && wcTotal > 0
+      ? (wc.unsupported
+          ? `<span class="tag w">${t('可回写')} ${wc.supported}/${wcTotal}（${wc.unsupported} ${t('条不可回写')}）</span>`
+          : `<span class="tag ok">${t('100% 可回写')}（${wc.supported}）</span>`)
+      : '';
+    const usedSkills = r.used_skills || [];
+    const skTag = usedSkills.length
+      ? `<span class="tag ok">${t('已参考本机技能')}：${esc(usedSkills.map((s) => s.id).join('、'))}</span>`
+      : '';
+    const sample = (tr.sample || []).map((e) => `<tr>
       <td class="mono" style="font-size:11px">${esc(e.key)}</td>
       <td>${esc(e.original)}</td>
       <td class="dim" style="font-size:11px">${esc(e.context || '')}</td>
@@ -3092,24 +3190,31 @@ function agentScriptDialog(mode, ext, main) {
         <div class="row" style="gap:8px;margin-bottom:8px">
           <b style="font-size:13px">结果</b>
           <span class="tag ok">${esc(r.extractor.id)}</span>
-          ${t.ok
-            ? `<span class="tag ok">提取 ${t.entries || 0} 条 · ${t.duration_ms || 0}ms</span>`
+          ${tr.ok
+            ? `<span class="tag ok">提取 ${tr.entries || 0} 条 · ${tr.duration_ms || 0}ms</span>`
             : '<span class="tag w">试跑失败</span>'}
+          ${wcTag}
+          ${skTag}
           ${st.error_count ? `<span class="tag w">${st.error_count} 错误</span>` : ''}
           ${st.warning_count ? `<span class="tag">${st.warning_count} 警告</span>` : ''}
         </div>
-        ${t.ok ? '' : `<pre class="result" style="color:var(--err)">${esc(t.error || '')}</pre>`}
+        ${tr.ok ? '' : `<pre class="result" style="color:var(--err)">${esc(tr.error || '')}</pre>`}
+        ${wc && wc.unsupported && (wc.unsupported_samples || []).length
+          ? `<div class="notice warn" style="font-size:11.5px;margin-top:6px">
+               ${t('以下 key 无法被回写引擎识别，建议让 Agent 改用 RFC 6901（/a/0/b）或行号（L行）格式：')}<br>
+               <span class="mono">${esc(wc.unsupported_samples.join(' · '))}</span>
+             </div>` : ''}
         ${sample ? `<div style="max-height:220px;overflow:auto;margin-top:6px">
           <table><thead><tr><th style="width:36%">key</th><th>原文</th>
             <th style="width:20%">上下文</th></tr></thead><tbody>${sample}</tbody></table>
-        </div>` : (t.ok ? '<div class="dim" style="font-size:12px">这次试跑没有提取到词条</div>' : '')}
-        ${t.ok && t.job_id
+        </div>` : (tr.ok ? '<div class="dim" style="font-size:12px">这次试跑没有提取到词条</div>' : '')}
+        ${tr.ok && tr.job_id
           ? `<div class="row" style="margin-top:8px">
                <button class="btn sm" id="ag_view">查看全部词条</button>
              </div>` : ''}
       </div>`;
     const vb = $('#ag_view', el);
-    if (vb) vb.onclick = () => { close(); showExtractionDetail(main, t.job_id); };
+    if (vb) vb.onclick = () => { close(); showExtractionDetail(main, tr.job_id); };
   };
 
   $('#ag_go', el).onclick = async () => {
@@ -3208,11 +3313,37 @@ async function renderExtract(main) {
     };
   });
   $('#addExtractor').onclick = () => {
-    const p = prompt('提取器目录的绝对路径（需含 extractor.yaml 与入口脚本）');
-    if (!p) return;
-    api('POST', '/api/extractors', { path: p })
-      .then(() => { toast('已导入'); renderExtract(main); })
-      .catch((e) => toast(e.message, true));
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.innerHTML = `
+      <div class="modal-box" style="width:min(580px,94vw)">
+        <div class="modal-head"><b>${t('导入提取器')}</b></div>
+        <div class="modal-body">
+          <div class="formrow">
+            <label class="lbl">${t('提取器目录（需含 extractor.yaml 与入口脚本）')}</label>
+            <div class="row">
+              <input class="field" id="imp_ext_dir" style="flex:1" placeholder="例如 D:\\Tools\\my-extractor">
+              ${browseBtnHtml('#imp_ext_dir', { title: '选择提取器目录' })}
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <div class="spacer"></div>
+          <button class="btn" id="imp_ext_cancel">${t('取消')}</button>
+          <button class="btn primary" id="imp_ext_do">${t('导入')}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(el);
+    el.onclick = (ev) => { if (ev.target === el) el.remove(); };
+    $('#imp_ext_cancel', el).onclick = () => el.remove();
+    wireBrowseButtons(el);
+    $('#imp_ext_do', el).onclick = () => {
+      const p = ($('#imp_ext_dir', el).value || '').trim();
+      if (!p) return toast(t('先填目录路径'), true);
+      api('POST', '/api/extractors', { path: p })
+        .then(() => { el.remove(); toast('已导入'); renderExtract(main); })
+        .catch((e) => toast(e.message, true));
+    };
   };
 
   if (tab === 'run' && sel) bindExtractRun(main, sel);
@@ -3253,11 +3384,21 @@ function extractRunView(list, sel) {
 }
 
 function extractForm(x) {
-  const args = (x.args || []).map((a) => `
+  const args = (x.args || []).map((a) => {
+    const isFileArg = a.name === 'rules' || /_file$/i.test(a.name || '');
+    const argId = `x_arg_${String(a.name || '').replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    const fieldHtml = isFileArg
+      ? `<div class="row">
+           <input class="field x_arg" id="${esc(argId)}" style="flex:1" data-arg="${esc(a.name)}" value="${esc(a.default || '')}">
+           ${browseBtnHtml('#' + argId, { kind: 'file', title: '选择规则文件', exts: a.name === 'rules' ? '.json' : '' })}
+         </div>`
+      : `<input class="field x_arg" data-arg="${esc(a.name)}" value="${esc(a.default || '')}">`;
+    return `
     <div class="formrow">
       <label class="lbl">${esc(L(a, 'label') || a.name)}${(L(a, 'hint')) ? `<span class="dim" style="font-weight:400"> · ${esc(L(a, 'hint'))}</span>` : ''}</label>
-      <input class="field x_arg" data-arg="${esc(a.name)}" value="${esc(a.default || '')}">
-    </div>`).join('');
+      ${fieldHtml}
+    </div>`;
+  }).join('');
 
   return `
   <div class="notice warn" style="margin-bottom:12px">
@@ -3286,6 +3427,7 @@ function extractForm(x) {
       <label class="lbl">游戏目录（绝对路径）</label>
       <div class="row">
         <input class="field" id="x_game" style="flex:1" placeholder="例如 D:\\Games\\MyGame" value="${esc(state._extractGameDir || '')}">
+        ${browseBtnHtml('#x_game', { title: '选择游戏目录' })}
         <button class="btn" id="x_analyze">分析目录</button>
       </div>
     </div>
@@ -3326,6 +3468,7 @@ function bindExtractRun(main, x) {
 
   const impBtn = $('#improveExtractor');
   if (impBtn) impBtn.onclick = () => agentScriptDialog('improve', x, main);
+  wireBrowseButtons(main);
 
   $('#x_analyze').onclick = async () => {
     const out = $('#x_analyze_out');
@@ -3335,6 +3478,35 @@ function bindExtractRun(main, x) {
       const r = await api('POST', '/api/extract/analyze', { game_dir: gameDir() });
       const ext = Object.entries(r.by_ext || {})
         .map(([k, v]) => `<span class="tag">${esc(k)} × ${v}</span>`).join(' ');
+      const jsSchema = r.json_schema || {};
+      const jsPats = jsSchema.patterns || [];
+      const schemaHtml = jsPats.length ? `
+        <details open style="margin-top:10px">
+          <summary style="font-size:12px;cursor:pointer">
+            <b>JSON 路径模式探测</b>
+            <span class="dim" style="margin-left:6px">扫描 ${jsSchema.scanned_files || 0} 个 JSON · 发现 ${jsSchema.total_patterns || jsPats.length} 种模式</span>
+          </summary>
+          <div style="max-height:240px;overflow:auto;margin-top:6px">
+            <table>
+              <thead><tr>
+                <th style="width:34%">路径模式</th>
+                <th class="num" style="width:60px">条数</th>
+                <th class="num" style="width:60px">文件</th>
+                <th style="width:86px">判定</th>
+                <th>样例</th>
+              </tr></thead>
+              <tbody>${jsPats.slice(0, 40).map((p) => `<tr>
+                <td class="mono" style="font-size:11px">${esc(p.pattern)}</td>
+                <td class="num">${p.count}</td>
+                <td class="num">${p.file_count}</td>
+                <td>${p.likely_control
+                  ? '<span class="tag w">疑似控制键</span>'
+                  : '<span class="tag ok">展示文本</span>'}</td>
+                <td class="dim" style="font-size:11px">${esc((p.samples || []).slice(0, 2).join(' / '))}</td>
+              </tr>`).join('')}</tbody>
+            </table>
+          </div>
+        </details>` : '';
       out.innerHTML = `
         <div class="card" style="margin-top:12px">
           <div class="row" style="gap:8px;margin-bottom:8px">
@@ -3345,6 +3517,7 @@ function bindExtractRun(main, x) {
           </div>
           <div class="row" style="gap:4px;margin-bottom:8px">${ext || '<span class="dim">无扩展名统计</span>'}</div>
           ${(r.markers || []).length ? `<div class="dim" style="font-size:11.5px">命中特征：${r.markers.map(esc).join(' · ')}</div>` : ''}
+          ${schemaHtml}
           <details style="margin-top:8px">
             <summary class="dim" style="font-size:11.5px;cursor:pointer">文件样例（${(r.sample || []).length}）</summary>
             <pre class="result">${esc((r.sample || []).join('\n'))}</pre>
@@ -3487,9 +3660,11 @@ async function showExtractionDetail(main, jid) {
           </div>
           <div class="row">
             <button class="btn sm" id="x_copy">复制 JSON</button>
+            <button class="btn sm" id="x_export_mirror"
+                    title="按原游戏目录 1:1 镜像导出为本地 ParaTranz 5 字段 JSON 文件树">1:1 镜像导出</button>
             <button class="btn sm" id="x_import">导入平台</button>
             <button class="btn sm" id="x_upload"
-                    title="把这份提取结果打包成 JSON 上传成平台上的一个新文件">上传为新文件</button>
+                    title="把这份提取结果上传为平台上的新文件（支持单文件或按原目录 1:1 镜像）">上传为新文件</button>
             <button class="btn sm" id="x_writeback"
                     title="把平台上已达门槛的译文按这些 key 写回游戏文件">回写译文</button>
           </div>
@@ -3535,9 +3710,74 @@ async function showExtractionDetail(main, jid) {
     const wbBtn = $('#x_writeback');
     if (wbBtn) wbBtn.onclick = () => openWritebackDialog(jid);
 
-    // 上传为新文件：与「导入平台」并列的另一条路。
-    // 区别要在界面上讲明白 —— 导入是往已有文件里逐条补 key（慢，但格式无关），
-    // 上传是新建文件让平台自己解析（快，但依赖项目格式是 JSON）。
+    const emBtn = $('#x_export_mirror');
+    if (emBtn) {
+      emBtn.onclick = () => {
+        const el = document.createElement('div');
+        el.className = 'modal';
+        el.innerHTML = `
+          <div class="modal-box" style="width:min(620px,94vw)">
+            <div class="modal-head"><b>${t('按原目录 1:1 镜像导出')}</b></div>
+            <div class="modal-body">
+              <div class="formrow"><label class="lbl">${t('导出目录路径')}</label>
+                <div class="row">
+                  <input class="field" id="em_out" style="flex:1" placeholder="${t('例如 D:\\Work\\MyGame\\02-paratranz\\convert')}">
+                  ${browseBtnHtml('#em_out', { title: '选择镜像导出目录' })}
+                </div></div>
+              <label class="switch"><input type="checkbox" id="em_clean">
+                <span>${t('导出前清理目标目录旧 .json')}</span></label>
+              <div class="notice" style="font-size:11.5px;margin-top:8px">
+                ${t('严格镜像原游戏目录层级，每个源文件独立生成一个 <原文件名>.json（标准 5 字段 ParaTranz 数组，含 context），零词条文件自动跳过。')}
+              </div>
+            </div>
+            <div id="em_preview"></div>
+            <div class="modal-foot">
+              <span class="dim" id="em_msg" style="font-size:11.5px"></span>
+              <div class="spacer"></div>
+              <button class="btn" id="em_cancel">${t('取消')}</button>
+              <button class="btn" id="em_preview_btn">${t('仅预览')}</button>
+              <button class="btn primary" id="em_do">${t('开始导出')}</button>
+            </div>
+          </div>`;
+        document.body.appendChild(el);
+        el.onclick = (ev) => { if (ev.target === el) el.remove(); };
+        $('#em_cancel', el).onclick = () => el.remove();
+        wireBrowseButtons(el);
+        const runMirror = async (dry) => {
+          const outDir = ($('#em_out', el).value || '').trim();
+          if (!outDir) return toast(t('先填导出目录路径'), true);
+          const box = $('#em_preview', el);
+          box.innerHTML = `<div class="dim" style="font-size:11.5px;margin-top:8px">${dry ? t('生成预览…') : t('导出中…')}</div>`;
+          try {
+            const r = await api('POST', `/api/extractions/${jid}/export-mirror`, {
+              out_dir: outDir,
+              clean: $('#em_clean', el).checked,
+              dry_run: dry,
+            });
+            const list = (r.files || []).slice(0, 30).map((f) =>
+              `${f.source}  -->  ${f.target}  (${f.entries})`
+            ).join('\n');
+            box.innerHTML = `
+              <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+                <div class="row" style="gap:8px;margin-bottom:6px">
+                  <b style="font-size:12.5px">${dry ? t('预览') : t('导出完成')}</b>
+                  <span class="tag ok">${r.file_count} ${t('个文件')}</span>
+                  <span class="tag">${r.total_entries} ${t('条词条')}</span>
+                  ${r.skipped_ungrouped ? `<span class="tag w">${t('未归类')} ${r.skipped_ungrouped}</span>` : ''}
+                </div>
+                <pre class="result" style="max-height:200px;overflow:auto">${esc(list || t('没有可导出的文件'))}</pre>
+              </div>`;
+            if (!dry) toast(`${t('已导出')} ${r.file_count} ${t('个文件')}`);
+          } catch (e) {
+            box.innerHTML = `<div style="color:var(--err);font-size:11.5px;margin-top:8px">${esc(e.message)}</div>`;
+          }
+        };
+        $('#em_preview_btn', el).onclick = () => runMirror(true);
+        $('#em_do', el).onclick = () => runMirror(false);
+      };
+    }
+
+    // 上传为新文件：支持「单文件合并」与「按原目录 1:1 镜像批量上传」两种布局。
     $('#x_upload').onclick = () => {
       const el = document.createElement('div');
       el.className = 'modal';
@@ -3545,14 +3785,19 @@ async function showExtractionDetail(main, jid) {
         <div class="modal-box" style="width:min(620px,94vw)">
           <div class="modal-head"><b>${t('上传为新文件')}</b></div>
           <div class="modal-body">
-            <div class="formrow"><label class="lbl">${t('文件名（须 .json 结尾）')}</label>
+            <div class="formrow"><label class="lbl">${t('上传布局')}</label>
+              <select class="field" id="up_layout">
+                <option value="mirror">${t('按原目录 1:1 镜像（推荐，保留 context）')}</option>
+                <option value="single">${t('合并为单个 JSON 文件')}</option>
+              </select></div>
+            <div class="formrow" id="up_name_row" style="display:none"><label class="lbl">${t('文件名（须 .json 结尾）')}</label>
               <input class="field" id="up_name" value="extract-${esc(jid)}.json"></div>
             <div class="formrow"><label class="lbl">${t('目标目录（可选，如 locale/）')}</label>
               <input class="field" id="up_path" placeholder="${t('留空 = 项目根目录')}"></div>
             <label class="switch"><input type="checkbox" id="up_force">
               <span>${t('强制上传（跳过校验错误）')}</span></label>
             <div class="notice" style="font-size:11.5px;margin-top:8px">
-              ${t('上传会真的改平台数据、且不可撤回。实测把 {key: original} 的 JSON 传进 twee 项目也能正确建出词条，但不同项目格式没逐一验证——务必先点「仅预览」看一眼内容。')}
+              ${t('上传会真的改平台数据、且不可撤回。1:1 镜像模式使用标准 5 字段 ParaTranz JSON 数组上传（保留上下文，已存在文件自动跳过）——务必先点「仅预览」确认。')}
             </div>
           </div>
           <div id="up_preview"></div>
@@ -3567,7 +3812,14 @@ async function showExtractionDetail(main, jid) {
       document.body.appendChild(el);
       el.onclick = (ev) => { if (ev.target === el) el.remove(); };
       $('#up_cancel', el).onclick = () => el.remove();
+      const syncLayout = () => {
+        const isSingle = $('#up_layout', el).value === 'single';
+        $('#up_name_row', el).style.display = isSingle ? '' : 'none';
+      };
+      $('#up_layout', el).onchange = syncLayout;
+      syncLayout();
       const payload = () => ({
+        layout: $('#up_layout', el).value || 'single',
         filename: $('#up_name', el).value.trim() || 'extract.json',
         path: $('#up_path', el).value.trim(),
         force: $('#up_force', el).checked,
@@ -3579,14 +3831,20 @@ async function showExtractionDetail(main, jid) {
         try {
           const r = await api('POST', `/api/extractions/${jid}/upload`,
             { ...payload(), dry_run: true });
+          const fileList = (r.files || []).length
+            ? `<pre class="result" style="max-height:130px;overflow:auto;margin-bottom:6px">${esc(
+                r.files.slice(0, 30).map((f) => `${f.full_name} (${f.count})`).join('\n')
+              )}</pre>` : '';
           box.innerHTML = `
             <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
               <div class="row" style="gap:8px;margin-bottom:6px">
                 <b style="font-size:12.5px">${t('预览')}</b>
+                ${r.file_count != null ? `<span class="tag ok">${r.file_count} ${t('个文件')}</span>` : ''}
                 <span class="tag ok">${r.count} ${t('条词条')}</span>
                 <span class="tag">${r.bytes} ${t('字节')}</span>
                 <span class="dim" style="font-size:11px">${t('不会写入平台')}</span>
               </div>
+              ${fileList}
               <pre class="result" style="max-height:200px;overflow:auto">${esc((r.preview || []).join('\n'))}</pre>
               <div class="dim" style="font-size:11px;margin-top:4px">${esc(L(r, 'note'))}</div>
             </div>`;
@@ -3774,7 +4032,7 @@ function wbReportHtml(r) {
   // 「没写进去」的条数：这些不是 0 就不能说「无错误」，否则整包镜像时
   // 几百条静默没写，界面却看着全绿。
   const notWritten = num('mismatched') + num('missing') + num('unsupported')
-    + num('skipped_no_original') + num('failed_files');
+    + num('skipped_no_original') + num('skipped_placeholder') + num('failed_files');
   const errTag = errors.length
     ? `<span class="tag w">${errors.length} 处错误</span>`
     : (notWritten
@@ -3811,8 +4069,10 @@ function wbReportHtml(r) {
         其余没写的：无原文 <b>${num('skipped_no_original')}</b>
         · 平台无此 key <b>${num('skipped_untracked')}</b>
         · 有疑问（校对打回） <b>${num('skipped_disputed')}</b>
+        · 占位符拦截 <b>${num('skipped_placeholder')}</b>
         · 格式未支持 <b>${num('unsupported')}</b>
         · 失败文件 <b>${num('failed_files')}</b>
+        ${num('special_copied') ? `· 特例文件 <b>${num('special_copied')}</b>` : ''}
         <span style="opacity:.75">（条目数 / 文件数）</span>
       </div>
       <div class="dim" style="font-size:11.5px;margin-top:2px">
@@ -3870,11 +4130,28 @@ function wbParamsHtml() {
     </div>
     <div class="formrow">
       <label class="lbl">输出目录（可空，这一次有效）</label>
-      <input class="field" id="wb_out" value="${esc(def.out)}"
-             placeholder="留空 = 游戏目录旁的 &lt;游戏目录&gt;_cn">
+      <div class="row">
+        <input class="field" id="wb_out" style="flex:1" value="${esc(def.out)}"
+               placeholder="留空 = 游戏目录旁的 &lt;游戏目录&gt;_cn">
+        ${browseBtnHtml('#wb_out', { title: '选择回写输出目录' })}
+      </div>
+    </div>
+    <div class="formrow">
+      <label class="lbl">静态特例目录（可选：字体 / 汉化图片）</label>
+      <div class="row">
+        <input class="field" id="wb_special" style="flex:1" value=""
+               placeholder="留空不合并；填写后在回写末尾按相对路径覆盖复制">
+        ${browseBtnHtml('#wb_special', { title: '选择静态特例目录' })}
+      </div>
     </div>
     <label class="switch"><input type="checkbox" id="wb_dry" checked>
       <span>仅预览（不落盘，只出报告）</span></label>
+    <div class="row" style="gap:16px;margin-top:8px">
+      <label class="switch"><input type="checkbox" id="wb_check_ph" checked>
+        <span>落盘前校验占位符一致</span></label>
+      <label class="switch"><input type="checkbox" id="wb_syntax" checked>
+        <span>回写后做语法校验</span></label>
+    </div>
     <label class="switch" style="margin-top:8px">
       <input type="checkbox" id="wb_inplace">
       <span>原地修改游戏文件（危险）</span></label>
@@ -3952,6 +4229,7 @@ function wbWire(scope, opts) {
   outDir.oninput = syncDefNote;
   syncModeHint();
   syncDefNote();
+  wireBrowseButtons(scope);
 
   function syncGo() {
     if (busy) {
@@ -4028,15 +4306,24 @@ function wbWire(scope, opts) {
     logPre.textContent = '';
     prog.style.display = '';
     try {
+      const wbBody = {
+        min_stage: Number(stage.value) || WB_DEFAULT_STAGE,
+        out_dir: (outDir.value || '').trim(),
+        mode: mode.value || WB_DEFAULT_MODE,
+        in_place: danger,
+        accept_risk: danger,          // 危险操作必须显式确认，否则后端 400
+        dry_run: !!dryRun.checked,
+      };
+      const spEl = inEl('#wb_special');
+      const spDir = spEl ? (spEl.value || '').trim() : '';
+      if (spDir) wbBody.special_dir = spDir;
+      const phEl = inEl('#wb_check_ph');
+      if (phEl && !phEl.checked) wbBody.check_placeholders = false;
+      const synEl = inEl('#wb_syntax');
+      if (synEl && !synEl.checked) wbBody.syntax_check = false;
+
       const r = await api('POST',
-        `/api/extractions/${encodeURIComponent(jid)}/writeback`, {
-          min_stage: Number(stage.value) || WB_DEFAULT_STAGE,
-          out_dir: (outDir.value || '').trim(),
-          mode: mode.value || WB_DEFAULT_MODE,
-          in_place: danger,
-          accept_risk: danger,          // 危险操作必须显式确认，否则后端 400
-          dry_run: !!dryRun.checked,
-        });
+        `/api/extractions/${encodeURIComponent(jid)}/writeback`, wbBody);
       // 契约是 {job_id}；顺手兼容 {job:{id}}，免得后端两种风格都要改
       const jobId = r.job_id || (r.job && r.job.id);
       if (!jobId) throw new Error('后端没有返回 job_id');
@@ -4364,6 +4651,71 @@ async function renderPrompts(main) {
 }
 
 /* ============================================================== 扩展 */
+async function openExtContentModal(kind, extId, onChanged) {
+  const el = document.createElement('div');
+  el.className = 'modal';
+  el.innerHTML = `
+    <div class="modal-box" style="width:min(760px,95vw)">
+      <div class="modal-head">
+        <b>${esc(extId)}</b>
+        <span class="tag">${esc(kind === 'skill' ? 'SKILL' : t('插件'))}</span>
+      </div>
+      <div class="modal-body"><div class="empty">${t('读取中…')}</div></div>
+      <div class="modal-foot">
+        <div class="spacer"></div>
+        <button class="btn" id="extDocClose">${t('关闭')}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  const close = () => el.remove();
+  el.onclick = (ev) => { if (ev.target === el) close(); };
+  $('#extDocClose', el).onclick = close;
+
+  try {
+    const r = await api('GET', `/api/extensions/${encodeURIComponent(kind)}/${encodeURIComponent(extId)}/content`);
+    const ext = r.extension || {};
+    const files = r.files || {};
+    const scripts = files.scripts || [];
+    const refs = files.references || [];
+    const body = $('.modal-body', el);
+    body.innerHTML = `
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <span class="tag ${ext.source === 'discovered' ? 'ok' : ''}">${ext.source === 'discovered' ? t('动态链接（零拷贝）') : t('已导入副本')}</span>
+        ${r.doc_file ? `<span class="tag mono">${esc(r.doc_file)}</span>` : ''}
+        ${r.truncated ? `<span class="tag w">${t('已截断预览')}</span>` : ''}
+        ${scripts.length ? `<span class="tag">${t('脚本')} ${scripts.length}</span>` : ''}
+        ${refs.length ? `<span class="tag">${t('参考')} ${refs.length}</span>` : ''}
+      </div>
+      <div class="mono dim" style="font-size:11px;word-break:break-all;margin-bottom:6px">
+        ${esc(ext.path || '')}
+        ${ext.target_path ? `<div style="margin-top:2px">→ ${esc(ext.target_path)}</div>` : ''}
+      </div>
+      ${(scripts.length || refs.length) ? `
+        <div class="dim" style="font-size:11.5px;margin-bottom:8px">
+          ${scripts.length ? `<div><b>scripts:</b> <span class="mono">${esc(scripts.join(', '))}</span></div>` : ''}
+          ${refs.length ? `<div><b>references:</b> <span class="mono">${esc(refs.join(', '))}</span></div>` : ''}
+        </div>` : ''}
+      <pre class="result" style="max-height:420px;overflow:auto;white-space:pre-wrap;margin:0">${esc(r.content || t('（无正文内容）'))}</pre>`;
+    if (ext.source === 'discovered' && !ext.imported) {
+      const foot = $('.modal-foot', el);
+      const impBtn = document.createElement('button');
+      impBtn.className = 'btn primary';
+      impBtn.textContent = t('导入为本地副本');
+      impBtn.onclick = async () => {
+        try {
+          await api('POST', '/api/extensions/install', { kind, ext_id: extId });
+          toast(t('已导入为本地副本'));
+          close();
+          if (typeof onChanged === 'function') onChanged();
+        } catch (e) { toast(e.message, true); }
+      };
+      foot.insertBefore(impBtn, $('#extDocClose', el));
+    }
+  } catch (e) {
+    $('.modal-body', el).innerHTML = `<div style="color:var(--err)">${esc(e.message)}</div>`;
+  }
+}
+
 async function renderExtensions(main) {
   const ep = renderEpoch;
   main.innerHTML = '<div class="empty">加载中…</div>';
@@ -4377,48 +4729,442 @@ async function renderExtensions(main) {
     return;
   }
   if (ep !== renderEpoch) return;   // 切页了就别再往 #main 画
-  const tab = state.extTab || 'plugin';
-  const q = (state.extQuery || '').toLowerCase();
-  const MAP = {
-    plugin: { list: d.extensions.plugins, label: '插件', hint: 'metadata.yaml 描述元信息与挂载页面' },
-    skill: { list: d.extensions.skills, label: 'SKILL', hint: 'SKILL.md 带 frontmatter（name/description），供 Agent 提示词装载' },
-    mcp: { list: d.extensions.mcp, label: 'MCP', hint: '标准 MCP 配置：command / args / env / enabled' },
+
+  const exts = d.extensions || { plugins: [], skills: [], mcp: [] };
+  const disc = d.discovered || { plugins: [], skills: [] };
+  const cfg = d.config || {
+    auto_discover: true,
+    inject_discovered_skills: true,
+    inject_discovered_plugins: true,
+    extra_skill_dirs: [],
+    extra_plugin_dirs: [],
+    scan_roots: { skills: [], plugins: [] },
   };
-  const cur = MAP[tab] || MAP.plugin;
-  const list = cur.list.filter(
-    (x) => !q || (x.name || '').toLowerCase().includes(q) || x.id.toLowerCase().includes(q));
+  const act = d.active_summary || { skills: 0, plugins: 0 };
+
+  if (!state.extTab) {
+    state.extTab = (disc.skills.length || exts.skills.length) ? 'skill' : 'plugin';
+  }
+  const tab = state.extTab;
+  const q = (state.extQuery || '').toLowerCase();
+  const matchQ = (x) => !q
+    || (x.name || '').toLowerCase().includes(q)
+    || (x.id || '').toLowerCase().includes(q)
+    || (x.desc || '').toLowerCase().includes(q);
+
+  const MAP = {
+    skill: {
+      imported: exts.skills || [],
+      discovered: disc.skills || [],
+      injectOn: !!(cfg.auto_discover && cfg.inject_discovered_skills),
+      label: 'SKILL',
+      hint: '支持零拷贝动态注入本机 SKILL（Agent 按需读取 SKILL.md），也可按需导入独立副本',
+    },
+    plugin: {
+      imported: exts.plugins || [],
+      discovered: disc.plugins || [],
+      injectOn: !!(cfg.auto_discover && cfg.inject_discovered_plugins),
+      label: '插件',
+      hint: '支持探测本机插件元信息与附带技能（metadata.yaml / plugin.json / main.py）并按需注入或导入',
+    },
+    mcp: {
+      imported: exts.mcp || [],
+      discovered: [],
+      injectOn: false,
+      label: 'MCP',
+      hint: '标准 MCP 配置：command / args / env / enabled',
+    },
+  };
+  const cur = MAP[tab] || MAP.skill;
+  const impList = cur.imported.filter(matchQ);
+  const discList = cur.discovered.filter(matchQ);
+
+  // 批量选择状态：按当前 tab 维护已选键 `kind|source|id`
+  if (!state.extSel) state.extSel = new Set();
+  const selKey = (kind, source, id) => `${kind}|${source}|${id}`;
+  const visibleItems = tab === 'mcp'
+    ? impList.map((x) => ({ kind: 'mcp', source: 'imported', id: x.id, imported: true, enabled: !!x.enabled }))
+    : [
+        ...discList
+          .filter((x) => !x.imported)
+          .map((x) => ({ kind: tab, source: 'discovered', id: x.id, imported: false, enabled: !!x.enabled })),
+        ...impList.map((x) => ({ kind: tab, source: 'imported', id: x.id, imported: true, enabled: !!x.enabled })),
+      ];
+  const validAllKeys = new Set(
+    (tab === 'mcp'
+      ? cur.imported.map((x) => selKey('mcp', 'imported', x.id))
+      : [
+          ...cur.discovered.filter((x) => !x.imported).map((x) => selKey(tab, 'discovered', x.id)),
+          ...cur.imported.map((x) => selKey(tab, 'imported', x.id)),
+        ])
+  );
+  // 清理已不存在或不属于当前 tab 的旧选择
+  Array.from(state.extSel).forEach((k) => {
+    if (!validAllKeys.has(k)) state.extSel.delete(k);
+  });
+
+  const scanSkills = (cfg.scan_roots && cfg.scan_roots.skills) || [];
+  const scanPlugins = (cfg.scan_roots && cfg.scan_roots.plugins) || [];
+  const extraSkills = cfg.extra_skill_dirs || [];
+  const extraPlugins = cfg.extra_plugin_dirs || [];
+  const rootsOpen = !!state._extRootsOpen;
+
+  const rootRow = (kind, p, isExtra) => `
+    <div class="ext-root-row">
+      <span class="tag">${kind === 'skill' ? 'SKILL' : t('插件')}</span>
+      <span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p)}">${esc(p)}</span>
+      ${isExtra
+        ? `<button class="btn sm danger" data-rm-root="${esc(kind)}|${esc(p)}">${t('移除')}</button>`
+        : `<span class="dim" style="font-size:11px">${t('标准路径')}</span>`}
+    </div>`;
+
+  const extraSkillSet = new Set(extraSkills);
+  const extraPluginSet = new Set(extraPlugins);
+  const rootRowsHtml = [
+    ...extraSkills.map((p) => rootRow('skill', p, true)),
+    ...scanSkills.filter((p) => !extraSkillSet.has(p)).map((p) => rootRow('skill', p, false)),
+    ...extraPlugins.map((p) => rootRow('plugin', p, true)),
+    ...scanPlugins.filter((p) => !extraPluginSet.has(p)).map((p) => rootRow('plugin', p, false)),
+  ].join('');
 
   main.innerHTML = `
     ${pageHead(
       '插件与技能',
-      `插件 ${d.extensions.plugins.length} · SKILL ${d.extensions.skills.length} · MCP ${d.extensions.mcp.length}`,
-      '<button class="btn primary" id="extImport">+ 导入</button>'
+      `${t('Agent 已动态注入')}：SKILL ${act.skills} · ${t('插件')} ${act.plugins} · ${t('本机探测')} ${disc.skills.length + disc.plugins.length} · ${t('已导入')} ${exts.skills.length + exts.plugins.length} · MCP ${exts.mcp.length}`,
+      `<button class="btn" id="extRefresh">${t('重新扫描')}</button>
+       <button class="btn primary" id="extImport">+ ${t('手动导入')}</button>`
     )}
+
+    <div class="card ext-ctrl">
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <b style="font-size:13px">${t('本机自动探测与动态链接注入')}</b>
+        <span class="tag ok">${t('Agent 当前可用')}：${act.skills} SKILL · ${act.plugins} ${t('插件')}</span>
+        <span class="dim" style="font-size:11.5px">
+          ${t('无需复制导入即可把本机技能/插件轻量目录注入 Agent，由 Agent 按需读取全文调用')}
+        </span>
+      </div>
+      <div class="ext-ctrl-switches">
+        <label class="switch">
+          <input type="checkbox" id="cfg_auto_disc" ${cfg.auto_discover ? 'checked' : ''}>
+          <span>${t('自动探测本机插件与技能')}</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" id="cfg_inj_skill" ${cfg.inject_discovered_skills ? 'checked' : ''} ${cfg.auto_discover ? '' : 'disabled'}>
+          <span>${t('直接动态注入本机 SKILL（不导入）')}</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" id="cfg_inj_plugin" ${cfg.inject_discovered_plugins ? 'checked' : ''} ${cfg.auto_discover ? '' : 'disabled'}>
+          <span>${t('直接动态注入本机插件（不导入）')}</span>
+        </label>
+      </div>
+      <details id="extRootsDetails" ${rootsOpen ? 'open' : ''}>
+        <summary style="font-size:12px;cursor:pointer;color:var(--muted)">
+          ${t('扫描目录管理')}（${scanSkills.length + scanPlugins.length} ${t('个已探测目录')}）
+        </summary>
+        <div class="ext-roots-list">
+          ${rootRowsHtml || `<div class="dim" style="font-size:11.5px">${t('当前未命中任何标准本机目录，可下方添加自定义目录或设置环境变量 PTZ_SKILL_DIRS / PTZ_PLUGIN_DIRS')}</div>`}
+        </div>
+        <div class="row" style="margin-top:8px">
+          <select class="field" id="extDirKind" style="width:130px">
+            <option value="skill">${t('SKILL 根目录')}</option>
+            <option value="plugin">${t('插件根目录')}</option>
+          </select>
+          <input class="field" id="extDirPath" style="flex:1"
+                 placeholder="${t('添加自定义本机扫描目录（其下子目录为各个技能或插件）')}">
+          ${browseBtnHtml('#extDirPath', { title: '选择自定义扫描根目录' })}
+          <button class="btn" id="extDirAdd">${t('添加目录')}</button>
+        </div>
+      </details>
+    </div>
+
     <div class="subtabs">
-      ${Object.entries(MAP).map(([k, v]) => `
-        <button data-etab="${k}" class="${tab === k ? 'on' : ''}">${v.label} (${v.list.length})</button>
-      `).join('')}
+      ${Object.entries(MAP).map(([k, v]) => {
+        const badge = k === 'mcp'
+          ? `${v.imported.length}`
+          : `${v.discovered.length + v.imported.length}`;
+        return `<button data-etab="${k}" class="${tab === k ? 'on' : ''}">${v.label} (${badge})</button>`;
+      }).join('')}
     </div>
 
     <div class="row" style="margin-bottom:10px">
-      <span class="dim" style="font-size:12px">${esc(cur.hint)}</span>
+      <span class="dim" style="font-size:12px">${esc(t(cur.hint))}</span>
       <div class="spacer"></div>
-      <input class="field" id="extSearch" placeholder="搜索${cur.label}…" style="width:200px"
+      <input class="field" id="extSearch" placeholder="${t('搜索名称、ID 或描述…')}" style="width:220px"
              value="${esc(state.extQuery || '')}">
     </div>
 
+    <div id="extBatchBar" class="ext-batch-bar"></div>
     <div id="extImportBox"></div>
 
-    <div class="extgrid">
-      ${list.length ? list.map((x) => extCard(x, tab)).join('')
-        : `<div class="empty">还没有${cur.label}${q ? '匹配搜索' : ''}</div>`}
-    </div>
+    ${tab !== 'mcp' ? `
+      <div class="ext-sec-head">
+        <h3>${t('本机自动探测')}（${discList.length}）</h3>
+        ${cfg.auto_discover
+          ? (cur.injectOn
+              ? `<span class="tag ok">${t('动态注入已开启：启用项自动注入 Agent')}</span>`
+              : `<span class="tag">${t('未自动注入：可按需点击「导入副本」或在上方开启直接注入')}</span>`)
+          : `<span class="tag w">${t('自动探测已关闭')}</span>`}
+        ${discList.length ? `
+          <div class="spacer"></div>
+          <button class="btn sm" data-sec-sel="discovered|all">${t('全选本区')}</button>
+          <button class="btn sm" data-sec-sel="discovered|none">${t('取消本区')}</button>` : ''}
+      </div>
+      <div class="extgrid">
+        ${discList.length
+          ? discList.map((x) => extCard(x, tab, {
+              discovered: true,
+              injectOn: cur.injectOn,
+              selected: state.extSel.has(selKey(tab, 'discovered', x.id)),
+            })).join('')
+          : `<div class="empty">${cfg.auto_discover
+              ? (q ? t('没有匹配搜索的本机探测项') : t('未在本机扫描目录发现此类扩展'))
+              : t('已关闭本机自动探测')}</div>`}
+      </div>
 
-    ${tab === 'mcp' ? mcpAddForm() : ''}
+      <div class="ext-sec-head" style="margin-top:20px">
+        <h3>${t('已导入（本地副本）')}（${impList.length}）</h3>
+        <span class="dim" style="font-size:11.5px">${t('存于 .ptz-state/，同 ID 优先于本机探测项')}</span>
+        ${impList.length ? `
+          <div class="spacer"></div>
+          <button class="btn sm" data-sec-sel="imported|all">${t('全选本区')}</button>
+          <button class="btn sm" data-sec-sel="imported|none">${t('取消本区')}</button>` : ''}
+      </div>
+      <div class="extgrid">
+        ${impList.length
+          ? impList.map((x) => extCard(x, tab, {
+              discovered: false,
+              injectOn: true,
+              selected: state.extSel.has(selKey(tab, 'imported', x.id)),
+            })).join('')
+          : `<div class="empty">${q ? t('没有匹配搜索的已导入项') : t('尚未导入本地副本（开启上方动态注入即可直接使用本机项，也可按需导入）')}</div>`}
+      </div>
+    ` : `
+      <div class="extgrid">
+        ${impList.length
+          ? impList.map((x) => extCard(x, tab, {
+              discovered: false,
+              injectOn: true,
+              selected: state.extSel.has(selKey('mcp', 'imported', x.id)),
+            })).join('')
+          : `<div class="empty">还没有${cur.label}${q ? '匹配搜索' : ''}</div>`}
+      </div>
+      ${mcpAddForm()}
+    `}
   `;
 
+  wireBrowseButtons(main);
+
+  // ---- 批量工具条（原地更新，不重绘列表、不丢滚动位置）
+  const parseSelEntries = () => {
+    const out = [];
+    state.extSel.forEach((k) => {
+      const i1 = k.indexOf('|');
+      const i2 = k.indexOf('|', i1 + 1);
+      if (i1 < 0 || i2 < 0) return;
+      const knd = k.slice(0, i1);
+      const src = k.slice(i1 + 1, i2);
+      const id = k.slice(i2 + 1);
+      if (knd === tab && id) out.push({ id, source: src });
+    });
+    return out;
+  };
+
+  const runBatch = async (action, targetItems) => {
+    if (!targetItems || !targetItems.length) return toast(t('当前没有可操作的条目'), true);
+    if (action === 'remove') {
+      const msg = isEn()
+        ? `Remove ${targetItems.length} selected ${cur.label} item(s)?`
+        : `确定批量移除选中的 ${targetItems.length} 个${cur.label}？（动态链接的本机源文件不会被删除）`;
+      if (!(await askConfirm(msg))) return;
+    }
+    try {
+      const r = await api('POST', '/api/extensions/batch', {
+        kind: tab,
+        action,
+        items: targetItems,
+      });
+      const verbMap = {
+        enable: t('已启用'),
+        disable: t('已停用'),
+        import: t('已导入副本'),
+        remove: t('已移除'),
+      };
+      const parts = [`${verbMap[action] || action} ${r.count || 0} ${t('项')}`];
+      if ((r.skipped || []).length) parts.push(`${t('跳过')} ${r.skipped.length}`);
+      if ((r.failed || []).length) parts.push(`${t('失败')} ${r.failed.length}`);
+      toast(parts.join(' · '), !r.count && (r.failed || []).length > 0);
+      if (action === 'remove' || action === 'import') state.extSel.clear();
+      renderExtensions(main);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  const syncBatchUI = () => {
+    const bar = $('#extBatchBar');
+    if (!bar) return;
+    const picked = parseSelEntries();
+    const n = picked.length;
+    const totalVis = visibleItems.length;
+    const hasDiscUnimported = tab !== 'mcp' && picked.some((it) => {
+      if (it.source !== 'discovered') return false;
+      const item = cur.discovered.find((x) => x.id === it.id);
+      return item && !item.imported;
+    });
+    const hasRemovable = tab === 'mcp'
+      ? n > 0
+      : picked.some((it) => it.source === 'imported');
+
+    bar.className = `ext-batch-bar${n ? ' has-sel' : ''}`;
+    bar.innerHTML = `
+      <span class="tag ${n ? 'ok' : ''}">${n ? `${t('已选')} ${n}` : `${t('批量管理')} · ${totalVis} ${t('项')}`}</span>
+      <button class="btn sm" id="extSelAll" ${totalVis ? '' : 'disabled'}>${t('全选当前')}</button>
+      <button class="btn sm" id="extSelInv" ${totalVis ? '' : 'disabled'}>${t('反选')}</button>
+      ${n ? `<button class="btn sm" id="extSelClear">${t('清空选择')}</button>` : ''}
+      <div class="spacer"></div>
+      ${n ? `
+        <button class="btn sm" id="extBatchEnable">${t('批量启用')} (${n})</button>
+        <button class="btn sm" id="extBatchDisable">${t('批量停用')} (${n})</button>
+        ${hasDiscUnimported ? `<button class="btn sm primary" id="extBatchImport">${t('批量导入副本')}</button>` : ''}
+        ${hasRemovable ? `<button class="btn sm danger" id="extBatchRemove">${t('批量移除')}</button>` : ''}
+      ` : `
+        <button class="btn sm" id="extAllEnable" ${totalVis ? '' : 'disabled'}>${t('全部启用')}</button>
+        <button class="btn sm" id="extAllDisable" ${totalVis ? '' : 'disabled'}>${t('全部停用')}</button>
+      `}`;
+
+    main.querySelectorAll('.ec-chk[data-sel]').forEach((chk) => {
+      const checked = state.extSel.has(chk.dataset.sel);
+      chk.checked = checked;
+      const card = chk.closest('.extcard2');
+      if (card) card.classList.toggle('selected', checked);
+    });
+
+    const bAll = $('#extSelAll');
+    if (bAll) {
+      bAll.onclick = () => {
+        visibleItems.forEach((it) => state.extSel.add(selKey(it.kind, it.source, it.id)));
+        syncBatchUI();
+      };
+    }
+    const bInv = $('#extSelInv');
+    if (bInv) {
+      bInv.onclick = () => {
+        visibleItems.forEach((it) => {
+          const k = selKey(it.kind, it.source, it.id);
+          if (state.extSel.has(k)) state.extSel.delete(k);
+          else state.extSel.add(k);
+        });
+        syncBatchUI();
+      };
+    }
+    const bClr = $('#extSelClear');
+    if (bClr) {
+      bClr.onclick = () => { state.extSel.clear(); syncBatchUI(); };
+    }
+    const bEn = $('#extBatchEnable');
+    if (bEn) bEn.onclick = () => runBatch('enable', picked);
+    const bDis = $('#extBatchDisable');
+    if (bDis) bDis.onclick = () => runBatch('disable', picked);
+    const bImp = $('#extBatchImport');
+    if (bImp) {
+      bImp.onclick = () => runBatch(
+        'import',
+        picked.filter((it) => it.source === 'discovered')
+      );
+    }
+    const bRm = $('#extBatchRemove');
+    if (bRm) {
+      bRm.onclick = () => runBatch(
+        'remove',
+        tab === 'mcp' ? picked : picked.filter((it) => it.source === 'imported')
+      );
+    }
+    const bAllEn = $('#extAllEnable');
+    if (bAllEn) {
+      bAllEn.onclick = () => runBatch(
+        'enable',
+        visibleItems.map((it) => ({ id: it.id, source: it.source }))
+      );
+    }
+    const bAllDis = $('#extAllDisable');
+    if (bAllDis) {
+      bAllDis.onclick = () => runBatch(
+        'disable',
+        visibleItems.map((it) => ({ id: it.id, source: it.source }))
+      );
+    }
+  };
+
+  syncBatchUI();
+
+  main.querySelectorAll('.ec-chk[data-sel]').forEach((chk) => {
+    chk.onchange = () => {
+      if (chk.checked) state.extSel.add(chk.dataset.sel);
+      else state.extSel.delete(chk.dataset.sel);
+      syncBatchUI();
+    };
+  });
+  main.querySelectorAll('[data-sec-sel]').forEach((b) => {
+    b.onclick = () => {
+      const [sec, mode] = b.dataset.secSel.split('|');
+      const rows = sec === 'discovered' ? discList.filter((x) => !x.imported) : impList;
+      rows.forEach((x) => {
+        const k = selKey(tab, sec, x.id);
+        if (mode === 'all') state.extSel.add(k);
+        else state.extSel.delete(k);
+      });
+      syncBatchUI();
+    };
+  });
+
+  const detailsEl = $('#extRootsDetails');
+  if (detailsEl) detailsEl.ontoggle = () => { state._extRootsOpen = detailsEl.open; };
+
+  const saveCfg = async (patch) => {
+    try {
+      await api('PUT', '/api/extensions/config', patch);
+      renderExtensions(main);
+    } catch (e) { toast(e.message, true); }
+  };
+  const cAuto = $('#cfg_auto_disc');
+  const cSkill = $('#cfg_inj_skill');
+  const cPlugin = $('#cfg_inj_plugin');
+  if (cAuto) cAuto.onchange = () => saveCfg({ auto_discover: cAuto.checked });
+  if (cSkill) cSkill.onchange = () => saveCfg({ inject_discovered_skills: cSkill.checked });
+  if (cPlugin) cPlugin.onchange = () => saveCfg({ inject_discovered_plugins: cPlugin.checked });
+
+  const addDirBtn = $('#extDirAdd');
+  if (addDirBtn) {
+    addDirBtn.onclick = () => {
+      const k = $('#extDirKind').value;
+      const p = ($('#extDirPath').value || '').trim();
+      if (!p) return toast(t('先填目录路径'), true);
+      state._extRootsOpen = true;
+      const key = k === 'plugin' ? 'extra_plugin_dirs' : 'extra_skill_dirs';
+      const next = [...(k === 'plugin' ? extraPlugins : extraSkills)];
+      if (!next.includes(p)) next.push(p);
+      saveCfg({ [key]: next });
+    };
+  }
+  main.querySelectorAll('[data-rm-root]').forEach((b) => {
+    b.onclick = () => {
+      const sep = b.dataset.rmRoot.indexOf('|');
+      const k = b.dataset.rmRoot.slice(0, sep);
+      const p = b.dataset.rmRoot.slice(sep + 1);
+      state._extRootsOpen = true;
+      const key = k === 'plugin' ? 'extra_plugin_dirs' : 'extra_skill_dirs';
+      const next = (k === 'plugin' ? extraPlugins : extraSkills).filter((x) => x !== p);
+      saveCfg({ [key]: next });
+    };
+  });
+
+  $('#extRefresh').onclick = () => renderExtensions(main);
+
   main.querySelectorAll('[data-etab]').forEach((b) => {
-    b.onclick = () => { state.extTab = b.dataset.etab; state.extQuery = ''; renderExtensions(main); };
+    b.onclick = () => {
+      state.extTab = b.dataset.etab;
+      state.extQuery = '';
+      if (state.extSel) state.extSel.clear();
+      renderExtensions(main);
+    };
   });
   const search = $('#extSearch');
   search.oninput = () => {
@@ -4433,11 +5179,12 @@ async function renderExtensions(main) {
       <div class="card" style="margin-bottom:12px">
         <div class="row">
           <select class="field" id="x_kind" style="width:130px">
-            <option value="plugin" ${tab === 'plugin' ? 'selected' : ''}>插件</option>
             <option value="skill" ${tab === 'skill' ? 'selected' : ''}>SKILL</option>
+            <option value="plugin" ${tab === 'plugin' ? 'selected' : ''}>插件</option>
           </select>
           <input class="field" id="x_path" style="flex:1"
-                 placeholder="本地目录绝对路径（插件需 metadata.yaml 或 main.py；SKILL 需 SKILL.md）">
+                 placeholder="本地目录绝对路径（插件需 metadata.yaml / plugin.json / main.py；SKILL 需 SKILL.md）">
+          ${browseBtnHtml('#x_path', { title: '选择扩展目录' })}
           <button class="btn primary" id="x_do">导入</button>
           <button class="btn" id="x_cancel">取消</button>
         </div>
@@ -4446,6 +5193,7 @@ async function renderExtensions(main) {
           <code>.ptz-state/skills/&lt;id&gt;/SKILL.md</code> · <code>.ptz-state/mcp.json</code>
         </div>
       </div>`;
+    wireBrowseButtons(box);
     $('#x_cancel').onclick = () => { box.innerHTML = ''; };
     $('#x_do').onclick = async () => {
       const kind = $('#x_kind').value;
@@ -4461,10 +5209,26 @@ async function renderExtensions(main) {
 
   main.querySelectorAll('[data-toggle]').forEach((b) => {
     b.onclick = async () => {
-      const [kind, id, enabled] = b.dataset.toggle.split('|');
+      const [kind, id, enabled, source] = b.dataset.toggle.split('|');
       try {
         await api('POST', `/api/extensions/${kind}/${encodeURIComponent(id)}/toggle`,
-          { enabled: enabled === '1' });
+          { enabled: enabled === '1', source: source || '' });
+        renderExtensions(main);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  main.querySelectorAll('[data-ext-view]').forEach((b) => {
+    b.onclick = () => {
+      const [kind, id] = b.dataset.extView.split('|');
+      openExtContentModal(kind, id, () => renderExtensions(main));
+    };
+  });
+  main.querySelectorAll('[data-ext-import]').forEach((b) => {
+    b.onclick = async () => {
+      const [kind, id] = b.dataset.extImport.split('|');
+      try {
+        const r = await api('POST', '/api/extensions/install', { kind, ext_id: id });
+        toast(`已导入 ${r.extension.name || r.extension.id}`);
         renderExtensions(main);
       } catch (e) { toast(e.message, true); }
     };
@@ -4497,39 +5261,81 @@ async function renderExtensions(main) {
   }
 }
 
-function extCard(x, kind) {
+function extCard(x, kind, opts) {
+  const o = opts || {};
+  const isDisc = !!o.discovered;
+  const isSel = !!o.selected;
+  const injectOn = o.injectOn !== false;
+  const srcKey = isDisc ? 'discovered' : 'imported';
+  const selVal = `${kind}|${srcKey}|${x.id}`;
   const initial = (x.name || x.id).slice(0, 1).toUpperCase();
   const kindLabel = { plugin: '插件', skill: 'SKILL', mcp: 'MCP' }[kind] || kind;
+
+  let statusTag;
+  if (isDisc && x.imported) {
+    statusTag = `<span class="tag ok">${t('已导入副本')}</span>`;
+  } else if (isDisc && x.enabled && injectOn) {
+    statusTag = `<span class="tag ok">${t('动态注入中')}</span>`;
+  } else if (isDisc && x.enabled) {
+    statusTag = `<span class="tag">${t('仅探测')}</span>`;
+  } else if (x.enabled) {
+    statusTag = '<span class="tag ok">已启用</span>';
+  } else {
+    statusTag = '<span class="tag w">已停用</span>';
+  }
+
+  const toggleHtml = (isDisc && x.imported)
+    ? `<span class="dim" style="font-size:11px" title="${t('已导入本地副本，请到下方已导入区启停')}">${t('副本接管')}</span>`
+    : `<label class="switch" title="${t('启用/停用')}">
+         <input type="checkbox" data-toggle="${esc(kind)}|${esc(x.id)}|${x.enabled ? 0 : 1}|${srcKey}"
+                ${x.enabled ? 'checked' : ''}>
+       </label>`;
+
+  const pathTip = x.target_path ? `${x.path}\n→ ${x.target_path}` : (x.path || x.id);
+  const footBtns = kind === 'mcp'
+    ? `<button class="btn sm danger" data-del="${esc(kind)}|${esc(x.id)}">移除</button>`
+    : (isDisc
+        ? `<button class="btn sm" data-ext-view="${esc(kind)}|${esc(x.id)}">${t('查看')}</button>
+           ${x.imported
+             ? ''
+             : `<button class="btn sm primary" data-ext-import="${esc(kind)}|${esc(x.id)}">${t('导入副本')}</button>`}`
+        : `<button class="btn sm" data-ext-view="${esc(kind)}|${esc(x.id)}">${t('查看')}</button>
+           <button class="btn sm danger" data-del="${esc(kind)}|${esc(x.id)}">移除</button>`);
+
+  const chkHtml = (isDisc && x.imported)
+    ? `<input type="checkbox" class="ec-chk" disabled title="${t('已导入本地副本，请到下方已导入区勾选')}">`
+    : `<input type="checkbox" class="ec-chk" data-sel="${esc(selVal)}" ${isSel ? 'checked' : ''}
+              title="${t('勾选以参与批量操作')}">`;
+
   return `
-  <div class="extcard2">
+  <div class="extcard2${isSel ? ' selected' : ''}">
     <div class="ec-top">
+      ${chkHtml}
       <div class="ec-icon">${esc(initial)}</div>
       <div class="ec-head">
         <div class="ec-title">
           <b>${esc(L(x, 'name') || x.id)}</b>
           ${x.version ? `<span class="dim">${esc(x.version)}</span>` : ''}
-          ${x.enabled
-            ? '<span class="tag ok">已启用</span>'
-            : '<span class="tag w">已停用</span>'}
+          ${statusTag}
         </div>
         <div class="ec-meta">
           <span class="tag">${esc(kindLabel)}</span>
+          ${isDisc ? `<span class="tag">${t('动态链接')}</span>` : ''}
+          ${x.target_path ? `<span class="tag" title="${esc(x.target_path)}">${t('符号链接')}</span>` : ''}
+          ${x.has_scripts ? `<span class="tag">${t('含脚本')}</span>` : ''}
           ${x.author ? `<span class="dim" style="font-size:11px">${esc(x.author)}</span>` : ''}
           ${x.runtime === 'pending' ? '<span class="tag w">运行引擎待接入</span>' : ''}
         </div>
       </div>
-      <label class="switch" title="启用/停用">
-        <input type="checkbox" data-toggle="${esc(kind)}|${esc(x.id)}|${x.enabled ? 0 : 1}"
-               ${x.enabled ? 'checked' : ''}>
-      </label>
+      ${toggleHtml}
     </div>
-    <div class="ec-desc">${esc(L(x, 'desc') || t('（无描述）'))}</div>
+    <div class="ec-desc" title="${esc(L(x, 'desc') || '')}">${esc(L(x, 'desc') || t('（无描述）'))}</div>
     <div class="ec-foot">
-      <span class="mono dim" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+      <span class="mono dim" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(pathTip)}">
         ${esc(x.path || x.id)}
       </span>
       <div class="spacer"></div>
-      <button class="btn sm danger" data-del="${esc(kind)}|${esc(x.id)}">移除</button>
+      ${footBtns}
     </div>
   </div>`;
 }

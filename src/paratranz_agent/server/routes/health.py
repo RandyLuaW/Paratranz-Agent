@@ -6,7 +6,7 @@ import asyncio
 import json
 import queue
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from ..deps import Deps
@@ -57,6 +57,33 @@ def register(app: FastAPI, d: Deps) -> None:
 
         acknowledge(d.ctx.state_dir)
         return {"ok": True, **payload(d.ctx.state_dir)}
+
+    @app.post("/api/fs/pick")
+    def pick_local_path(body: dict | None = None) -> dict:
+        """拉起本机系统原生文件管理器，让用户可视化选择目录或文件。"""
+        from ..fs_picker import (
+            PickerBusyError,
+            PickerError,
+            PickerUnsupportedError,
+            pick_path,
+        )
+
+        data = body or {}
+        kind = str(data.get("kind") or "dir").strip().lower()
+        title = str(data.get("title") or "")
+        initial_dir = str(data.get("initial_dir") or "")
+        exts = str(data.get("exts") or "")
+        try:
+            res = pick_path(kind=kind, title=title, initial_dir=initial_dir, exts=exts)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except PickerBusyError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except PickerUnsupportedError as exc:
+            raise HTTPException(501, str(exc)) from exc
+        except PickerError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        return {"ok": True, **res}
 
     @app.get("/api/events")
     async def events(request: Request) -> StreamingResponse:

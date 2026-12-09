@@ -27,7 +27,11 @@ def register(app: FastAPI, d: Deps) -> None:
     def agent(body: AgentRequest) -> dict:
         llm = ctx.llm_for("agent")
         plan = plan_actions(
-            body.text, TOOL_SPECS, llm, system_prompt=store.load().prompt_for("agent")
+            body.text,
+            TOOL_SPECS,
+            llm,
+            system_prompt=store.load().prompt_for("agent"),
+            extensions=ctx.extensions,
         )
         job_ids: list[str] = []
         skipped: list[dict] = []

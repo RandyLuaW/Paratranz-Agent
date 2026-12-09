@@ -858,3 +858,75 @@ tr.filepanel > td {
 .fp-table .st-tr-text { white-space: pre-wrap; line-height: 1.45; }
 /* 没有 AI 状态时不要留一个空标签的位置 */
 .tag.st-live:empty { display: none; }
+
+/* ---------- 目录/文件浏览按钮与本机扩展分区 ---------- */
+.btn-browse {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.ext-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 8px;
+  flex-wrap: wrap;
+}
+.ext-sec-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+}
+.ext-ctrl {
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ext-ctrl-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  align-items: center;
+}
+.ext-roots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ext-root-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.ext-batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.ext-batch-bar.has-sel {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.extcard2.selected {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.ec-chk {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 3px 0 0;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
