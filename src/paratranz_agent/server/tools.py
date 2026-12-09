@@ -207,13 +207,18 @@ class AppContext:
         return self._build_llm(p, m)
 
     def llm_for(self, task: str = "") -> BaseLLM:
-        """按任务取模型实例。每个 provider::model 一份实例并缓存。"""
+        """按任务取模型实例。每个 provider::model 一份实例并缓存。
+
+        解析不出可用模型时返回带**具体原因**的 `UnavailableLLM`
+        （路由指向的模型被停用 / 源停用 / 目标不存在），而不是笼统的
+        「尚未配置」——那句在「配了但配坏了」的场景里会把人引去重填 Key。
+        """
         got = self.settings.resolve_for(task)
         if not got:
-            return UnavailableLLM()
+            return UnavailableLLM(self.settings.routing_problem(task))
         p, m = got
         if not p.api_key:
-            return UnavailableLLM()
+            return UnavailableLLM(self.settings.routing_problem(task))
         return self._build_llm(p, m)
 
     def _build_llm(self, p, m) -> BaseLLM:

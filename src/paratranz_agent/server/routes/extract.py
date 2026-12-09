@@ -118,7 +118,7 @@ def register(app: FastAPI, d: Deps) -> None:
             raise HTTPException(400, str(exc)) from exc
         s = store.load()
         if s.resolve_for("extractor") is None:
-            raise HTTPException(400, "需要先在「模型」页配置一个可用的模型")
+            raise HTTPException(400, s.routing_problem("extractor"))
         job = runner.submit(
             "extractor_generate",
             {"game_dir": game_dir, "hint": str(body.get("hint") or "")[:500],
@@ -148,8 +148,9 @@ def register(app: FastAPI, d: Deps) -> None:
             game_dir = str(check_game_dir(game_dir))
         except ExtractionError as exc:
             raise HTTPException(400, str(exc)) from exc
-        if store.load().resolve_for("extractor") is None:
-            raise HTTPException(400, "需要先在「模型」页配置一个可用的模型")
+        _s = store.load()
+        if _s.resolve_for("extractor") is None:
+            raise HTTPException(400, _s.routing_problem("extractor"))
         job = runner.submit(
             "extractor_improve",
             {"extractor_id": eid, "game_dir": game_dir,

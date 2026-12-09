@@ -266,13 +266,74 @@ class RuntimeSettings(BaseModel):
                     return p, ms[0]
         return None
 
-    def resolve_for(self, task: str = "") -> tuple[ProviderCfg, ModelCfg] | None:
-        """按任务取 (provider, model)。三级回退：任务映射 → 默认 → 第一个可用的。"""
+    def resolve_reason(
+        self, task: str = ""
+    ) -> tuple[tuple[ProviderCfg, ModelCfg] | None, str]:
+        """按任务解析模型，同时回答「为什么是这个」。**唯一的解析实现**。
+
+        `resolve_for()` 只是取第一项。
+
+        只有一种情况允许自动挑：路由里一个 ref 都没配（`by_tool` 与
+        `default` 皆空）——那是「没指定」，取第一个可用源不算偷偷换模型；
+        原因码记 `auto`，界面照实写出来。
+
+        只要配了具体 ref 就必须严格照着走：目标被删、源停用、没填 Key、
+        模型停用，一律返回 `None` 并给出原因码，由调用方**明确报错**。
+        原来的实现遇到不可用的配置直接静默退回 `_first_usable()`，后果是
+        「任务路由」页显示 opus、实际跑的是 deepseek-flash、`usage.db` 记的
+        也是 flash —— 属于「看起来成功其实不是」，与产品底线冲突。
+
+        原因码：`ok` / `auto` / `none` / `missing` / `provider_off` /
+        `no_key` / `model_off`。
+        """
         ref = self.routing.by_tool.get(task) or self.routing.default
-        got = self.resolve(ref) if ref else None
-        if got and got[0].enabled and got[0].api_key and got[1].enabled:
-            return got
-        return self._first_usable()
+        if not ref:
+            got = self._first_usable()
+            return got, ("auto" if got else "none")
+        pid, mid = split_ref(ref)
+        p = self.provider(pid)
+        if p is None:
+            return None, "missing"
+        if not p.enabled:
+            return None, "provider_off"
+        if not p.api_key:
+            return None, "no_key"
+        if mid:
+            m = p.model_by_id(mid)
+            if m is None:
+                return None, "missing"
+            if not m.enabled:
+                return None, "model_off"
+            return (p, m), "ok"
+        ms = p.usable_models
+        if not ms:
+            return None, "model_off"
+        return (p, ms[0]), "ok"
+
+    def resolve_for(self, task: str = "") -> tuple[ProviderCfg, ModelCfg] | None:
+        """按任务取 (provider, model)。解析不出可用模型时返回 `None`。
+
+        语义就是「配置能不能用」，不再有第四个隐式兜底 —— 兜底会把
+        「配置坏了」伪装成「正常运行」。要回退请显式配 `routing.fallback`。
+        """
+        return self.resolve_reason(task)[0]
+
+    def routing_problem(self, task: str = "") -> str:
+        """配置无效时给用户看的一句话；有效时返回空串。"""
+        got, note = self.resolve_reason(task)
+        if got:
+            return ""
+        ref = self.routing.by_tool.get(task) or self.routing.default
+        pid, _ = split_ref(ref)
+        if note == "none":
+            return "尚未配置模型 API。请到「模型」页添加一个源并填写 API Key。"
+        if note == "missing":
+            return f"任务路由指向的模型 {ref} 不存在（源或模型已被删除），请到「模型」页改选。"
+        if note == "provider_off":
+            return f"任务路由用的源 {pid} 已停用，请到「模型」页启用它或把路由改到其它源。"
+        if note == "no_key":
+            return f"任务路由用的源 {pid} 没有填写 API Key，请到「模型」页补上。"
+        return f"任务路由指向的模型 {ref} 已停用，请到「模型」页启用它或改选其它模型。"
 
     def chain_for(self, task: str = "") -> list[tuple[ProviderCfg, ModelCfg]]:
         """主 + 回退链（只含启用、有 key、模型启用的）。"""
@@ -310,9 +371,15 @@ class RuntimeSettings(BaseModel):
         ]
         d["prompts"] = self.prompts.model_dump()
         d["effective"] = {}
+        d["effective_note"] = {}
+        d["configured"] = {}
         for t in MODEL_TASKS:
-            got = self.resolve_for(t)
+            got, note = self.resolve_reason(t)
             d["effective"][t] = join_ref(got[0].id, got[1].id) if got else ""
+            # 原因码给界面用：`auto`（没配路由，自动挑了第一个）与其余
+            # 非 `ok` 的码都要显式标出来，否则用户以为「配置生效了」。
+            d["effective_note"][t] = note
+            d["configured"][t] = self.routing.by_tool.get(t) or self.routing.default or ""
         return d
 
     def to_agent_config(
@@ -334,9 +401,14 @@ class RuntimeSettings(BaseModel):
         新增字段就在这里加一行，别处不再有自己的配置实现。
 
         `AgentConfig.resolve()` 会叠加环境变量覆盖（CLI 沿用 yaml + env 的行为）。
+
+        旧单模型字段（`llm_base_url` / `llm_model` / `llm_key`）**只在一个源
+        都没配的历史配置里兜底**。配了源却解析不出可用模型时不许退回它们：
+        那会让报表/日志显示一个根本不会被调用的模型名，属于数字不是事实。
         """
         got = resolved or self.resolve_for("")
         p, m = got if got else (None, None)
+        legacy = not self.providers
         cfg = AgentConfig.model_validate(
             {
                 "project": {"id": self.project_id, "name": "", "style": self.style},
@@ -346,9 +418,9 @@ class RuntimeSettings(BaseModel):
                     "rate_limit_per_min": self.rate_limit_per_min,
                 },
                 "llm": {
-                    "base_url": p.base_url if p else self.llm_base_url,
-                    "model": m.id if m else self.llm_model,
-                    "api_key": p.api_key if p else self.llm_key,
+                    "base_url": p.base_url if p else (self.llm_base_url if legacy else ""),
+                    "model": m.id if m else (self.llm_model if legacy else ""),
+                    "api_key": p.api_key if p else (self.llm_key if legacy else ""),
                     "concurrency": p.concurrency if p else self.llm_concurrency,
                     "batch_size": self.batch_size,
                     "temperature": (
@@ -542,11 +614,13 @@ class SettingsStore:
             }
             s.routing.fallback = [x for x in s.routing.fallback if split_ref(x)[0] != pid]
             if split_ref(s.routing.default)[0] == pid:
+                # 删源后重挑默认：**必须带 Key**。只看 enabled + 有模型会把默认
+                # 指向一个没填 Key 的源，配置看起来正常、跑起来必然报错。
                 first = next(
                     (
                         join_ref(p.id, p.usable_models[0].id)
                         for p in s.providers
-                        if p.enabled and p.usable_models
+                        if p.enabled and p.api_key and p.usable_models
                     ),
                     "",
                 )

@@ -761,8 +761,11 @@ def main() -> int:
         j0 = c.post("/api/jobs", json={"tool": "translate", "args": {}}).json()["job"]
         d0 = wait_job(c, j0["id"])
         check("未配 API 时任务失败", d0["status"] == "failed", d0["status"])
+        # 文案要么是「尚未配置模型 API」（一个源都没有），要么点名某个源
+        # 「没有填写 API Key」（路由已存在但空壳）。两种都必须指向去哪儿配。
+        _e0 = d0.get("error") or ""
         check("错误信息指引去配置",
-              "尚未配置模型 API" in (d0.get("error") or ""), (d0.get("error") or "")[:70])
+              ("尚未配置模型 API" in _e0) or ("API Key" in _e0), _e0[:70])
 
         # 配好假 LLM 端点（通过 provider），后面才能测真实流程
         c.post("/api/providers", json={
@@ -772,6 +775,9 @@ def main() -> int:
             "api_key": "sk-test-0123456789abcdefghij",
         })
         c.post("/api/providers/smoke-strong/models", json={"id": "gpt-4o"})
+        # 显式把默认路由指到这个源。产品已经不再「路由指向没 Key 的源时偷偷
+        # 换用别的源」，所以脚本必须自己把路由配好（原来靠隐式回退才跑通）。
+        c.put("/api/routing", json={"default": "smoke-strong::gpt-4o"})
         h2 = c.get("/api/health").json()
         check("配置后 health 标记就绪", h2["llm"] is True, str(h2["llm"]))
         probe = httpx.post(
@@ -901,6 +907,13 @@ def main() -> int:
         check("删除源", c.delete("/api/providers/smoke-agg").status_code == 200)
         check("删除后路由清理",
               "smoke-agg" not in json.dumps(c.get("/api/providers").json()["effective"]))
+        # 删源后 default 必须重挑到「有 Key 且有模型」的源。曾经只判 enabled +
+        # 有模型，于是默认落在自动迁移来的 default 源（外壳，没有 Key）上：
+        # 界面看着有配置，一跑就报错。剩下唯一带 Key 的源是 smoke-strong；
+        # 用 extractor 看，因为它没有 by_tool 映射、只能走 default。
+        eff2 = c.get("/api/providers").json()["effective"]
+        check("删源后默认落到有 Key 的源",
+              eff2.get("extractor") == "smoke-strong::gpt-4o", str(eff2))
 
         print("\n== 提示词 ==")
         d = c.get("/api/prompts").json()

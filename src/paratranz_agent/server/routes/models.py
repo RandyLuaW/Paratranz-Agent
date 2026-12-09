@@ -5,7 +5,6 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException
 
 from ..deps import Deps
-from ..settings import MODEL_TASKS, TASK_LABELS, TASK_LABELS_EN, join_ref
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -16,20 +15,13 @@ def register(app: FastAPI, d: Deps) -> None:
     )
 
     def _providers_view() -> dict:
-        s = store.load()
-        out = {
-            "providers": [p.masked() for p in s.providers],
-            "routing": s.routing.as_dict(),
-            "tasks": [
-                {"id": t, "label": TASK_LABELS[t], "label_en": TASK_LABELS_EN.get(t, "")}
-                for t in MODEL_TASKS
-            ],
-            "effective": {},
-        }
-        for t in MODEL_TASKS:
-            got = s.resolve_for(t)
-            out["effective"][t] = join_ref(got[0].id, got[1].id) if got else ""
-        return out
+        """模型页视图。
+
+        直接复用 `RuntimeSettings.masked()`：这里曾经自己拼一份
+        providers/routing/tasks/effective，于是「有效模型」有两处算法，
+        加原因码时必然漏一处。视图只有一个来源。
+        """
+        return store.load().masked()
 
     @app.get("/api/providers")
     def list_providers() -> dict:
@@ -218,15 +210,21 @@ def register(app: FastAPI, d: Deps) -> None:
 
     @app.get("/api/models")
     def get_models() -> dict:
-        """兼容视图：默认模型的扁平字段 + providers 列表。"""
+        """兼容视图：默认模型的扁平字段 + providers 列表。
+
+        旧单模型字段只在**一个源都没配**时回显。配了源却解析不出可用模型
+        （路由指向停用模型 / 目标被删 / 没有 Key）时必须如实返回空，
+        否则界面会显示一个根本不会被调用的模型名，并且 `has_key` 还是 true。
+        """
         s = store.load()
         got = s.resolve_for("")
         p, m = got if got else (None, None)
+        legacy = not s.providers
         return {
             "models": {
-                "base_url": p.base_url if p else s.llm_base_url,
-                "model": m.id if m else s.llm_model,
-                "has_key": bool(p.api_key) if p else bool(s.llm_key),
+                "base_url": p.base_url if p else (s.llm_base_url if legacy else ""),
+                "model": m.id if m else (s.llm_model if legacy else ""),
+                "has_key": bool(p.api_key) if p else bool(s.llm_key if legacy else ""),
                 "concurrency": p.concurrency if p else s.llm_concurrency,
                 "temperature": (m.temperature if m and m.temperature is not None
                                 else s.llm_temperature),

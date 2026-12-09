@@ -597,13 +597,23 @@ class LLMNotConfigured(LLMError):
 
 
 class UnavailableLLM(BaseLLM):
-    """占位实现：没有 API Key 时用它，任何调用都明确报错。
+    """占位实现：没有可用的 provider/model 时用它，任何调用都明确报错。
 
     刻意不提供「无 key 也能跑」的降级——那种产出没有意义，
     还会让人误以为翻译在正常工作。
+
+    `message` 允许调用方给出**具体原因**（路由指向的模型被停用、源停用、
+    目标不存在）。默认文案只说「尚未配置」，那在「配了但配坏了」的场景里
+    是假话：用户会去重填一遍本来就在的 Key。
     """
 
     name = "unavailable"
+
+    DEFAULT_MESSAGE = "尚未配置模型 API。请到「模型」页填写 API 地址、模型名与 API Key 后再执行任务。"
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__()
+        self.message = message or self.DEFAULT_MESSAGE
 
     def available(self) -> bool:
         return False
@@ -617,14 +627,10 @@ class UnavailableLLM(BaseLLM):
         temperature=None,
         max_tokens=None,
     ) -> str:
-        raise LLMNotConfigured(
-            "尚未配置模型 API。请到「模型」页填写 API 地址、模型名与 API Key 后再执行任务。"
-        )
+        raise LLMNotConfigured(self.message)
 
     def chat_json(self, messages, **kw):
-        raise LLMNotConfigured(
-            "尚未配置模型 API。请到「模型」页填写 API 地址、模型名与 API Key 后再执行任务。"
-        )
+        raise LLMNotConfigured(self.message)
 
 
 def build_llm(cfg: LLMCfg) -> BaseLLM:

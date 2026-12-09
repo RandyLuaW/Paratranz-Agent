@@ -2458,6 +2458,24 @@ function openModelModal(main, p, m) {
   };
 }
 
+function routeNote(d, id) {
+  // 「当前生效」必须能解释：配置的与真正会用到的若不是同一个，就写明为什么。
+  const note = (d.effective_note || {})[id] || '';
+  const configured = (d.configured || {})[id] || '';
+  if (note === 'ok' || !note) return null;
+  if (note === 'auto') {
+    return { text: '路由未配置，自动选了第一个可用模型', color: 'var(--warn)' };
+  }
+  const why = {
+    missing: '配置的模型不存在',
+    provider_off: '配置的源已停用',
+    no_key: '配置的源没有 API Key',
+    model_off: '配置的模型已停用',
+    none: '还未配置任何模型',
+  }[note] || note;
+  return { text: `${why}${configured ? '：' + configured : ''}`, color: 'var(--err)' };
+}
+
 function routingView(d) {
   const allRefs = [];
   d.providers.forEach((p) => {
@@ -2493,7 +2511,10 @@ function routingView(d) {
             ${opts(d.routing.by_tool[t.id] || '')}
           </select></td>
           <td class="mono ${d.effective[t.id] ? '' : 'dim'}" style="font-size:11px">
-            ${esc(d.effective[t.id] || '未配置')}</td>
+            ${esc(d.effective[t.id] || '未配置')}
+            ${(() => { const n = routeNote(d, t.id);
+              return n ? `<div style="font-size:10.5px;color:${n.color};margin-top:2px">${esc(n.text)}</div>` : ''; })()}
+          </td>
         </tr>`).join('')}
       </tbody>
     </table>
