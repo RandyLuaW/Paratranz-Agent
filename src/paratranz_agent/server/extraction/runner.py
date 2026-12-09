@@ -106,12 +106,19 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 @dataclass
 class ExtractionResult:
+    """一次提取的结果。
+
+    **没有 `files_scanned`**：提取器的契约只有「读目录、写 JSONL
+    `{key,original,context}`」，它不回传任何统计。这个字段曾经存在且恒为 0
+    （全仓无赋值点），而提取器自己的 `run.log` 里明明印着
+    `scanned=4658 json=2164 txt=2494`——一个恒为 0 的"扫描文件数"不是占位，
+    是会误导人的假数字。要这个数就把契约改成回传统计，否则不显示。
+    """
     job_id: str
     extractor_id: str
     game_dir: str
     status: str          # done / failed
     entries: int = 0
-    files_scanned: int = 0
     duration_ms: int = 0
     error: str = ""
     warnings: list[str] = field(default_factory=list)
@@ -127,7 +134,6 @@ class ExtractionResult:
             "game_dir": self.game_dir,
             "status": self.status,
             "entries": self.entries,
-            "files_scanned": self.files_scanned,
             "duration_ms": self.duration_ms,
             "error": self.error,
             "warnings": self.warnings,

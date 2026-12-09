@@ -70,7 +70,6 @@ def _make_job(state_dir: Path, game_dir: Path, keys: list[tuple[str, str]], *, o
                 "game_dir": str(game_dir),
                 "status": "done",
                 "entries": len(keys),
-                "files_scanned": 1,
                 "duration_ms": 1,
                 "error": "",
                 "warnings": [],
