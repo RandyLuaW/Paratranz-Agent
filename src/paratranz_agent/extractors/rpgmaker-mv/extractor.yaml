@@ -2,9 +2,9 @@ id: rpgmaker-mv
 name: RPG Maker MV/MZ
 name_en: RPG Maker MV/MZ
 engine: rpgmaker
-version: 1.0.0
-desc: 专扫 data/*.json：数据库名称与描述、地图/公共事件里的对话（code 401/405）、System 标题与术语。
-desc_en: "Scans data/*.json only: database names and descriptions, dialogue in map/common events (code 401/405), System title and terms."
+version: 1.1.0
+desc: 专扫 data/*.json：数据库名称与描述、地图显示名、事件对话（code 401/405 及 MZ 说话人 101）、选项（code 102）、System 标题/类型/术语与 messages。
+desc_en: "Scans data/*.json: database fields, map displayName, event dialogue (401/405 + MZ 101 speaker), choices (102), and System title/types/terms/messages."
 input_hint: 指向游戏根目录（含 www/data 或 data）
 input_hint_en: Point at the game root (containing www/data or data)
 entry: run.py
@@ -22,11 +22,17 @@ args:
     label: 提取对话
     label_en: Extract dialogue
     default: "1"
-    hint: 1=提取事件对话（code 401/405），0=只要数据库字段
-    hint_en: 1 = extract event dialogue (code 401/405), 0 = database fields only
+    hint: 1=提取事件对话（code 401/405 与 MZ 101 说话人），0=跳过对话
+    hint_en: 1 = extract event dialogue (code 401/405 + MZ 101 speaker), 0 = skip dialogue
+  - name: choices
+    label: 提取选项
+    label_en: Extract choices
+    default: "1"
+    hint: 1=提取事件选项（code 102，逐项精确写回），0=跳过选项
+    hint_en: 1 = extract event choices (code 102, surgical per-choice writeback), 0 = skip
   - name: fields
     label: 提取字段
     label_en: Extract fields
     default: "1"
-    hint: 1=提取 name/description/profile 等，0=只要对话
-    hint_en: 1 = extract name/description/profile etc., 0 = dialogue only
+    hint: 1=提取数据库、地图名、System 标题/类型/terms/messages，0=只要对话与选项
+    hint_en: 1 = extract database fields, map displayName, System title/types/terms/messages, 0 = dialogue/choices only

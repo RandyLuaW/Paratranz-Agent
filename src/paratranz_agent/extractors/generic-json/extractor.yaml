@@ -2,9 +2,9 @@ id: generic-json
 name: 通用 JSON
 name_en: Generic JSON
 engine: generic
-version: 1.0.0
-desc: 递归遍历 JSON，按路径模式提取字符串。适合 data/*.json、locale/*.json、i18n 文件。
-desc_en: Walk JSON recursively and extract strings by path pattern. Good for data/*.json, locale/*.json and i18n files.
+version: 1.1.0
+desc: 递归遍历 JSON，支持声明式路径白/黑名单、控制键与正则值过滤、同级上下文拼装与 RFC 6901 JSON Pointer。适合混合控制键 JSON、data/*.json、locale/*.json。
+desc_en: Walk JSON recursively with declarative include/exclude patterns, control-key & value-regex guards, sibling context hints, and RFC 6901 JSON Pointer support.
 input_hint: 指向游戏根目录或含 JSON 的子目录
 input_hint_en: Point at the game root or a subdirectory containing JSON
 entry: run.py
@@ -14,14 +14,62 @@ args:
     label: 文件匹配
     label_en: File pattern
     default: "**/*.json"
-    hint: 支持 ** 递归，如 data/*.json
-    hint_en: "** recurses, e.g. data/*.json"
+    hint: 支持 ** 递归，逗号分隔多个，如 data/**/*.json,ui/*.json
+    hint_en: "** recurses; comma-separated globs, e.g. data/**/*.json,ui/*.json"
   - name: paths
-    label: 提取路径
-    label_en: Path patterns
+    label: 提取路径（简单通配）
+    label_en: Path patterns (legacy)
     default: "*.name,*.description,*.nickname,*.profile,*.message,*.text"
-    hint: 逗号分隔，支持通配；留空表示所有字符串
-    hint_en: Comma separated, wildcards allowed; empty means every string
+    hint: 逗号分隔 fnmatch；设了「结构化白名单」或「规则文件」时自动改用规则引擎
+    hint_en: Comma-separated fnmatch; ignored when include_patterns or rules file is provided
+  - name: include_patterns
+    label: 结构化白名单路径
+    label_en: Include patterns
+    default: ""
+    hint: 如 scenes.[*].text,ui.buttons.*.label,**.buttonText（键含点用 \. 转义）
+    hint_en: e.g. scenes.[*].text,ui.buttons.*.label,**.buttonText (escape literal dot as \.)
+  - name: exclude_patterns
+    label: 结构化黑名单路径
+    label_en: Exclude patterns
+    default: ""
+    hint: 逗号分隔，如 **.debug_*,scenes.[*].meta.*
+    hint_en: Comma-separated, e.g. **.debug_*,scenes.[*].meta.*
+  - name: skip_keys
+    label: 额外跳过的键
+    label_en: Extra skipped keys
+    default: ""
+    hint: 逗号分隔，如 note,meta,action,nextNode
+    hint_en: Comma-separated, e.g. note,meta,action,nextNode
+  - name: exclude_files
+    label: 排除文件
+    label_en: Exclude files
+    default: ""
+    hint: 逗号分隔 glob，如 **/manifest.json,data/config.json
+    hint_en: Comma-separated globs, e.g. **/manifest.json,data/config.json
+  - name: exclude_values
+    label: 排除值正则
+    label_en: Exclude value regexes
+    default: ""
+    hint: 用 || 分隔多个正则（如过滤资源路径、色值、snake_case 控制值）
+    hint_en: Regexes separated by || to filter asset paths, hex colors or internal IDs
+  - name: rules
+    label: 规则文件（JSON，可选）
+    label_en: Rules file (JSON, optional)
+    default: ""
+    hint: 指向声明式 rules.json（含 include_patterns / exclude_key_names / exclude_value_regexes）
+    hint_en: Path to a declarative rules.json (include_patterns / exclude_key_names / exclude_value_regexes)
+  - name: context_keys
+    label: 同级上下文键
+    label_en: Context sibling keys
+    default: "speaker,character,type,id,action"
+    hint: 逗号分隔，自动拼进 context 帮助译者理解语境；填 none 关闭
+    hint_en: Comma-separated sibling keys appended to context; set "none" to disable
+  - name: key_format
+    label: 定位符格式
+    label_en: Locator format
+    default: "auto"
+    hint: auto=常规用点号、含点/括号/斜杠自动升级 RFC 6901；pointer=一律用 /a/0/b
+    hint_en: auto = dot path with automatic RFC 6901 fallback; pointer = always RFC 6901 /a/0/b
   - name: min_len
     label: 最短长度
     label_en: Min length
@@ -30,9 +78,9 @@ args:
     label: 最长长度
     label_en: Max length
     default: "5000"
-  - name: skip_keys
-    label: 额外跳过的键
-    label_en: Extra skipped keys
-    default: ""
-    hint: 逗号分隔，如 note,meta
-    hint_en: Comma separated, e.g. note,meta
+  - name: encoding
+    label: 编码
+    label_en: Encoding
+    default: "utf-8-sig"
+    hint: 默认 utf-8-sig（自动兼容 UTF-8 与带 BOM 的 UTF-8）
+    hint_en: Defaults to utf-8-sig (handles both UTF-8 and UTF-8 with BOM)

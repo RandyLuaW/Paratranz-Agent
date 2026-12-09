@@ -26,10 +26,12 @@
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -37,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from ..filematch import matches_any
+from ..qa import check_placeholders as qa_check_placeholders
 from ..server import extraction
 from .apply import apply_items, family_of_key
 from .base import WriteItem, split_key
@@ -86,9 +89,11 @@ class WritebackReport:
     skipped_empty: int = 0           # 到了门槛但译文为空
     skipped_no_original: int = 0     # 平台没记原文，无法校验位置（一律不写）
     skipped_untracked: int = 0       # 提取记录有、平台上没这个 key
+    skipped_placeholder: int = 0     # 译文与原文占位符/控制符不一致，落盘前拦截
     files_unmatched: int = 0         # entries 里有、但被 only_files 全部挡掉的相对路径数（去重）
     files: int = 0                   # 实际产生改动的文件数
     copied: int = 0                  # 镜像模式下原样复制过去的文件数
+    special_copied: int = 0          # 静态特例目录（special_dir）叠加复制的文件数
     written: int = 0
     mismatched: int = 0
     missing: int = 0
@@ -119,9 +124,11 @@ class WritebackReport:
             "skipped_empty": self.skipped_empty,
             "skipped_no_original": self.skipped_no_original,
             "skipped_untracked": self.skipped_untracked,
+            "skipped_placeholder": self.skipped_placeholder,
             "files_unmatched": self.files_unmatched,
             "files": self.files,
             "copied": self.copied,
+            "special_copied": self.special_copied,
             "written": self.written,
             "mismatched": self.mismatched,
             "missing": self.missing,
@@ -209,12 +216,18 @@ def run_writeback(
     dry_run: bool = True,
     platform_file: int | None = None,
     only_files: Sequence[str] | None = None,
+    special_dir: str | Path = "",
+    check_placeholders: bool = True,
+    syntax_check: bool = True,
     log: Callable[[str], None] | None = None,
 ) -> WritebackReport:
     """执行一次回写。前置条件不满足就抛 `WritebackError`，此时一个文件都没碰。
 
     `mode`：`mirror`=目标目录是完整可跑的游戏（未改动文件直接复制）；
     `patch`=只放被改动的文件。
+    `special_dir`：可选静态特例目录（如中文字体、汉化贴图），校验无路径穿越后在回写末叠加复制。
+    `check_placeholders`：默认开启，复用 `qa.check_placeholders` 拦截占位符被改坏的译文。
+    `syntax_check`：默认开启，对 JSON/Python/JS/Lua 在落盘前做无副作用语法校验（带原文件基线比对）。
     """
     say = log or (lambda _m: None)
     meta = extraction.get_job(state_dir, job_id)
@@ -302,10 +315,26 @@ def run_writeback(
         if item is None:
             rep.skipped_untracked += 1
             continue
+        if check_placeholders:
+            ph_issues = qa_check_placeholders(item.original, item.translation)
+            if ph_issues:
+                rep.skipped_placeholder += 1
+                rep.add_detail(
+                    "placeholder",
+                    key,
+                    "；".join(i.message for i in ph_issues),
+                )
+                continue
         by_file.setdefault(rel, []).append(item)
     rep.files_unmatched = len(blocked)
 
-    if not by_file:
+    sp_dir: Path | None = None
+    if str(special_dir or "").strip():
+        sp_dir = Path(special_dir).expanduser().resolve()
+        if not sp_dir.is_dir():
+            raise WritebackError(f"静态特例目录不存在：{sp_dir}")
+
+    if not by_file and sp_dir is None:
         if wanted:
             # 白名单配了却一条都没写：必须说清楚是哪一步挡的，否则「筛错了文件」
             # 和「平台没译文」在日志里长得一模一样，用户会以为回写已经生效
@@ -315,11 +344,15 @@ def run_writeback(
                 if rep.files_unmatched
                 else f"only_files 命中的文件都没有可回写的译文（筛选条件 {wanted}）"
             )
+        elif rep.skipped_placeholder:
+            say(f"所有可回写词条均因占位符不一致被拦截（{rep.skipped_placeholder} 条）")
         say("没有可回写的词条：平台上找不到这些 key 的确认译文")
         return rep
 
     target_root = _resolve_out(gdir, out_dir, in_place)
     rep.out_dir = str(target_root)
+    if sp_dir is not None:
+        _check_special_dir(sp_dir, target_root, gdir=gdir)
     backup_dir: Path | None = None
     if in_place:
         # 一次运行只算一次备份目录：按文件调用会散落到不同时间戳目录，
@@ -381,6 +414,18 @@ def run_writeback(
 
         if not res.written:
             continue
+
+        # 内存级语法预检（JSON / Python）：在预览和落盘前就拦截语法破坏，
+        # 原文件基线本就不合法（如带注释的 JSONC）仅告警不误拦。
+        if syntax_check:
+            syn_err = _check_syntax_text(rel, content, original_text, say)
+            if syn_err:
+                rep.failed_files += 1
+                rep.add_error(syn_err)
+                for key in res.written:
+                    rep.add_detail("error", key, syn_err)
+                continue
+
         if dry_run:
             # 预览：只报「会写多少」，不碰文件
             rep.written += len(res.written)
@@ -402,6 +447,31 @@ def run_writeback(
                 rep.add_detail("error", key, msg)
             continue
 
+        dst = src if in_place else target_root / rel
+        # 保留原始扩展名（如 .js/.mjs/.lua），否则 node --check / luac -p 无法按后缀判定模块形态；
+        # 加随机后缀防止并发写入时互踩临时文件。
+        tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:6]}.ptz-tmp{dst.suffix}")
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(payload)
+            if syntax_check:
+                ext_err = _check_syntax_external(tmp, src, rel, say)
+                if ext_err:
+                    tmp.unlink(missing_ok=True)
+                    rep.failed_files += 1
+                    rep.add_error(ext_err)
+                    for key in res.written:
+                        rep.add_detail("error", key, ext_err)
+                    continue
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            rep.failed_files += 1
+            rep.add_error(f"写不进 {rel}：{exc}")
+            continue
+
         if in_place:
             digest = hashlib.sha256(
                 original_text.encode(file_encoding, "surrogateescape")
@@ -411,6 +481,10 @@ def run_writeback(
                 bak = _write_backup(backup_dir, rel, original_text, file_encoding)
             except OSError as exc:
                 # 第 3 条安全线：备份不成立就不许原地写
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 rep.failed_files += 1
                 msg = f"{rel} 备份失败，已跳过原地写入：{exc}"
                 rep.add_error(msg)
@@ -418,13 +492,10 @@ def run_writeback(
                     rep.add_detail("error", key, msg)
                 continue
             manifest[rel] = {"backup": str(bak), "sha256": digest}
-        dst = src if in_place else target_root / rel
-        tmp = dst.with_name(dst.name + ".ptz-tmp")
+
         try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
             # 临时文件 + 原子替换：写到一半被杀（web.bat 崩了自动重启很常见）
             # 也不会留下半截文件
-            tmp.write_bytes(payload)
             os.replace(tmp, dst)
         except OSError as exc:
             # 单个文件写不进去（只读、被占用、路径过长）不能中断整轮：
@@ -443,21 +514,38 @@ def run_writeback(
         rep.files += 1
         changed.add(rel)
 
+    # 镜像模式：把没被改动的文件原样复制过去，让目标目录成为一份完整可跑的游戏。
+    # 放在改写之后执行，这样"被改动的文件"直接是改写版，不用先复制再覆盖。
+    if not in_place and mode == "mirror" and not dry_run:
+        rep.copied = _mirror_rest(gdir, target_root, changed, say)
+        say(f"镜像完成：复制未改动文件 {rep.copied} 个 → {target_root}")
+
+    # 静态特例目录（字体/汉化图片等）：放在镜像之后叠加覆盖，并做路径穿越校验
+    if sp_dir is not None:
+        rep.special_copied = _apply_special_dir(
+            sp_dir,
+            target_root,
+            dry_run=dry_run,
+            in_place=in_place,
+            backup_dir=backup_dir,
+            manifest=manifest,
+            say=say,
+        )
+        say(
+            f"静态特例{'预览' if dry_run else '已合并'}："
+            f"{rep.special_copied} 个文件 ← {sp_dir}"
+        )
+
     if manifest:
         mf = Path(rep.backup_dir) / "manifest.json"
         mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
         say(f"备份清单：{mf}")
 
-    # 镜像模式：把没被改动的文件原样复制过去，让目标目录成为一份完整可跑的游戏。
-    # 放在改写字之后执行，这样"被改动的文件"直接是改写版，不用先复制再覆盖。
-    if not in_place and mode == "mirror" and not dry_run:
-        rep.copied = _mirror_rest(gdir, target_root, changed, say)
-        say(f"镜像完成：复制未改动文件 {rep.copied} 个 → {target_root}")
-
     say(
         f"回写{'预览' if dry_run else '完成'}：写入 {rep.written} 条 / {rep.files} 个文件；"
         f"原文不一致 {rep.mismatched}、定位不到 {rep.missing}、"
-        f"不支持 {rep.unsupported}、失败文件 {rep.failed_files}"
+        f"占位符拦截 {rep.skipped_placeholder}、不支持 {rep.unsupported}、"
+        f"失败文件 {rep.failed_files}"
     )
     return rep
 
@@ -605,6 +693,159 @@ def _write_backup(backup_dir: Path, rel: str, text: str, encoding: str = "utf-8"
     bak.parent.mkdir(parents=True, exist_ok=True)
     bak.write_text(text, encoding=encoding, errors="surrogateescape")
     return bak
+
+
+def _check_syntax_text(
+    rel: str,
+    new_text: str,
+    orig_text: str,
+    say: Callable[[str], None],
+) -> str:
+    """对 JSON / Python 做无副作用内存语法校验；原文件本就非标准语法时仅告警不阻断。"""
+    ext = Path(rel).suffix.lower()
+    if ext == ".json":
+        try:
+            json.loads(new_text.lstrip("\ufeff"))
+            return ""
+        except json.JSONDecodeError as exc:
+            try:
+                json.loads(orig_text.lstrip("\ufeff"))
+            except json.JSONDecodeError:
+                say(f"⚠ {rel} 语法校验未通过，但原文件基线亦非标准 JSON，跳过阻断：{exc}")
+                return ""
+            return f"{rel} 回写后 JSON 语法校验失败（已取消写入）：{exc}"
+    if ext == ".py":
+        try:
+            ast.parse(new_text.lstrip("\ufeff"), filename=rel)
+            return ""
+        except SyntaxError as exc:
+            try:
+                ast.parse(orig_text.lstrip("\ufeff"), filename=rel)
+            except SyntaxError:
+                say(f"⚠ {rel} 语法校验未通过，但原文件基线亦未通过，跳过阻断：{exc}")
+                return ""
+            return f"{rel} 回写后 Python 语法校验失败（已取消写入）：{exc}"
+    return ""
+
+
+def _check_syntax_external(
+    tmp_file: Path,
+    orig_file: Path,
+    rel: str,
+    say: Callable[[str], None],
+) -> str:
+    """对 JS / Lua 用本机运行时做可选语法检查（带原文件基线对照防方言误拦）。"""
+    ext = Path(rel).suffix.lower()
+    tool_cmd: list[str] | None = None
+    if ext in (".js", ".mjs", ".cjs"):
+        node = shutil.which("node")
+        if node:
+            tool_cmd = [node, "--check"]
+    elif ext == ".lua":
+        luac = shutil.which("luac")
+        if luac:
+            tool_cmd = [luac, "-p"]
+    if tool_cmd is None:
+        return ""
+    try:
+        res = subprocess.run(  # noqa: S603 - 固定解释器语法检查参数，不执行目标代码
+            [*tool_cmd, str(tmp_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if res.returncode == 0:
+        return ""
+    try:
+        base = subprocess.run(  # noqa: S603
+            [*tool_cmd, str(orig_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if base.returncode != 0:
+            say(f"⚠ {rel} 语法校验未通过，但原文件基线亦未通过（可能为方言/模块语法），跳过阻断")
+            return ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    detail = (res.stderr or res.stdout).strip().splitlines()[:3]
+    return f"{rel} 回写后语法校验失败（已取消写入）：{' | '.join(detail)[:240]}"
+
+
+def _ensure_within(target: Path, root: Path, label: str) -> None:
+    rr = root.resolve()
+    tr = target.resolve()
+    if tr != rr and rr not in tr.parents:
+        raise WritebackError(f"{label} 存在路径穿越风险：{target} 超出 {root}")
+
+
+def _check_special_dir(sp_dir: Path, target_root: Path, *, gdir: Path | None = None) -> None:
+    """校验静态特例目录：不能与输出/游戏目录互为父子（防递归自拷贝或原文反覆写），不能是盘根/系统目录。"""
+    sp = sp_dir.resolve()
+    tr = target_root.resolve()
+    if sp == tr or tr in sp.parents or sp in tr.parents:
+        raise WritebackError(f"静态特例目录不能与输出目录重合或互为包含：{sp}")
+    if gdir is not None:
+        g = gdir.resolve()
+        if sp == g or g in sp.parents:
+            raise WritebackError(f"静态特例目录不能等于或包含原游戏目录（会把未汉化原文覆写回成品）：{sp}")
+    if sp.parent == sp:
+        raise WritebackError(f"静态特例目录不能是盘符根目录：{sp}")
+    lowered = {p.name.lower() for p in list(sp.parents)[:3]}
+    if lowered & {"windows", "program files", "program files (x86)", "programdata", "system volume information"}:
+        raise WritebackError(f"静态特例目录不能是系统目录：{sp}")
+    for f in sp.rglob("*"):
+        if f.is_file():
+            _ensure_within(f, sp, "静态特例源文件")
+            rel = f.relative_to(sp)
+            _ensure_within(tr / rel, tr, "静态特例目标路径")
+
+
+def _apply_special_dir(
+    sp_dir: Path,
+    target_root: Path,
+    *,
+    dry_run: bool,
+    in_place: bool,
+    backup_dir: Path | None,
+    manifest: dict[str, dict[str, str]],
+    say: Callable[[str], None],
+) -> int:
+    """把静态特例目录按相对路径叠加复制到输出目录（原地模式先备份已有原文件）。"""
+    sp = sp_dir.resolve()
+    tr = target_root.resolve()
+    count = 0
+    for f in sorted(sp.rglob("*")):
+        if not f.is_file():
+            continue
+        _ensure_within(f, sp, "静态特例源文件")
+        rel = f.relative_to(sp)
+        rel_posix = rel.as_posix()
+        dst = tr / rel
+        _ensure_within(dst, tr, "静态特例目标路径")
+        if dry_run:
+            count += 1
+            continue
+        if in_place and dst.is_file() and rel_posix not in manifest:
+            assert backup_dir is not None
+            raw = dst.read_bytes()
+            bak = backup_dir / rel
+            bak.parent.mkdir(parents=True, exist_ok=True)
+            bak.write_bytes(raw)
+            manifest[rel_posix] = {
+                "backup": str(bak),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst)
+        count += 1
+    return count
 
 
 def locator_family_of(key: str) -> str:

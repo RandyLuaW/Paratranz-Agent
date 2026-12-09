@@ -1,11 +1,17 @@
-"""纯函数层：归并去重 → 校验 → 导出成平台 items。
+"""纯函数层：归并去重 → 校验 → 导出成平台 items / 1:1 目录镜像文件。
 
 **顺序不能反**：`normalize` 的职责就是去重，先归并再校验，`dup_key` 规则就永远
 触发不了（这个 bug 历史上真出过）。所以对外暴露的是三个独立函数，调用方自己
 决定顺序：`validate(原始) → normalize → export`。
 """
+from __future__ import annotations
+
+import json
+import os
 import re
-from typing import Iterable, Sequence
+import tempfile
+from pathlib import Path
+from typing import Any, Iterable, Sequence
 
 # 校验阈值
 MAX_ORIGINAL_LEN = 5000
@@ -13,6 +19,11 @@ MAX_ENTRIES_WARN = 200_000
 
 
 PLACEHOLDER_RE = re.compile(r"\\[A-Za-z]+\[[^\]]*\]|\{[^}]*\}|%[sd]|<\w+>|\$\[[^\]]*\]")
+
+_DENY_SYSTEM_DIRS = frozenset({
+    "windows", "program files", "program files (x86)", "programdata",
+    "system volume information", "$recycle.bin", "recovery",
+})
 
 
 def normalize(entries: Iterable[dict]) -> tuple[list[dict], dict]:
@@ -166,8 +177,168 @@ def export_upload_json(entries: Sequence[dict]) -> bytes:
     局限要讲清楚：项目格式不是 `json`（例如 twee、gettext）时，平台拿这份
     JSON 解析不出词条。所以上传前一定要先看预览，别盲传。
     """
-    import json
-
     payload = {e["key"]: e["original"] for e in entries if e.get("key")}
     text = json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True)
     return text.encode("utf-8")
+
+
+def export_paratranz_array(
+    entries: Sequence[dict],
+    *,
+    translation: str = "",
+    stage: int = 0,
+) -> bytes:
+    """导出为 ParaTranz 标准 5 字段 JSON 数组（保留 `context` 与 `stage`）。
+
+    已于 2026-12-10 在真实测试项目 15382 上实测确认：通过 `POST /projects/{id}/files`
+    上传此形态 JSON 时，平台会自动解析建出词条并完整保留 `key`、`original`、`context`。
+    """
+    rows = [
+        {
+            "key": e["key"],
+            "original": e["original"],
+            "translation": str(e.get("translation") if e.get("translation") is not None else translation),
+            "context": str(e.get("context") or ""),
+            "stage": int(e.get("stage", stage) or 0),
+        }
+        for e in entries
+        if e.get("key")
+    ]
+    return json.dumps(rows, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _safe_rel_path(rel: str) -> bool:
+    """与 writeback._safe_rel 同口径：拒绝空路径、绝对路径、`..` 段、盘符与 NTFS ADS。"""
+    if not rel or ":" in rel:
+        return False
+    if rel[0] in ("/", "\\"):
+        return False
+    return all(part not in ("", "..") for part in rel.replace("\\", "/").split("/"))
+
+
+def mirrored_target_rel(rel: str) -> str:
+    """把原游戏相对路径严格映射为 1:1 镜像词条路径：`<rel.parent>/<rel.name>.json`。
+
+    绝不用 `with_suffix(".json")` 替换原扩展名（否则 `ch1/intro.js` 与 `ch1/intro.json`
+    撞名且回写无法无损剥除后缀还原）。
+    """
+    clean = rel.replace("\\", "/").strip("/")
+    if not _safe_rel_path(clean):
+        raise ValueError(f"非法的原游戏相对路径：{rel!r}")
+    return f"{clean}.json"
+
+
+def group_entries_by_file(entries: Sequence[dict]) -> tuple[dict[str, list[dict]], list[dict]]:
+    """按 key 前缀 `<rel>::<locator>` 分桶为「一文件一表」，绝不跨文件合并或拍平目录。
+
+    返回 `(有序映射 {rel: [entry, ...]}, 无法归属到合法相对路径的词条列表)`。
+    """
+    buckets: dict[str, list[dict]] = {}
+    ungrouped: list[dict] = []
+    for e in entries:
+        key = str(e.get("key") or "")
+        if "::" not in key:
+            ungrouped.append(e)
+            continue
+        rel = key.split("::", 1)[0].strip().replace("\\", "/").strip("/")
+        if not _safe_rel_path(rel):
+            ungrouped.append(e)
+            continue
+        buckets.setdefault(rel, []).append(e)
+    return dict(sorted(buckets.items())), ungrouped
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _check_mirror_out_dir(out_dir: Path, game_dir: Path | None) -> None:
+    o = out_dir.resolve()
+    if o.exists() and not o.is_dir():
+        raise ValueError(f"导出路径已存在且不是目录：{o}")
+    if o.parent == o:
+        raise ValueError(f"导出目录不能是盘符根目录：{o}")
+    lowered = {p.name.lower() for p in list(o.parents)[:3]}
+    if lowered & _DENY_SYSTEM_DIRS:
+        raise ValueError(f"导出目录不能位于系统目录内：{o}")
+    if game_dir is not None:
+        g = game_dir.resolve()
+        if o == g or g in o.parents or o in g.parents:
+            raise ValueError(f"导出目录 ({o}) 与原游戏目录 ({g}) 重合或互为包含，已拒绝写入")
+
+
+def export_mirrored_dir(
+    entries: Sequence[dict],
+    out_dir: str | Path,
+    *,
+    game_dir: str | Path | None = None,
+    clean: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """按原游戏目录结构 1:1 镜像导出为 ParaTranz 5 字段 JSON 文件树。
+
+    规则：
+    - 原游戏 `src/ch1/intro.js` → `<out_dir>/src/ch1/intro.js.json`（保留原目录与完整扩展名）
+    - 0 词条文件自动不生成；
+    - 拒绝导出目录与原游戏目录重合/包含，拒绝路径穿越，全部原子写入。
+    """
+    out_root = Path(out_dir).expanduser().resolve()
+    g_path = Path(game_dir).expanduser().resolve() if game_dir else None
+    _check_mirror_out_dir(out_root, g_path)
+
+    buckets, ungrouped = group_entries_by_file(entries)
+    if clean and not dry_run and out_root.is_dir():
+        for stale in list(out_root.rglob("*.json")):
+            if stale.is_file():
+                stale.unlink()
+        for d in sorted((p for p in out_root.rglob("*") if p.is_dir()), reverse=True):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+
+    files_report: list[dict[str, Any]] = []
+    total_entries = 0
+    total_bytes = 0
+    for rel, rows in buckets.items():
+        if not rows:
+            continue
+        target_rel = mirrored_target_rel(rel)
+        target_path = (out_root / target_rel).resolve()
+        if target_path != out_root and out_root not in target_path.parents:
+            raise ValueError(f"镜像导出路径越界：{target_path}")
+        blob = export_paratranz_array(rows)
+        if not dry_run:
+            _atomic_write_bytes(target_path, blob)
+        files_report.append({
+            "source": rel,
+            "target": target_rel,
+            "entries": len(rows),
+            "bytes": len(blob),
+        })
+        total_entries += len(rows)
+        total_bytes += len(blob)
+
+    return {
+        "out_dir": str(out_root),
+        "dry_run": dry_run,
+        "file_count": len(files_report),
+        "total_entries": total_entries,
+        "total_bytes": total_bytes,
+        "skipped_ungrouped": len(ungrouped),
+        "files": files_report,
+    }

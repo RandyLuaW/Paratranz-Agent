@@ -597,6 +597,9 @@ def writeback(
     in_place: bool = typer.Option(False, "--in-place", help="原地修改游戏文件（危险，需 --yes）"),
     platform_file: int = typer.Option(0, "--platform-file", help="只取某个平台文件的词条（默认全项目）"),
     only: str = typer.Option("", "--only", help="只处理相对路径等于或位于这些路径之下的文件（逗号分隔，如 data/Actors.json 或 data）"),
+    special_dir: str = typer.Option("", "--special-dir", help="静态特例目录（如字体/汉化图片），回写末按相对路径叠加复制"),
+    check_placeholders: bool = typer.Option(True, "--check-placeholders/--no-check-placeholders", help="落盘前拦截占位符与原文不一致的译文"),
+    syntax_check: bool = typer.Option(True, "--syntax-check/--no-syntax-check", help="回写后执行 JSON/Python/JS/Lua 语法校验"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认预览，不落盘"),
     mock: bool = typer.Option(False, "--mock"),
     as_json: bool = typer.Option(False, "--json"),
@@ -613,7 +616,7 @@ def writeback(
     try:
         rep = run_writeback(
             client=ctx.client,
-            state_dir=ctx.state_dir,
+            state_dir=ctx.cfg.state_path,
             job_id=extraction_id,
             min_stage=min_stage,
             out_dir=out_dir,
@@ -622,6 +625,9 @@ def writeback(
             dry_run=dry_run,
             platform_file=platform_file or None,
             only_files=only_files,
+            special_dir=special_dir,
+            check_placeholders=check_placeholders,
+            syntax_check=syntax_check,
             log=_progress,
         )
     except WritebackError as exc:
@@ -638,8 +644,9 @@ def writeback(
         t.add_column("值", justify="right")
         for k in (
             "min_stage", "mode", "entries", "pulled", "skipped_stage",
-            "skipped_disputed", "skipped_empty",
-            "skipped_no_original", "skipped_untracked", "files", "copied", "written",
+            "skipped_disputed", "skipped_empty", "skipped_placeholder",
+            "skipped_no_original", "skipped_untracked", "files", "copied",
+            "special_copied", "written",
             "mismatched", "missing", "unsupported", "failed_files",
         ):
             t.add_row(k, str(data[k]))

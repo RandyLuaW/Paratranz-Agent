@@ -208,44 +208,92 @@ class FakeParaTranz:
             return self._json(self._files_payload())
 
         # 上传建文件（multipart: file + path）。真实平台返回 `{"file": {...}}` 包一层，
-        # 且会按项目格式解析上传内容、自动建出词条 —— 这里同样解析 JSON 内容建词条。
+        # 且支持 `{key: original}` 扁平对象与 ParaTranz 标准 5 字段 JSON 数组
+        # `[{"key","original","translation","context","stage"}]`（2026-12-10 项目 15382 实测）。
         if method == "POST" and re.fullmatch(rf"/api/projects/{pid}/files", path):
             raw = request.content.decode("utf-8", errors="replace")
             fname = ""
-            mm = re.search(r'filename="([^"]+)"', raw)
-            if mm:
-                fname = mm.group(1)
+            upload_path = ""
+            file_body = ""
+            # 按 multipart boundary 拆段，同时读取 `file` 与 `path` 字段
+            ct = request.headers.get("content-type", "")
+            bm = re.search(r"boundary=([^\s;]+)", ct)
+            if bm:
+                delim = "--" + bm.group(1).strip('"')
+                for part in raw.split(delim):
+                    if "\r\n\r\n" not in part:
+                        continue
+                    head, body_part = part.split("\r\n\r\n", 1)
+                    body_part = body_part.rstrip("\r\n")
+                    if body_part.endswith("--"):
+                        body_part = body_part[:-2].rstrip("\r\n")
+                    nm = re.search(r'name="([^"]+)"', head)
+                    field = nm.group(1) if nm else ""
+                    if field == "file":
+                        fm = re.search(r'filename="([^"]+)"', head)
+                        if fm:
+                            fname = fm.group(1)
+                        file_body = body_part
+                    elif field == "path":
+                        upload_path = body_part.strip().strip("/")
+            else:
+                mm = re.search(r'filename="([^"]+)"', raw)
+                if mm:
+                    fname = mm.group(1)
+                body_start = raw.find("\r\n\r\n")
+                if body_start != -1:
+                    file_body = raw[body_start + 4 :].split("\r\n--")[0]
+
             if not fname:
                 return self._json({"message": "缺少 file"}, 400)
-            if any(f["name"] == fname for f in self.state["files"]):
+            full_name = f"{upload_path}/{fname}" if upload_path else fname
+            if any(f["name"] == full_name for f in self.state["files"]):
                 return self._json({"message": "同名文件已存在"}, 400)
-            body_start = raw.find("\r\n\r\n")
-            payload = {}
-            if body_start != -1:
-                text = raw[body_start + 4 :]
-                text = text.split("\r\n--")[0]
+            payload: Any = {}
+            if file_body:
                 try:
-                    payload = json.loads(text)
+                    payload = json.loads(file_body)
                 except ValueError:
                     payload = {}
             fid = max((f["id"] for f in self.state["files"]), default=100) + 1
             self._next_id.setdefault("string", 90000)
-            for k, v in (payload or {}).items():
-                self._next_id["string"] += 1
-                self.state["strings"].append(
-                    {
-                        "id": self._next_id["string"],
-                        "key": k,
-                        "original": str(v),
-                        "translation": "",
-                        "stage": 0,
-                        "fileId": fid,
-                        "file": {"id": fid, "name": fname, "project": 6896},
-                        "context": None,
-                    }
-                )
-            self.state["files"].append({"id": fid, "name": fname, "project": 6896})
-            return self._json({"file": {"id": fid, "name": fname, "project": 6896, "total": len(payload or {})}})
+            created_n = 0
+            if isinstance(payload, dict):
+                for k, v in payload.items():
+                    self._next_id["string"] += 1
+                    created_n += 1
+                    self.state["strings"].append(
+                        {
+                            "id": self._next_id["string"],
+                            "key": str(k),
+                            "original": str(v),
+                            "translation": "",
+                            "stage": 0,
+                            "fileId": fid,
+                            "file": {"id": fid, "name": full_name, "project": 6896},
+                            "context": None,
+                        }
+                    )
+            elif isinstance(payload, list):
+                for item in payload:
+                    if not isinstance(item, dict) or not item.get("key"):
+                        continue
+                    self._next_id["string"] += 1
+                    created_n += 1
+                    self.state["strings"].append(
+                        {
+                            "id": self._next_id["string"],
+                            "key": str(item["key"]),
+                            "original": str(item.get("original") or ""),
+                            "translation": str(item.get("translation") or ""),
+                            "stage": int(item.get("stage") or 0),
+                            "fileId": fid,
+                            "file": {"id": fid, "name": full_name, "project": 6896},
+                            "context": (str(item["context"]) if item.get("context") else None),
+                        }
+                    )
+            self.state["files"].append({"id": fid, "name": full_name, "project": 6896})
+            return self._json({"file": {"id": fid, "name": full_name, "project": 6896, "total": created_n}})
 
         m = re.fullmatch(rf"/api/projects/{pid}/files/(\d+)", path)
         if m and method == "DELETE":

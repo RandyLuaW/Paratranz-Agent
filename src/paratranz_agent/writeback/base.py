@@ -77,4 +77,6 @@ def split_key(key: str) -> tuple[str, str]:
     if "::" not in key:
         return "", key
     rel, locator = key.split("::", 1)
-    return rel.strip(), locator.strip()
+    # RFC 6901 JSON Pointer 以 `/` 开头：不能 rstrip，以免误删键名末尾本来就有的空格
+    loc = locator if locator.startswith("/") else locator.strip()
+    return rel.strip(), loc

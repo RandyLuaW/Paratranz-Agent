@@ -35,9 +35,20 @@ Unity 要拆 AssetBundle。这一层把这些差异收进「提取器」这个�
 调用方不需要知道内部怎么分的。
 """
 
-from .analyze import analyze_game_dir, sample_files
+from .analyze import analyze_game_dir, inspect_json_dir, sample_files
 from .errors import ExtractionError
 from .guard import check_game_dir
+from .json_rules import (
+    DEFAULT_CONTEXT_SIBLING_KEYS,
+    DEFAULT_SKIP_KEYS,
+    RuleEngine,
+    build_sibling_context,
+    compile_pattern,
+    glob_to_regex,
+    iter_string_leaves,
+    match_pattern,
+    normalize_pattern,
+)
 from .jsonl import MAX_LINES, read_jsonl
 from .paths import (
     ENTRY_FILE,
@@ -61,8 +72,12 @@ from .transform import (
     MAX_ENTRIES_WARN,
     MAX_ORIGINAL_LEN,
     PLACEHOLDER_RE,
+    export_mirrored_dir,
     export_paratranz,
+    export_paratranz_array,
     export_upload_json,
+    group_entries_by_file,
+    mirrored_target_rel,
     normalize,
     validate,
 )
@@ -71,6 +86,8 @@ from .transform import (
 _read_jsonl = read_jsonl
 
 __all__ = [
+    "DEFAULT_CONTEXT_SIBLING_KEYS",
+    "DEFAULT_SKIP_KEYS",
     "ENTRY_FILE",
     "EXTRACTOR_DIR",
     "JOB_DIR",
@@ -81,23 +98,35 @@ __all__ = [
     "ExtractionError",
     "ExtractionResult",
     "ExtractorMeta",
+    "RuleEngine",
     # 私有路径/加载助手：extractor_agent 与测试直接用它们定位状态目录与读 meta
     "_extractor_root",
     "_job_root",
     "_load_meta",
     "analyze_game_dir",
+    "build_sibling_context",
     "check_game_dir",
     "check_id",
+    "compile_pattern",
+    "export_mirrored_dir",
     "export_paratranz",
+    "export_paratranz_array",
     "export_upload_json",
     "get_extractor",
     "get_job",
+    "glob_to_regex",
+    "group_entries_by_file",
+    "inspect_json_dir",
     "install_extractor",
+    "iter_string_leaves",
     "job_log",
     "list_extractors",
     "list_jobs",
     "load_entries",
+    "match_pattern",
+    "mirrored_target_rel",
     "normalize",
+    "normalize_pattern",
     "read_jsonl",
     "remove_extractor",
     "run_extractor",

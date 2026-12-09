@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException
 
 from ..deps import Deps
-from ..params import as_int
+from ..params import as_bool, as_int
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -38,9 +38,12 @@ def register(app: FastAPI, d: Deps) -> None:
         mode = str(body.get("mode") or "").strip().lower()
         if mode and mode not in ("mirror", "patch"):
             raise HTTPException(400, "回写形式只能是 mirror 或 patch")
-        in_place = bool(body.get("in_place"))
-        dry_run = bool(body.get("dry_run", True))
-        if in_place and not dry_run and not body.get("accept_risk"):
+        in_place = as_bool(body.get("in_place"), name="in_place")
+        dry_run = as_bool(body.get("dry_run", True), name="dry_run")
+        check_placeholders = as_bool(body.get("check_placeholders", True), name="check_placeholders")
+        syntax_check = as_bool(body.get("syntax_check", True), name="syntax_check")
+        special_dir = str(body.get("special_dir") or "").strip()
+        if in_place and not dry_run and not as_bool(body.get("accept_risk"), name="accept_risk"):
             # 与提取/导入一致：危险动作的前端弹窗只是提醒，
             # 真正的闸门在后端这个字段上，改 DOM 绕不过去。
             raise HTTPException(400, "原地修改游戏文件需要显式确认风险（accept_risk）")
@@ -54,9 +57,12 @@ def register(app: FastAPI, d: Deps) -> None:
                 "out_dir": str(body.get("out_dir") or ""),
                 "mode": mode or "mirror",
                 "in_place": in_place,
-                "accept_risk": bool(body.get("accept_risk")),
+                "accept_risk": as_bool(body.get("accept_risk"), name="accept_risk"),
                 "dry_run": dry_run,
                 "platform_file": as_int(body.get("platform_file"), name="platform_file"),
+                "special_dir": special_dir,
+                "check_placeholders": check_placeholders,
+                "syntax_check": syntax_check,
             },
         )
         ctx.logs.add(

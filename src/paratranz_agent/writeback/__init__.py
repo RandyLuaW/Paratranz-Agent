@@ -20,7 +20,17 @@ from .apply import apply_items, family_of_key
 from .base import ApplyResult, WriteItem, split_key
 from .json_path import apply_json, json_escape, scan_strings
 from .line import apply_line
-from .locator import LocatorError, ParsedLocator, parse_locator, steps_to_locator
+from .locator import (
+    LocatorError,
+    ParsedLocator,
+    encode_json_pointer,
+    escape_json_pointer,
+    format_json_locator,
+    parse_json_pointer,
+    parse_locator,
+    steps_to_locator,
+    unescape_json_pointer,
+)
 from .pipeline import (
     MIN_STAGE_ZH,
     WritebackError,
@@ -40,12 +50,17 @@ __all__ = [
     "apply_items",
     "apply_json",
     "apply_line",
+    "encode_json_pointer",
+    "escape_json_pointer",
     "family_of_key",
+    "format_json_locator",
     "json_escape",
+    "parse_json_pointer",
     "parse_locator",
     "pull_translations",
     "run_writeback",
     "scan_strings",
     "split_key",
     "steps_to_locator",
+    "unescape_json_pointer",
 ]

@@ -996,33 +996,39 @@ def tool_extraction_upload(
     extraction_id: str = "",
     filename: str = "",
     path: str = "",
+    layout: str = "single",
     force: bool = False,
     dry_run: bool | None = None,
     job=None,
     runner=None,
     **_: Any,
 ) -> dict:
-    """把提取结果**上传成一个新文件**（`POST /files`）。
+    """把提取结果**上传为平台新文件**（`POST /files`）。
 
-    与 `extraction_import` 的分工：
-    - `extraction_import` 往**已有文件**里补 key（逐条 `POST /strings`，几千条要跑很久）；
-    - 本工具新建一个文件，平台自己按项目格式解析并建词条（一次请求，快得多）。
-
-    内容形状是 `{key: original}` 的 JSON 对象。实测（2026-10-24，twee 项目 15382）
-    平台照扩展名解析、把词条原样建了出来；但不同项目格式没逐一验证，
-    所以路由层强制先「预览」，把内容给用户看一眼再决定传不传。
+    支持两种布局（由 `layout` 切换，唯一上传入口）：
+    - `single`（默认）：合并成一个 `{key: original}` JSON 文件，兼容旧工作流；
+    - `mirror`：按原游戏目录 1:1 镜像拆成 `<rel.parent>/<rel.name>.json`，每文件以
+      ParaTranz 标准 5 字段数组上传（保留 `context`，2026-12-10 项目 15382 实测通过）。
     """
-    from .extraction import export_upload_json, load_entries, normalize, validate
+    from pathlib import Path
+
+    from .extraction import (
+        export_paratranz_array,
+        export_upload_json,
+        group_entries_by_file,
+        load_entries,
+        normalize,
+        validate,
+    )
 
     # 与 import 同理：闸门放本层，三个入口共用
     _guard(ctx)
     dry = _dry_of(ctx, {"dry_run": dry_run})
     if not extraction_id:
         raise ValueError("缺少 extraction_id")
-    name = (filename or "").strip() or "extract.json"
-    if not name.lower().endswith(".json"):
-        # 平台按扩展名挑解析器；名字对不上就会出现"传上去了但没词条"
-        raise ValueError("上传文件名必须以 .json 结尾（平台按扩展名选解析器）")
+    mode = (layout or "single").strip().lower()
+    if mode not in ("single", "mirror"):
+        raise ValueError(f"未知的上传布局：{layout}（可选 single 或 mirror）")
 
     entries = load_entries(ctx.state_dir, extraction_id)
     report = validate(entries)
@@ -1036,25 +1042,123 @@ def tool_extraction_upload(
         if job and runner:
             runner.log(job, msg, level=level)
 
-    content = export_upload_json(merged)
+    if mode == "single":
+        name = (filename or "").strip() or "extract.json"
+        if not name.lower().endswith(".json"):
+            # 平台按扩展名挑解析器；名字对不上就会出现"传上去了但没词条"
+            raise ValueError("上传文件名必须以 .json 结尾（平台按扩展名选解析器）")
+        content = export_upload_json(merged)
+        log(
+            "准备上传 " + name + "：" + str(len(merged)) + " 条词条，"
+            + str(len(content)) + " 字节" + ("，目录 " + path if path else "")
+        )
+        if dry:
+            log("演练模式：不调用上传接口（内容 " + str(len(content)) + " 字节已就绪）",
+                level="warn")
+            return {"layout": "single", "file": None, "uploaded": 0,
+                    "would_upload": len(merged), "bytes": len(content), "dry_run": True}
+
+        item = ctx.client.create_file(name, content, path=path or "")
+        log(f"平台已建文件 id={item.id} name={item.name}", level="info")
+        return {
+            "layout": "single",
+            "file": {"id": item.id, "name": item.name, "path": path or ""},
+            "uploaded": len(merged),
+            "bytes": len(content),
+            "dry_run": False,
+        }
+
+    # ---- mirror 模式：严格按原目录 1:1 一文件一表批量上传
+    buckets, ungrouped = group_entries_by_file(merged)
+    if not buckets:
+        raise RuntimeError("没有任何带合法相对路径（<rel>::<locator>）的词条可供 1:1 镜像上传")
+
+    base_prefix = (path or "").replace("\\", "/").strip("/")
+    if base_prefix and (":" in base_prefix or ".." in base_prefix.split("/")):
+        raise ValueError(f"非法的目标目录前缀（不允许含 .. 或冒号）：{path!r}")
+    existing_names = {f.name.replace("\\", "/").strip("/") for f in ctx.client.list_files()}
+
+    plan: list[dict[str, Any]] = []
+    skipped_existing: list[str] = []
+    total_bytes = 0
+    for rel, rows in buckets.items():
+        if not rows:
+            continue
+        p_obj = Path(rel)
+        rel_dir = "" if p_obj.parent.as_posix() in ("", ".") else p_obj.parent.as_posix()
+        target_dir = "/".join(seg for seg in (base_prefix, rel_dir) if seg)
+        fname = f"{p_obj.name}.json"
+        full_name = f"{target_dir}/{fname}" if target_dir else fname
+        blob = export_paratranz_array(rows)
+        total_bytes += len(blob)
+        if full_name in existing_names:
+            skipped_existing.append(full_name)
+            continue
+        plan.append({
+            "source": rel,
+            "path": target_dir,
+            "filename": fname,
+            "full_name": full_name,
+            "count": len(rows),
+            "bytes": len(blob),
+            "blob": blob,
+        })
+
+    would_strings = sum(x["count"] for x in plan)
     log(
-        "准备上传 " + name + "：" + str(len(merged)) + " 条词条，"
-        + str(len(content)) + " 字节" + ("，目录 " + path if path else "")
+        f"1:1 镜像上传计划：共 {len(buckets)} 个源文件，待新建 {len(plan)} 个（{would_strings} 条），"
+        f"跳过已存在 {len(skipped_existing)} 个"
+        + (f"，无法归类 {len(ungrouped)} 条" if ungrouped else "")
     )
     if dry:
-        log("演练模式：不调用上传接口（内容 " + str(len(content)) + " 字节已就绪）",
-            level="warn")
-        return {"file": None, "uploaded": 0, "would_upload": len(merged),
-                "bytes": len(content), "dry_run": True}
+        log("演练模式：不调用上传接口", level="warn")
+        return {
+            "layout": "mirror",
+            "dry_run": True,
+            "file_count": len(plan),
+            "uploaded": 0,
+            "would_upload": would_strings,
+            "bytes": total_bytes,
+            "skipped_existing": skipped_existing,
+            "skipped_ungrouped": len(ungrouped),
+            "files": [{k: v for k, v in x.items() if k != "blob"} for x in plan[:100]],
+        }
 
-    item = ctx.client.create_file(name, content, path=path or "")
-    log(f"平台已建文件 id={item.id} name={item.name}", level="info")
-    return {
-        "file": {"id": item.id, "name": item.name, "path": path or ""},
-        "uploaded": len(merged),
-        "bytes": len(content),
+    created_files: list[dict[str, Any]] = []
+    failed_files: list[dict[str, str]] = []
+    uploaded_strings = 0
+    for idx, spec in enumerate(plan, 1):
+        if job and runner and runner.is_cancelled(job.id):
+            log(f"已取消，停止剩余 {len(plan) - idx + 1} 个文件上传", level="warn")
+            break
+        try:
+            item = ctx.client.create_file(spec["filename"], spec["blob"], path=spec["path"])
+            created_files.append({"id": item.id, "name": item.name, "count": spec["count"]})
+            uploaded_strings += spec["count"]
+            if idx == 1 or idx % 10 == 0 or idx == len(plan):
+                log(f"已上传 {idx}/{len(plan)}：{item.name}（{spec['count']} 条）")
+        except Exception as exc:  # noqa: BLE001 - 单文件失败不阻断其余文件，全部记入报告
+            failed_files.append({"file": spec["full_name"], "error": str(exc)})
+            log(f"上传失败 {spec['full_name']}：{exc}", level="error")
+
+    out = {
+        "layout": "mirror",
         "dry_run": False,
+        "file_count": len(created_files),
+        "uploaded": uploaded_strings,
+        "bytes": total_bytes,
+        "created_files": created_files[:100],
+        "skipped_existing": skipped_existing,
+        "skipped_ungrouped": len(ungrouped),
+        "failed_files": failed_files[:50],
+        "failed_count": len(failed_files),
     }
+    if plan and not created_files and failed_files:
+        raise ToolFailed(
+            f"1:1 镜像上传全部失败（{len(failed_files)} 个文件，首错：{failed_files[0]['error']}）",
+            out,
+        )
+    return out
 
 
 def tool_extractor_generate(
@@ -1075,7 +1179,14 @@ def tool_extractor_generate(
     if not game_dir:
         raise ValueError("缺少 game_dir")
     log = (lambda m: runner.log(job, m)) if (job and runner) else None
-    res = generate(ctx.llm_for("extractor"), ctx.state_dir, game_dir, hint, on_log=log)
+    res = generate(
+        ctx.llm_for("extractor"),
+        ctx.state_dir,
+        game_dir,
+        hint,
+        on_log=log,
+        extensions=getattr(ctx, "extensions", None),
+    )
     if job and runner:
         t = res["trial"]
         runner.log(
@@ -1110,7 +1221,13 @@ def tool_extractor_improve(
         raise ValueError("缺少 game_dir")
     log = (lambda m: runner.log(job, m)) if (job and runner) else None
     res = improve(
-        ctx.llm_for("extractor"), ctx.state_dir, extractor_id, game_dir, feedback, on_log=log
+        ctx.llm_for("extractor"),
+        ctx.state_dir,
+        extractor_id,
+        game_dir,
+        feedback,
+        on_log=log,
+        extensions=getattr(ctx, "extensions", None),
     )
     if job and runner:
         t = res["trial"]
@@ -1135,6 +1252,9 @@ def tool_writeback(
     accept_risk: Any = False,
     dry_run: Any = None,
     platform_file: int = 0,
+    special_dir: str = "",
+    check_placeholders: Any = True,
+    syntax_check: Any = True,
     job=None,
     runner=None,
     **_: Any,
@@ -1157,6 +1277,14 @@ def tool_writeback(
     # 这样 `POST /api/jobs` 直投也不会绕过它。
     dry = _dry_of(ctx, {"dry_run": dry_run})
     in_place_flag = as_bool(in_place, name="in_place")
+    check_ph_flag = as_bool(
+        True if check_placeholders is None else check_placeholders,
+        name="check_placeholders",
+    )
+    syntax_flag = as_bool(
+        True if syntax_check is None else syntax_check,
+        name="syntax_check",
+    )
     if not extraction_id:
         raise ValueError("缺少 extraction_id")
     if in_place_flag and not dry and not as_bool(accept_risk, name="accept_risk"):
@@ -1180,6 +1308,9 @@ def tool_writeback(
             in_place=in_place_flag,
             dry_run=dry,
             platform_file=int(platform_file) or None,
+            special_dir=str(special_dir or "").strip(),
+            check_placeholders=check_ph_flag,
+            syntax_check=syntax_flag,
             log=log,
         )
     except WritebackError as exc:
@@ -1426,8 +1557,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description_en": "Package the extraction as a JSON file and upload it; the platform "
                           "parses it per the project format and creates strings automatically "
                           "(json-format projects only)",
-        "params": {"extraction_id": "提取记录 id", "filename": "上传文件名（须 .json 结尾）",
-                   "path": "目标目录（可选，如 locale/）", "force": "跳过校验错误"},
+        "params": {"extraction_id": "提取记录 id",
+                   "layout": "single 单文件 / mirror 按原目录 1:1 镜像（保留 context）",
+                   "filename": "单文件模式的上传文件名（须 .json 结尾）",
+                   "path": "目标目录前缀（可选，如 locale/）", "force": "跳过校验错误"},
         "writes": True,
         "agent": "confirm",   # /api/agent 能否直接执行（缺标记=拦）
         "endpoint": "POST /projects/{id}/files",
@@ -1441,6 +1574,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "params": {"extraction_id": "提取记录 id", "min_stage": "译文门槛 1/3/5",
                    "out_dir": "输出目录（空=游戏目录旁的 <游戏目录>_cn）",
                    "mode": "mirror 整包镜像 / patch 仅改动文件",
+                   "special_dir": "静态特例目录（字体/图片，可选）",
+                   "check_placeholders": "落盘前校验占位符一致（默认 true）",
+                   "syntax_check": "回写后做语法校验（默认 true）",
                    "in_place": "原地修改游戏文件（危险，需 accept_risk）",
                    "dry_run": "仅预览，不落盘"},
         "writes": True,

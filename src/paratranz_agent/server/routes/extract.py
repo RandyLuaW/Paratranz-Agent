@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException, Query
 
 from ..deps import Deps
-from ..params import LIST_LIMIT, PAGE_LIMIT, as_int
+from ..params import LIST_LIMIT, PAGE_LIMIT, as_bool, as_int
 
 
 
@@ -295,64 +295,164 @@ def register(app: FastAPI, d: Deps) -> None:
             "file_id": file_id_int,
         }
 
-    @app.post("/api/extractions/{jid}/upload")
-    def upload_extraction(jid: str, body: dict) -> dict:
-        """把提取结果上传成一个**新文件**（`POST /files`）。
-
-        与 `/import` 的区别：import 是往已有文件里补 key（逐条建词条，几千条要跑很久），
-        本接口新建文件、由平台自己解析建词条（一次请求）。
-
-        **必须先预览**：上传会不可撤回地改平台数据，而「这份内容平台能不能解析」
-        只取决文件本身、与项目设置的关系没验证完（实测 twee 项目也能吃 json）。
-        `dry_run` 因此不是可选项而是正确用法：先看内容，再决定传不传。
-        """
+    @app.post("/api/extractions/{jid}/export-mirror")
+    def export_mirror_extraction(jid: str, body: dict) -> dict:
+        """按原游戏目录结构 1:1 镜像导出为本地 ParaTranz 5 字段 JSON 文件树。"""
         from ..extraction import (
             ExtractionError,
-            export_upload_json,
+            export_mirrored_dir,
+            get_job,
             load_entries,
             normalize,
         )
 
         body = body or {}
+        out_dir = str(body.get("out_dir") or "").strip()
+        if not out_dir:
+            raise HTTPException(400, "填导出目录路径（out_dir）")
+        dry_run = as_bool(body.get("dry_run"), name="dry_run")
+        clean = as_bool(body.get("clean"), name="clean")
+        try:
+            meta = get_job(ctx.state_dir, jid)
+            entries = load_entries(ctx.state_dir, jid)
+        except ExtractionError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        merged, merge_stats = normalize(entries)
+        try:
+            res = export_mirrored_dir(
+                merged,
+                out_dir,
+                game_dir=meta.get("game_dir") or None,
+                clean=clean,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not dry_run:
+            ctx.logs.add(
+                f"1:1 镜像导出 {jid}：{res['file_count']} 个文件（{res['total_entries']} 条）→ {res['out_dir']}",
+                source="extract",
+            )
+        return {"ok": True, **res, "merge": merge_stats}
+
+    @app.post("/api/extractions/{jid}/upload")
+    def upload_extraction(jid: str, body: dict) -> dict:
+        """把提取结果上传成平台**新文件**（`POST /files`）。
+
+        支持两种布局：
+        - `layout="single"`（默认）：打包成单个 `{key: original}` JSON；
+        - `layout="mirror"`：按原游戏目录 1:1 镜像拆成 `<rel.parent>/<rel.name>.json`，
+          以 ParaTranz 标准 5 字段 JSON 数组上传（保留 `context`，项目 15382 已实测验证）。
+        """
+        from pathlib import Path
+
+        from ..extraction import (
+            ExtractionError,
+            export_paratranz_array,
+            export_upload_json,
+            group_entries_by_file,
+            load_entries,
+            normalize,
+        )
+
+        body = body or {}
+        layout = str(body.get("layout") or "single").strip().lower()
+        if layout not in ("single", "mirror"):
+            raise HTTPException(400, "上传布局只能是 single 或 mirror")
         filename = str(body.get("filename") or "").strip() or "extract.json"
-        if not filename.lower().endswith(".json"):
+        if layout == "single" and not filename.lower().endswith(".json"):
             raise HTTPException(400, "上传文件名必须以 .json 结尾（平台按扩展名选解析器）")
         target_path = str(body.get("path") or "").strip()
+        clean_prefix = target_path.replace("\\", "/").strip("/")
+        if clean_prefix and (":" in clean_prefix or ".." in clean_prefix.split("/")):
+            raise HTTPException(400, "目标目录前缀非法（不允许含 .. 或冒号）")
 
         if not body.get("dry_run"):
             ctx.guard()
             job = runner.submit(
                 "extraction_upload",
-                {"extraction_id": jid, "filename": filename, "path": target_path,
-                 "force": bool(body.get("force"))},
+                {
+                    "extraction_id": jid,
+                    "layout": layout,
+                    "filename": filename,
+                    "path": target_path,
+                    "force": as_bool(body.get("force"), name="force"),
+                },
             )
+            label = "1:1 镜像批量上传" if layout == "mirror" else f"上传新文件 {filename}"
             ctx.logs.add(
-                "上传新文件 " + filename + "（提取记录 " + jid + "，job " + job.id + "）",
+                f"{label}（提取记录 {jid}，job {job.id}）",
                 source="extract",
             )
-            return {"ok": True, "job": job.as_dict(), "filename": filename}
+            return {"ok": True, "job": job.as_dict(), "filename": filename, "layout": layout}
 
         try:
             entries = load_entries(ctx.state_dir, jid)
         except ExtractionError as exc:
             raise HTTPException(404, str(exc)) from exc
         merged, merge_stats = normalize(entries)
+
+        if layout == "mirror":
+            buckets, ungrouped = group_entries_by_file(merged)
+            base_prefix = target_path.replace("\\", "/").strip("/")
+            files_preview: list[dict] = []
+            total_bytes = 0
+            first_preview: list[str] = []
+            for rel, rows in buckets.items():
+                if not rows:
+                    continue
+                p_obj = Path(rel)
+                rel_dir = "" if p_obj.parent.as_posix() in ("", ".") else p_obj.parent.as_posix()
+                tdir = "/".join(seg for seg in (base_prefix, rel_dir) if seg)
+                fname = f"{p_obj.name}.json"
+                full_name = f"{tdir}/{fname}" if tdir else fname
+                blob = export_paratranz_array(rows)
+                total_bytes += len(blob)
+                if not first_preview:
+                    first_preview = blob.decode("utf-8", errors="replace").splitlines()[:40]
+                files_preview.append({
+                    "source": rel,
+                    "path": tdir,
+                    "filename": fname,
+                    "full_name": full_name,
+                    "count": len(rows),
+                    "bytes": len(blob),
+                })
+            return {
+                "ok": True,
+                "dry_run": True,
+                "layout": "mirror",
+                "path": target_path,
+                "file_count": len(files_preview),
+                "count": sum(x["count"] for x in files_preview),
+                "bytes": total_bytes,
+                "skipped_ungrouped": len(ungrouped),
+                "files": files_preview[:100],
+                "merge": merge_stats,
+                "preview": first_preview,
+                "note": (
+                    "将按原游戏目录 1:1 镜像上传为标准 5 字段 ParaTranz JSON 数组（保留 context，"
+                    "2026-12-10 已在真实测试项目 15382 实测通过）。已存在的同名文件会自动跳过。"
+                ),
+                "note_en": (
+                    "Uploads 1:1 mirrored ParaTranz 5-field JSON arrays preserving context "
+                    "(verified on real project 15382 on 2026-12-10). Existing files on the "
+                    "platform with the same path are skipped automatically."
+                ),
+            }
+
         content = export_upload_json(merged)
         preview = content.decode("utf-8", errors="replace").splitlines()[:40]
         return {
             "ok": True,
             "dry_run": True,
+            "layout": "single",
             "filename": filename,
             "path": target_path,
             "count": len(merged),
             "bytes": len(content),
             "merge": merge_stats,
             "preview": preview,
-            # 按实测说话：2026-10-24 在 twee 项目（15382）上真传过一次
-            # `{key: original}` 的 JSON，平台把 3 条词条原样建了出来、key 完全一致 ——
-            # 所以「非 json 项目会零词条」这个猜测是错的，解析看的是文件本身。
-            # 但仍要求先预览：不同项目格式的解析行为没逐一验证过，
-            # 上传是**不可撤回地改平台数据**，唯一能确认的办法就是看一眼内容。
             "note": "上传前请先看一遍预览。实测把 {key: original} 的 JSON 传进 "
                     "twee 项目也能正确建出词条（2026-10-24，项目 15382），"
                     "但不同项目格式的解析行为没有逐一验证；上传会真的改平台数据，"

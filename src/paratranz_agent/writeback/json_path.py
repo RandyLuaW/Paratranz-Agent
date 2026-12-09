@@ -254,13 +254,27 @@ def apply_json(
     edits: list[_Edit] = []
     # 已经是目标译文的条目：不用改文件，但确实算写成功，最后一起按入参顺序回报
     already: list[tuple[int, str]] = []
+    # RFC 6901 JSON Pointer 查表索引（惰性构建）：合法 JSON 同一节点不可能既是对象又是数组，
+    # 因此把路径步统一转 str 后与 spans 天然一一对应，继续享受零重序列化的手术式替换。
+    pointer_spans: dict[tuple[str, ...], tuple[int, int, str]] | None = None
     for seq, it in enumerate(items):
         try:
             parsed = parse_locator(it.key.split("::", 1)[-1])
         except LocatorError as exc:
             res.unsupported.append(f"{it.key}（{exc}）")
             continue
-        span = spans.get(parsed.steps)
+        if parsed.family != "json":
+            res.unsupported.append(it.key)
+            continue
+        if parsed.pointer:
+            if pointer_spans is None:
+                pointer_spans = {
+                    tuple(str(step) for step in path): sp
+                    for path, sp in spans.items()
+                }
+            span = pointer_spans.get(parsed.pointer)
+        else:
+            span = spans.get(parsed.steps)
         if span is None:
             res.missing.append(it.key)
             continue
