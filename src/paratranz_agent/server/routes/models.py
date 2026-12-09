@@ -14,6 +14,10 @@ def register(app: FastAPI, d: Deps) -> None:
         d.store,
     )
 
+    # 模型页需要的那几项。`masked()` 里还有账号级字段（token 尾号等），
+    # 与本页无关，没必要在第二个接口里再暴露一遍。
+    VIEW_KEYS = ("providers", "routing", "tasks", "effective", "effective_note", "configured")
+
     def _providers_view() -> dict:
         """模型页视图。
 
@@ -21,7 +25,8 @@ def register(app: FastAPI, d: Deps) -> None:
         providers/routing/tasks/effective，于是「有效模型」有两处算法，
         加原因码时必然漏一处。视图只有一个来源。
         """
-        return store.load().masked()
+        d = store.load().masked()
+        return {k: d[k] for k in VIEW_KEYS}
 
     @app.get("/api/providers")
     def list_providers() -> dict:
