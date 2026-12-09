@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +132,7 @@ class FakeParaTranz:
         else:
             self.state = state or _seed()
         self._next_id = self.state.get("_next_id") or {"task": 900, "term": 100, "ann": 500, "taskfile": 1, "string": 90000}
+        self._lock = threading.Lock()
 
     def _save(self) -> None:
         if not self.persist_path:
@@ -186,9 +188,10 @@ class FakeParaTranz:
 
     # --------------------------------------------------------------- handler
     def handler(self, request: httpx.Request) -> httpx.Response:
-        resp = self._dispatch(request)
-        self._save()
-        return resp
+        with self._lock:
+            resp = self._dispatch(request)
+            self._save()
+            return resp
 
     def _dispatch(self, request: httpx.Request) -> httpx.Response:
         url = request.url

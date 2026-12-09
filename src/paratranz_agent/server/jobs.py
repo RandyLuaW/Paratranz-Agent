@@ -23,7 +23,7 @@ from typing import Any, Callable
 # 单个任务最多保留多少条日志、整个 runner 最多记住多少个任务。
 # `_order` 原本就有 maxlen，但 `jobs` 字典没有 —— deque 从左边溢出时没人删字典里的
 # 对应条目，于是「最近 200 个任务」的列表和「全部任务」的字典越走越远。
-MAX_JOB_LOGS = 500
+MAX_JOB_LOGS = 2000
 MAX_JOB_ITEMS = 300
 # 最多记住多少个**已结束**的任务。这个上限只管历史，不管排队 ——
 # 排队中的任务是"活的"，删掉它就永远不执行、GET 404、cancel 返回 False、
@@ -60,6 +60,7 @@ class Job:
     # 日志只用来看最近发生了什么，给个上限：长跑任务（全量校对 9000 条）
     # 每个 job 挂几千条 dict，字典又没有淘汰机制，内存只会一直涨。
     logs: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_JOB_LOGS))
+    log_total: int = 0
     # 逐条进度（词条级）。界面用它显示"AI 此刻在处理哪些词条"，
     # 刷新页面后也能靠它恢复最近一段现场；只留最近 300 条，不参与判定。
     items: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_JOB_ITEMS))
@@ -79,6 +80,7 @@ class Job:
             "result": self.result,
             "error": self.error,
             "origin": self.origin,
+            "log_total": self.log_total,
             "duration": (
                 round((self.finished_at or time.time()) - self.started_at, 1)
                 if self.started_at
@@ -86,13 +88,18 @@ class Job:
             ),
         }
         if with_logs:
-            d["logs"] = list(self.logs)[-200:]
+            d["logs"] = list(self.logs)[-500:]
             d["items"] = list(self.items)[-100:]
         return d
 
 
 class EventBus:
-    """每个订阅者一个 Queue；发布时不阻塞（满了丢最旧）。"""
+    """每个订阅者一个 Queue；发布时不阻塞。
+
+    大批次翻译会短时间涌出上百条 `item` 逐条预览事件：为了不让高密度的 `item`
+    把关键的 `log` / `job` 状态事件顶出队列，队列扩容至 4000，且积压超 3000 时
+    只丢弃多余的 `item` 预览事件，确保日志与任务终态不丢失。
+    """
 
     def __init__(self, history: int = 300):
         self._subs: set[queue.Queue] = set()
@@ -100,7 +107,7 @@ class EventBus:
         self._history: deque[dict] = deque(maxlen=history)
 
     def subscribe(self) -> queue.Queue:
-        q: queue.Queue = queue.Queue(maxsize=1000)
+        q: queue.Queue = queue.Queue(maxsize=4000)
         with self._lock:
             self._subs.add(q)
         # 补发最近事件，避免刷新页面后日志空白
@@ -117,10 +124,15 @@ class EventBus:
 
     def publish(self, event: dict) -> None:
         event = {"ts": time.time(), **event}
-        self._history.append(event)
+        is_item = event.get("type") == "item"
+        # 历史缓冲只留关键事件（log / job / settings），不被 item 刷屏冲空
+        if not is_item:
+            self._history.append(event)
         with self._lock:
             subs = list(self._subs)
         for q in subs:
+            if is_item and q.qsize() >= 3000:
+                continue
             try:
                 q.put_nowait(event)
             except queue.Full:
@@ -217,6 +229,7 @@ class JobRunner:
     def log(self, job: Job, msg: str, *, level: str = "info") -> None:
         entry = {"ts": time.time(), "level": level, "msg": msg}
         job.logs.append(entry)
+        job.log_total += 1
         self.bus.publish({"type": "log", "job_id": job.id, "entry": entry})
         if self.sink is not None:
             try:

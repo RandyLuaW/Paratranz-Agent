@@ -338,6 +338,7 @@ function connectSSE() {
     try { data = JSON.parse(ev.data); } catch { return; }
     if (data.type === 'log') {
       pushLog(data.entry);
+      if (data.job_id && data.entry) appendJobLog(data.job_id, data.entry);
     } else if (data.type === 'job') {
       pushLog({ ts: data.ts, level: data.job.status === 'failed' ? 'error' : 'info',
                 msg: `任务 ${data.job.tool} → ${data.job.status}` });
@@ -639,11 +640,68 @@ function jobCard(j) {
           </ul>
         </div>` : ''}
       ${j.result ? `<pre class="result">${esc(JSON.stringify(j.result, null, 2))}</pre>` : ''}
-      ${j.logs && j.logs.length
-        ? `<pre class="result">${j.logs.map((l) => `[${fmtTime(l.ts)}] ${esc(l.msg)}`).join('\n')}</pre>`
-        : '<div class="muted" style="font-size:12.5px">暂无日志</div>'}
+      ${(() => {
+        const logs = Array.isArray(j.logs) ? j.logs : [];
+        const total = Math.max(logs.length, Number(j.log_total || 0));
+        if (!logs.length) {
+          return '<div class="muted job-logs-empty" style="font-size:12.5px">暂无日志</div>';
+        }
+        const meta = total > logs.length
+          ? `${t('任务日志')}（${t('显示最近')} ${logs.length} / ${t('共')} ${total} ${t('条')}）`
+          : `${t('任务日志')}（${logs.length} ${t('条')}）`;
+        return `<div class="job-log-head"><span class="job-log-count">${meta}</span></div>`
+          + `<pre class="result job-logs">${logs.map((l) => `[${fmtTime(l.ts)}] ${esc(l.msg)}`).join('\n')}</pre>`;
+      })()}
     </div>
   </div>`;
+}
+
+/* 收到某任务的实时 SSE 日志：同步进内存并原地追加到已展开的任务卡片（不重绘整页） */
+function appendJobLog(jobId, entry) {
+  if (!jobId || !entry) return;
+  const job = (state.jobs || []).find((x) => x.id === jobId);
+  if (job) {
+    if (!Array.isArray(job.logs)) job.logs = [];
+    job.logs.push(entry);
+    if (job.logs.length > 500) job.logs.splice(0, job.logs.length - 500);
+    job.log_total = Math.max(job.logs.length, Number(job.log_total || 0) + 1);
+  }
+  if (state.view !== 'jobs' || !state.openJobs.has(jobId)) return;
+  const list = $('#jobList');
+  if (!list) return;
+  const card = [...list.querySelectorAll('.job')].find((el) => el.dataset.job === jobId);
+  if (!card) return;
+  const bd = card.querySelector('.bd');
+  if (!bd) return;
+  let pre = bd.querySelector('.job-logs');
+  const line = `[${fmtTime(entry.ts)}] ${entry.msg || ''}`;
+  if (!pre) {
+    const empty = bd.querySelector('.job-logs-empty');
+    if (empty) empty.remove();
+    const hd = document.createElement('div');
+    hd.className = 'job-log-head';
+    hd.innerHTML = `<span class="job-log-count">${t('任务日志')}（1 ${t('条')}）</span>`;
+    pre = document.createElement('pre');
+    pre.className = 'result job-logs';
+    pre.textContent = line;
+    bd.appendChild(hd);
+    bd.appendChild(pre);
+    pre.scrollTop = pre.scrollHeight;
+    return;
+  }
+  const nearBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 40;
+  const lines = pre.textContent ? pre.textContent.split('\n') : [];
+  lines.push(line);
+  if (lines.length > 500) lines.splice(0, lines.length - 500);
+  pre.textContent = lines.join('\n');
+  const cnt = bd.querySelector('.job-log-count');
+  if (cnt && job) {
+    const total = Math.max(job.logs.length, Number(job.log_total || 0));
+    cnt.textContent = total > job.logs.length
+      ? `${t('任务日志')}（${t('显示最近')} ${job.logs.length} / ${t('共')} ${total} ${t('条')}）`
+      : `${t('任务日志')}（${job.logs.length} ${t('条')}）`;
+  }
+  if (nearBottom) pre.scrollTop = pre.scrollHeight;
 }
 
 function bindJobCards(root) {
@@ -728,7 +786,9 @@ async function refreshJobs(rerender = false) {
     const prevById = new Map((state.jobs || []).map((j) => [j.id, j]));
     state.jobs = (jobs || []).map((j) => {
       const old = prevById.get(j.id);
-      return old && old.logs && old.logs.length ? { ...j, logs: old.logs } : j;
+      return old && old.logs && old.logs.length
+        ? { ...j, logs: old.logs, log_total: Math.max(Number(j.log_total || 0), Number(old.log_total || 0)) }
+        : j;
     });
     const running = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
     const badge = $('#badgeJobs');
@@ -737,6 +797,28 @@ async function refreshJobs(rerender = false) {
     if (alive) hydrateLive(alive.id);
     if (rerender || state.view === 'jobs') render();
     else if (state.view === 'overview') renderRecentJobs();
+
+    // 已展开的任务卡片重新拉取最新权威日志（解决刷新/结束后仍停留在旧日志快照的问题）
+    const openIds = [...state.openJobs].filter((id) => state.jobs.some((j) => j.id === id)).slice(0, 8);
+    if (openIds.length && (rerender || state.view === 'jobs')) {
+      const ep = renderEpoch;
+      await Promise.all(openIds.map(async (id) => {
+        try {
+          const { job } = await api('GET', `/api/jobs/${id}`);
+          if (!job) return;
+          const idx = state.jobs.findIndex((x) => x.id === id);
+          if (idx >= 0) state.jobs[idx] = { ...state.jobs[idx], ...job };
+          if (state.view === 'jobs' && ep === renderEpoch) {
+            const list = $('#jobList');
+            const card = list && [...list.querySelectorAll('.job')].find((el) => el.dataset.job === id);
+            if (card) {
+              card.outerHTML = jobCard(state.jobs[idx] || job);
+              bindJobCards(list);
+            }
+          }
+        } catch { /* 静默 */ }
+      }));
+    }
   } catch { /* 静默 */ }
 }
 
@@ -1124,7 +1206,16 @@ function pushItems(jobId, items, ts) {
     ordered.slice(0, state.live.size - 400).forEach(([k]) => state.live.delete(k));
   }
   applyLiveItems(items);   // 词条列表/文件视图就地刷新
-  paintLive();
+  schedulePaintLive();
+}
+
+/* 大批次翻译会短时间涌出上百帧 item 事件，节流到 ~150ms 合并重绘，避免主线程卡死拖慢日志刷新 */
+function schedulePaintLive() {
+  if (state._livePaintTimer) return;
+  state._livePaintTimer = setTimeout(() => {
+    state._livePaintTimer = null;
+    paintLive();
+  }, 150);
 }
 
 /* 把 AI 的产出/判定就地写回已渲染的词条行（不重绘整页）。
@@ -1372,6 +1463,7 @@ function batchBarHtml() {
     ${stageBtns}
     <button class="btn sm" data-bclear="1">清空译文</button>
     <button class="btn sm primary" data-bretrans="1">重译选中</button>
+    <button class="btn sm" data-binv="1">${t('反选本页')}</button>
     <button class="btn sm" data-bnone="1">取消选择</button>
   </div>`;
 }
@@ -1381,6 +1473,23 @@ function paintBatchBar() {
   if (!host) return;
   host.innerHTML = batchBarHtml();
   bindBatchActions();
+  syncPickAllState(document);
+}
+
+function syncPickAllState(root) {
+  const scope = root || document;
+  const all = scope.querySelector('#stPickAll') || scope.querySelector('#fpPickAll');
+  if (!all) return;
+  const boxes = [...scope.querySelectorAll('[data-pick]')]
+    .filter((box) => box.offsetParent !== null);
+  if (!boxes.length) {
+    all.checked = false;
+    all.indeterminate = false;
+    return;
+  }
+  const checkedN = boxes.filter((b) => b.checked).length;
+  all.checked = checkedN === boxes.length;
+  all.indeterminate = checkedN > 0 && checkedN < boxes.length;
 }
 
 function bindBatchActions() {
@@ -1393,6 +1502,20 @@ function bindBatchActions() {
   if (clr) clr.onclick = () => batchApply('clear');
   const rt = host.querySelector('[data-bretrans]');
   if (rt) rt.onclick = batchRetranslate;
+  const inv = host.querySelector('[data-binv]');
+  if (inv) {
+    inv.onclick = () => {
+      const boxes = [...document.querySelectorAll('[data-pick]')]
+        .filter((box) => box.offsetParent !== null);
+      boxes.forEach((box) => {
+        const id = Number(box.dataset.pick);
+        box.checked = !box.checked;
+        if (box.checked) state.batch.add(id);
+        else state.batch.delete(id);
+      });
+      paintBatchBar();
+    };
+  }
   const none = host.querySelector('[data-bnone]');
   if (none) {
     none.onclick = () => {
@@ -1404,9 +1527,28 @@ function bindBatchActions() {
 
 function bindBatch(root) {
   if (!root) return;
-  root.querySelectorAll('[data-pick]').forEach((box) => {
-    // 勾选不能顺带把详情卡打开：这一格在可点击的行里
-    box.onclick = (ev) => ev.stopPropagation();
+  let lastIdx = -1;
+  const allBoxes = [...root.querySelectorAll('[data-pick]')];
+  allBoxes.forEach((box, idx) => {
+    // 勾选不能顺带把详情卡打开：这一格在可点击的行里；支持 Shift+点击连选
+    box.onclick = (ev) => {
+      ev.stopPropagation();
+      if (ev.shiftKey && lastIdx >= 0 && lastIdx !== idx) {
+        const lo = Math.min(lastIdx, idx);
+        const hi = Math.max(lastIdx, idx);
+        const want = box.checked;
+        for (let i = lo; i <= hi; i++) {
+          const b = allBoxes[i];
+          if (b.offsetParent === null) continue;
+          b.checked = want;
+          const sid = Number(b.dataset.pick);
+          if (want) state.batch.add(sid);
+          else state.batch.delete(sid);
+        }
+        paintBatchBar();
+      }
+      lastIdx = idx;
+    };
     box.onchange = () => {
       const id = Number(box.dataset.pick);
       if (box.checked) state.batch.add(id);
@@ -1430,6 +1572,7 @@ function bindBatch(root) {
       paintBatchBar();
     };
   }
+  syncPickAllState(root);
   bindBatchActions();
 }
 
@@ -2189,6 +2332,7 @@ function provForm(d, p) {
         <button class="btn" id="testAllBtn">检查全部</button>
       </div>
     </div>
+    <div id="mBatchBar" class="m-batch-bar" style="${p.models.length ? '' : 'display:none'}"></div>
     <div id="modelRows">${modelRows(p)}</div>
     <div id="mSearchHint" class="empty" style="display:none"></div>
     <div id="discoverBox"></div>
@@ -2201,6 +2345,7 @@ function modelRows(p) {
   }
   return `<table>
     <thead><tr>
+      <th style="width:30px"><input type="checkbox" id="mPickAll" title="${t('全选当前')}"></th>
       <th>模型</th><th style="width:180px">能力</th>
       <th style="width:110px">连接</th><th style="width:150px"></th>
     </tr></thead>
@@ -2216,13 +2361,14 @@ function modelRows(p) {
         const caps = (m.capabilities || []).map(
           (c) => `<span class="tag">${esc(CAP_LABEL[c] || c)}</span>`).join(' ');
         return `<tr data-mid="${esc(m.id)}">
+          <td><input type="checkbox" class="m_pick" value="${esc(m.id)}"></td>
           <td>
             <div><b>${esc(m.name || m.id)}</b>${m.enabled ? '' : ' <span class="tag w">停用</span>'}</div>
             <div class="mono dim" style="font-size:10.5px">${esc(m.id)}</div>
             ${m.context_window ? `<div class="dim" style="font-size:10.5px">上下文 ${fmtNum(m.context_window)}</div>` : ''}
           </td>
           <td>${caps || '<span class="dim">—</span>'}</td>
-          <td>${lat}</td>
+          <td class="m_lat">${lat}</td>
           <td style="text-align:right;white-space:nowrap">
             <label class="switch" style="display:inline-flex;margin-right:6px">
               <input type="checkbox" class="m_en" ${m.enabled ? 'checked' : ''} title="启用">
@@ -2299,15 +2445,19 @@ function bindProvForm(main, d, p) {
       }
       box.innerHTML = `
         <div class="discover">
-          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px">
             <b>探测到 ${r.count} 个模型</b>
-            <div class="row">
+            <div class="row" style="flex-wrap:wrap;gap:6px">
+              <input class="field" id="dSearch" placeholder="${t('过滤探测结果…')}" style="width:160px">
+              <button class="btn sm" id="dSelAll">${t('全选未配置')}</button>
+              <button class="btn sm" id="dSelInv">${t('反选')}</button>
+              <button class="btn sm" id="dSelNone">${t('取消全选')}</button>
               <button class="btn sm" id="addAllNew">全部添加未配置的</button>
               <button class="btn sm" id="closeDiscover">关闭</button>
             </div>
           </div>
           <div class="dlist">
-            ${r.models.map((m) => `<label class="ditem">
+            ${r.models.map((m) => `<label class="ditem" data-did="${esc(m.id.toLowerCase())}">
               <input type="checkbox" class="d_chk" value="${esc(m.id)}" ${m.configured ? 'disabled' : ''}>
               <span class="mono">${esc(m.id)}</span>
               ${m.configured ? '<span class="tag ok">已配置</span>' : ''}
@@ -2315,33 +2465,64 @@ function bindProvForm(main, d, p) {
           </div>
           <div class="row" style="margin-top:8px">
             <button class="btn primary" id="addPicked">添加选中</button>
+            <span class="dim" id="dPickInfo" style="font-size:11.5px"></span>
           </div>
         </div>`;
+      const visDiscoverBoxes = () => Array.from(box.querySelectorAll('.d_chk:not(:disabled)'))
+        .filter((x) => {
+          const row = x.closest('.ditem');
+          return !row || row.style.display !== 'none';
+        });
+      const syncDiscoverCount = () => {
+        const n = box.querySelectorAll('.d_chk:checked').length;
+        const btn = $('#addPicked', box);
+        if (btn) btn.textContent = n ? `${t('添加选中')} (${n})` : t('添加选中');
+        const info = $('#dPickInfo', box);
+        if (info) info.textContent = n ? `${t('已选')} ${n} ${t('项')}` : '';
+      };
+      box.querySelectorAll('.d_chk').forEach((c) => { c.onchange = syncDiscoverCount; });
+      const dSearch = $('#dSearch', box);
+      if (dSearch) {
+        dSearch.oninput = () => {
+          const q = dSearch.value.trim().toLowerCase();
+          box.querySelectorAll('.ditem').forEach((row) => {
+            row.style.display = !q || (row.dataset.did || '').includes(q) ? '' : 'none';
+          });
+        };
+      }
+      $('#dSelAll', box).onclick = () => {
+        visDiscoverBoxes().forEach((c) => { c.checked = true; });
+        syncDiscoverCount();
+      };
+      $('#dSelInv', box).onclick = () => {
+        visDiscoverBoxes().forEach((c) => { c.checked = !c.checked; });
+        syncDiscoverCount();
+      };
+      $('#dSelNone', box).onclick = () => {
+        box.querySelectorAll('.d_chk:checked').forEach((c) => { c.checked = false; });
+        syncDiscoverCount();
+      };
       const addModels = async (ids) => {
-        let done = 0;
         try {
-          for (const mid of ids) {
-            await api('POST', `/api/providers/${encodeURIComponent(p.id)}/models`,
-              { id: mid, enabled: true, capabilities: ['text'] });
-            done += 1;
-          }
-          toast(`已添加 ${done} 个模型`);
+          const res = await api('POST', `/api/providers/${encodeURIComponent(p.id)}/models/batch`,
+            { action: 'add', ids });
+          toast(`已添加 ${res.count || 0} 个模型${res.skipped ? `（跳过 ${res.skipped}）` : ''}`);
         } catch (e) {
-          toast(`添加中断：成功 ${done}/${ids.length} —— ${e.message}`, true);
+          toast(e.message, true);
         }
         renderModels(main);
       };
-      $('#addPicked').onclick = () => {
+      $('#addPicked', box).onclick = () => {
         const ids = Array.from(box.querySelectorAll('.d_chk:checked')).map((x) => x.value);
         if (!ids.length) return toast('先勾选模型', true);
         addModels(ids);
       };
-      $('#addAllNew').onclick = () => {
-        const ids = Array.from(box.querySelectorAll('.d_chk:not(:disabled)')).map((x) => x.value);
+      $('#addAllNew', box).onclick = () => {
+        const ids = visDiscoverBoxes().map((x) => x.value);
         if (!ids.length) return toast('没有可添加的新模型', true);
         addModels(ids);
       };
-      $('#closeDiscover').onclick = () => { box.innerHTML = ''; };
+      $('#closeDiscover', box).onclick = () => { box.innerHTML = ''; };
     } catch (e) {
       box.innerHTML = `<div style="color:var(--err);margin-top:10px;font-size:12px">${esc(e.message)}</div>`;
     }
@@ -2370,6 +2551,75 @@ function bindProvForm(main, d, p) {
   // 搜索框：按行文本过滤（模型 id / 显示名 / 能力都算命中）。
   // 刻意**不重绘表格**：行内的启用开关、测试、删除都是在上面绑好的，
   // 重绘会把这些处理器一起丢掉，点了没反应。
+  const visibleModelRows = () => [...main.querySelectorAll('#modelRows tbody tr')]
+    .filter((tr) => tr.style.display !== 'none');
+
+  const runModelBatch = async (action, ids) => {
+    if (!ids.length) return toast(t('先勾选模型'), true);
+    if (action === 'delete') {
+      const msg = isEn()
+        ? `Delete ${ids.length} selected model(s)?`
+        : `确定批量删除选中的 ${ids.length} 个模型？`;
+      if (!(await askConfirm(msg))) return;
+    }
+    try {
+      const r = await api('POST', `/api/providers/${encodeURIComponent(p.id)}/models/batch`,
+        { action, ids });
+      if (action === 'delete') ids.forEach((mid) => { delete modelTestCache[`${p.id}::${mid}`]; });
+      const label = action === 'enable' ? t('已启用') : (action === 'disable' ? t('已停用') : t('已删除'));
+      toast(`${label} ${r.count || 0} ${t('个模型')}`);
+      renderModels(main);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  const syncModelBatchUI = () => {
+    const bar = $('#mBatchBar');
+    if (!bar || !p.models.length) return;
+    const visBoxes = visibleModelRows().map((tr) => tr.querySelector('.m_pick')).filter(Boolean);
+    const picked = [...main.querySelectorAll('#modelRows .m_pick:checked')].map((c) => c.value);
+    const n = picked.length;
+    const allBox = $('#mPickAll');
+    if (allBox) {
+      const visChecked = visBoxes.filter((c) => c.checked).length;
+      allBox.checked = visBoxes.length > 0 && visChecked === visBoxes.length;
+      allBox.indeterminate = visChecked > 0 && visChecked < visBoxes.length;
+    }
+    bar.className = `m-batch-bar${n ? ' has-sel' : ''}`;
+    bar.innerHTML = `
+      <span class="tag ${n ? 'ok' : ''}">${n ? `${t('已选')} ${n}` : `${t('批量管理')} · ${visBoxes.length} ${t('项')}`}</span>
+      <button class="btn sm" id="mSelAll" ${visBoxes.length ? '' : 'disabled'}>${t('全选当前')}</button>
+      <button class="btn sm" id="mSelInv" ${visBoxes.length ? '' : 'disabled'}>${t('反选')}</button>
+      ${n ? `<button class="btn sm" id="mSelClr">${t('清空选择')}</button>` : ''}
+      <div class="spacer"></div>
+      ${n ? `
+        <button class="btn sm" id="mBatEn">${t('批量启用')} (${n})</button>
+        <button class="btn sm" id="mBatDis">${t('批量停用')} (${n})</button>
+        <button class="btn sm danger" id="mBatDel">${t('批量删除')} (${n})</button>
+      ` : `
+        <button class="btn sm" id="mAllEn" ${visBoxes.length ? '' : 'disabled'}>${t('全部启用')}</button>
+        <button class="btn sm" id="mAllDis" ${visBoxes.length ? '' : 'disabled'}>${t('全部停用')}</button>
+      `}`;
+    const bAll = $('#mSelAll');
+    if (bAll) bAll.onclick = () => { visBoxes.forEach((c) => { c.checked = true; }); syncModelBatchUI(); };
+    const bInv = $('#mSelInv');
+    if (bInv) bInv.onclick = () => { visBoxes.forEach((c) => { c.checked = !c.checked; }); syncModelBatchUI(); };
+    const bClr = $('#mSelClr');
+    if (bClr) bClr.onclick = () => {
+      main.querySelectorAll('#modelRows .m_pick:checked').forEach((c) => { c.checked = false; });
+      syncModelBatchUI();
+    };
+    const bEn = $('#mBatEn');
+    if (bEn) bEn.onclick = () => runModelBatch('enable', picked);
+    const bDis = $('#mBatDis');
+    if (bDis) bDis.onclick = () => runModelBatch('disable', picked);
+    const bDel = $('#mBatDel');
+    if (bDel) bDel.onclick = () => runModelBatch('delete', picked);
+    const bAllEn = $('#mAllEn');
+    if (bAllEn) bAllEn.onclick = () => runModelBatch('enable', visBoxes.map((c) => c.value));
+    const bAllDis = $('#mAllDis');
+    if (bAllDis) bAllDis.onclick = () => runModelBatch('disable', visBoxes.map((c) => c.value));
+  };
+
   const search = $('#mSearch');
   if (search) {
     search.oninput = () => {
@@ -2386,8 +2636,40 @@ function bindProvForm(main, d, p) {
         hint.style.display = q && !shown ? '' : 'none';
         hint.textContent = q && !shown ? t('没有匹配的模型') : '';
       }
+      syncModelBatchUI();
     };
   }
+
+  const mPickAll = $('#mPickAll');
+  if (mPickAll) {
+    mPickAll.onchange = () => {
+      visibleModelRows().forEach((tr) => {
+        const c = tr.querySelector('.m_pick');
+        if (c) c.checked = mPickAll.checked;
+      });
+      syncModelBatchUI();
+    };
+  }
+  let mLastIdx = -1;
+  const mPicks = [...main.querySelectorAll('#modelRows .m_pick')];
+  mPicks.forEach((c, idx) => {
+    c.onclick = (ev) => {
+      if (ev.shiftKey && mLastIdx >= 0 && mLastIdx !== idx) {
+        const lo = Math.min(mLastIdx, idx);
+        const hi = Math.max(mLastIdx, idx);
+        const want = c.checked;
+        for (let i = lo; i <= hi; i++) {
+          const row = mPicks[i].closest('tr');
+          if (row && row.style.display === 'none') continue;
+          mPicks[i].checked = want;
+        }
+        syncModelBatchUI();
+      }
+      mLastIdx = idx;
+    };
+    c.onchange = syncModelBatchUI;
+  });
+  syncModelBatchUI();
 
   // 行内操作
   main.querySelectorAll('#modelRows tbody tr').forEach((tr) => {
@@ -2408,7 +2690,7 @@ function bindProvForm(main, d, p) {
         const r = await api('POST',
           `/api/providers/${encodeURIComponent(p.id)}/models/${encodeURIComponent(mid)}/test`);
         modelTestCache[ref] = r;
-        const cell = tr.children[2];
+        const cell = tr.querySelector('.m_lat') || tr.children[3];
         cell.innerHTML = r.ok
           ? `<span class="lat ok">${r.latency_ms}ms</span>`
           : `<span class="lat err" title="${esc(r.error || '')}">不可用</span>`;
@@ -2416,7 +2698,8 @@ function bindProvForm(main, d, p) {
         else toast(`${mid} 不可用：${(r.error || '').slice(0, 60)}`, true);
       } catch (e) {
         modelTestCache[ref] = { ok: false, error: e.message };
-        tr.children[2].innerHTML = `<span class="lat err">不可用</span>`;
+        const cell = tr.querySelector('.m_lat') || tr.children[3];
+        cell.innerHTML = `<span class="lat err">不可用</span>`;
         toast(e.message, true);
       } finally {
         btn.disabled = false;
@@ -2462,7 +2745,14 @@ function openModelModal(main, p, m) {
         <div class="formrow"><label class="lbl">显示名（可选）</label>
           <input class="field" id="mm_name" value="${esc(model.name || '')}"></div>
 
-        <div class="formrow"><label class="lbl">模型能力</label>
+        <div class="formrow">
+          <div class="row" style="justify-content:space-between;margin-bottom:4px">
+            <label class="lbl" style="margin:0">模型能力</label>
+            <div class="row" style="gap:4px">
+              <button type="button" class="btn sm" id="mm_cap_all">${t('全选')}</button>
+              <button type="button" class="btn sm" id="mm_cap_none">${t('清空')}</button>
+            </div>
+          </div>
           <div class="row">
             ${Object.entries(CAP_LABEL).map(([k, v]) => `
               <label class="chk"><input type="checkbox" class="mm_cap" value="${k}"
@@ -2503,6 +2793,10 @@ function openModelModal(main, p, m) {
   const close = () => el.remove();
   el.onclick = (ev) => { if (ev.target === el) close(); };
   $('#mm_cancel', el).onclick = close;
+  const capAll = $('#mm_cap_all', el);
+  if (capAll) capAll.onclick = () => el.querySelectorAll('.mm_cap').forEach((c) => { c.checked = true; });
+  const capNone = $('#mm_cap_none', el);
+  if (capNone) capNone.onclick = () => el.querySelectorAll('.mm_cap').forEach((c) => { c.checked = false; });
   $('#mm_save', el).onclick = async () => {
     const mid = $('#mm_id', el).value.trim();
     if (!mid) return toast('模型 ID 必填', true);
@@ -2867,7 +3161,10 @@ async function renderUsage(main) {
     </p>
     <div class="card" style="padding:0;overflow:auto">
       <table>
-        <thead><tr><th>维度</th><th>启用</th><th>Token 上限</th><th>美元上限</th><th>动作</th><th>备用模型</th></tr></thead>
+        <thead><tr><th>维度</th>
+          <th><label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+            <input type="checkbox" id="bPickAll" title="${t('全选/取消全选')}"><span>启用</span></label></th>
+          <th>Token 上限</th><th>美元上限</th><th>动作</th><th>备用模型</th></tr></thead>
         <tbody>
           ${ruleRow('per_job', '单次任务', '一次 translate/review 跑飞最烧钱，建议设紧')}
           ${ruleRow('daily', '每日', '当天所有任务累计')}
@@ -2878,6 +3175,8 @@ async function renderUsage(main) {
     </div>
     <div class="row" style="margin-top:10px">
       <button class="btn primary" id="saveBudget">保存预算</button>
+      <button class="btn sm" id="bEnableAll">${t('全部启用')}</button>
+      <button class="btn sm" id="bDisableAll">${t('全部停用')}</button>
       <span class="muted" id="budgetMsg" style="font-size:12.5px"></span>
     </div>
 
@@ -2921,6 +3220,32 @@ async function renderUsage(main) {
     </div>`;
 
   $('#refreshUsage').onclick = () => renderUsage(main);
+  const bAllChk = $('#bPickAll');
+  const syncBudgetPickAll = () => {
+    if (!bAllChk) return;
+    const boxes = [...main.querySelectorAll('.b_en')];
+    const n = boxes.filter((c) => c.checked).length;
+    bAllChk.checked = boxes.length > 0 && n === boxes.length;
+    bAllChk.indeterminate = n > 0 && n < boxes.length;
+  };
+  if (bAllChk) {
+    bAllChk.onchange = () => {
+      main.querySelectorAll('.b_en').forEach((c) => { c.checked = bAllChk.checked; });
+      syncBudgetPickAll();
+    };
+  }
+  main.querySelectorAll('.b_en').forEach((c) => { c.onchange = syncBudgetPickAll; });
+  const bEnAll = $('#bEnableAll');
+  if (bEnAll) bEnAll.onclick = () => {
+    main.querySelectorAll('.b_en').forEach((c) => { c.checked = true; });
+    syncBudgetPickAll();
+  };
+  const bDisAll = $('#bDisableAll');
+  if (bDisAll) bDisAll.onclick = () => {
+    main.querySelectorAll('.b_en').forEach((c) => { c.checked = false; });
+    syncBudgetPickAll();
+  };
+  syncBudgetPickAll();
   $('#saveBudget').onclick = async () => {
     const out = {};
     main.querySelectorAll('tr[data-rule]').forEach((tr) => {
@@ -5095,7 +5420,23 @@ async function renderExtensions(main) {
 
   syncBatchUI();
 
-  main.querySelectorAll('.ec-chk[data-sel]').forEach((chk) => {
+  let extLastIdx = -1;
+  const extChecks = [...main.querySelectorAll('.ec-chk[data-sel]')];
+  extChecks.forEach((chk, idx) => {
+    chk.onclick = (ev) => {
+      if (ev.shiftKey && extLastIdx >= 0 && extLastIdx !== idx) {
+        const lo = Math.min(extLastIdx, idx);
+        const hi = Math.max(extLastIdx, idx);
+        const want = chk.checked;
+        for (let i = lo; i <= hi; i++) {
+          const k = extChecks[i].dataset.sel;
+          if (want) state.extSel.add(k);
+          else state.extSel.delete(k);
+        }
+        syncBatchUI();
+      }
+      extLastIdx = idx;
+    };
     chk.onchange = () => {
       if (chk.checked) state.extSel.add(chk.dataset.sel);
       else state.extSel.delete(chk.dataset.sel);

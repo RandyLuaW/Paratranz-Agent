@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from ..config import AgentConfig
 from ..llm import BaseLLM, LLMError, LLMNotConfigured, build_messages, extract_json
@@ -38,6 +38,9 @@ STOPWORDS = set(
 
 WORD = re.compile(r"[A-Za-z][A-Za-z'\-]{2,}")
 PHRASE = re.compile(r"\b[A-Z][a-zA-Z'\-]*(?:\s+[A-Z][a-zA-Z'\-]*){1,3}\b")
+# 非英文源语言（日文/中文等）专有名词统计补充：片假名专词 + 书名号/引号内术语
+KATAKANA = re.compile(r"[\u30A0-\u30FFー]{3,}")
+BRACKET_TERM = re.compile(r"[「『【《]([^「」『』【】《》\r\n]{2,14})[」』】》]")
 
 # 取材只认「已定稿」：5=已审核 / 3=已检查。
 # stage=1（TRANSLATED）是**机翻**，把它当定稿取材，错译会被固化成强制术语污染全项目。
@@ -46,6 +49,10 @@ MT_STAGE = Stage.TRANSLATED
 
 # 单次定译请求最多带多少候选。分批发完，不再只处理前 N 个（截断=静默丢候选）。
 RESOLVE_BATCH = 80
+# 模型对齐抽词：每批最多 80 条句对（避免单次塞 200 条触发上下文/输出截断），
+# 从全部已译句对中均匀抽样最多 480 条，覆盖全项目而非只看第一个文件。
+PROPOSE_BATCH = 80
+PROPOSE_MAX_PAIRS = 480
 
 # 候选来源优先级：模型对齐 > 词频统计 > 机翻句对。
 # 同一 term 出现两种译法时按它选，publish 默认只发最高一级。
@@ -109,39 +116,52 @@ class GlossaryPipeline:
         store: "Store",
         llm: BaseLLM,
         system_prompt: str | None = None,
+        log: Callable[[str], None] | None = None,
     ):
         self.client = client
         self.cfg = cfg
         self.store = store
         self.llm = llm
+        self.log = log
         # 自定义提示词；空串表示用模块内置默认值
         self.system_prompt = (system_prompt or "").strip() or PROPOSE_SYSTEM
         # 本轮统计（build/publish 后读，也随 publish 结果一起返回）：
-        # pairs / pairs_final / pairs_mt / proposed / frequency / deduped /
-        # resolved / unresolved / built
+        # pairs / pairs_final / pairs_mt / available_mt / proposed / frequency /
+        # deduped / resolved / unresolved / built
         # 注意别用 "candidates" 当键名：cli `--json` 与 server 端都用它装候选列表。
         self.stats: dict[str, int] = {}
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
         # 本轮取自 stage=1（机翻）句对的词条 id，用于给候选标 source="mt"
         self._mt_ids: set[int] = set()
         # 词频统计真实出现次数，供 TermCandidate.occurrences 使用
         self._freq_counts: dict[str, int] = {}
 
+    def _note_error(self, msg: str) -> None:
+        if msg and msg not in self.errors and len(self.errors) < 5:
+            self.errors.append(msg)
+
     # ------------------------------------------------------------------ 取材
-    def _translated_pairs(self, *, limit: int = 4000) -> list[StringItem]:
+    def _translated_pairs(
+        self, *, limit: int = 4000, include_mt: bool | None = None
+    ) -> list[StringItem]:
         """收集可当"术语依据"的句对。
 
         默认只用已检查（3）/已审核（5）的句子。stage=1 是机翻，错译会被固化成
-        强制术语，比不收更糟；只有在 5/3 不够 `limit` 且配置显式打开
-        `glossary.include_mt` 时才补机翻句对，并把它们记进 `_mt_ids`，
-        候选据此标 `source="mt"`（publish 默认不提交）。
+        强制术语，比不收更糟；只有在 5/3 不够 `limit` 且显式打开 `include_mt`
+        （配置或入参）时才补机翻句对，并把它们记进 `_mt_ids`，候选据此标 `source="mt"`。
         """
-        include_mt = bool(getattr(self.cfg.glossary, "include_mt", False))
+        use_mt = (
+            bool(getattr(self.cfg.glossary, "include_mt", False))
+            if include_mt is None
+            else bool(include_mt)
+        )
         self._mt_ids = set()
         out: list[StringItem] = []
 
         def take(stage: int) -> None:
             for s in self.client.iter_strings(stage=stage):
-                if s.translation.strip() and len(s.original) <= 160:
+                if s.translation.strip() and len(s.original) <= 400:
                     out.append(s)
                     if len(out) >= limit:
                         return
@@ -151,18 +171,28 @@ class GlossaryPipeline:
             if len(out) >= limit:
                 break
         self.stats["pairs_final"] = len(out)
-        if include_mt and len(out) < limit:
+        if use_mt and len(out) < limit:
             before = len(out)
             take(MT_STAGE)
             for s in out[before:]:
                 self._mt_ids.add(s.id)
+        elif not out:
+            # 定稿为 0 且未开 include_mt：轻探 1 页 stage=1，区分"项目真没译文"和"译文都在 stage=1"
+            try:
+                peek = [
+                    s for s in self.client.list_strings(page=1, page_size=20, stage=MT_STAGE)
+                    if s.translation.strip()
+                ]
+                self.stats["available_mt"] = len(peek)
+            except Exception:  # noqa: BLE001
+                self.stats["available_mt"] = 0
         self.stats["pairs_mt"] = len(self._mt_ids)
         self.stats["pairs"] = len(out)
         return out
 
     # ---------------------------------------------------------------- 统计法
     def _frequency_candidates(self, pairs: Sequence[StringItem], *, top_n: int = 120) -> list[str]:
-        """高频词/词组候选。
+        """高频词/词组候选（支持英文词/词组 + 日文片假名 + 引号/书名号专词）。
 
         `occurrences` 是**真实出现次数**（一条句对里出现一次算一次），
         `score` 只是排序权重（词组更重要，×2）。`min_occurrences` 必须只跟
@@ -172,15 +202,24 @@ class GlossaryPipeline:
         occurrences: Counter[str] = Counter()
         score: Counter[str] = Counter()
         for s in pairs:
-            for w in WORD.findall(s.original):
+            text = s.original
+            for w in WORD.findall(text):
                 lw = w.lower()
                 if lw in STOPWORDS or len(lw) < 3:
                     continue
                 occurrences[w] += 1
                 score[w] += 1
-            for p in PHRASE.findall(s.original):
+            for p in PHRASE.findall(text):
                 occurrences[p] += 1
                 score[p] += 2  # 词组权重更高（仅影响排序）
+            for k in KATAKANA.findall(text):
+                occurrences[k] += 1
+                score[k] += 2
+            for b in BRACKET_TERM.findall(text):
+                bt = b.strip()
+                if bt and len(bt) >= 2:
+                    occurrences[bt] += 1
+                    score[bt] += 2
         self._freq_counts = dict(occurrences)
         threshold = self.cfg.glossary.min_occurrences
         picked = [w for w in occurrences if occurrences[w] >= threshold]
@@ -194,28 +233,36 @@ class GlossaryPipeline:
                 out.append((s.original, s.translation))
                 if len(out) >= k:
                     break
+        if out:
+            return out
+        low = term.casefold()
+        for s in pairs:
+            if low in s.original.casefold():
+                out.append((s.original, s.translation))
+                if len(out) >= k:
+                    break
         return out
 
     # ------------------------------------------------------------------ 模型
-    def _propose(self, pairs: Sequence[StringItem]) -> list[TermCandidate]:
-        if not pairs:
-            return []
+    @staticmethod
+    def _sample_pairs(pairs: Sequence[StringItem], max_n: int) -> list[StringItem]:
+        """在整批句对中均匀分层抽样，避免只看前 200 条漏掉其余文件。"""
+        if len(pairs) <= max_n:
+            return list(pairs)
+        step = len(pairs) / float(max_n)
+        return [pairs[min(len(pairs) - 1, int(i * step))] for i in range(max_n)]
+
+    def _propose_batch(self, batch: Sequence[StringItem]) -> list[TermCandidate]:
         payload = {
             "items": [
-                {"original": s.original, "translation": s.translation} for s in pairs[:200]
+                {"original": s.original, "translation": s.translation} for s in batch
             ]
         }
-        try:
-            raw = self.llm.chat(
-                build_messages(self.system_prompt, payload),
-                json_mode=True,
-            )
-            data = extract_json(raw)
-        except LLMNotConfigured:
-            raise
-        except LLMError:
-            return []
-
+        raw = self.llm.chat(
+            build_messages(self.system_prompt, payload),
+            json_mode=True,
+        )
+        data = extract_json(raw)
         out: list[TermCandidate] = []
         for it in (data.get("terms") if isinstance(data, dict) else data) or []:
             if not isinstance(it, dict):
@@ -234,6 +281,30 @@ class GlossaryPipeline:
                     source="llm",
                 )
             )
+        return out
+
+    def _propose(self, pairs: Sequence[StringItem]) -> list[TermCandidate]:
+        if not pairs:
+            return []
+        sampled = self._sample_pairs(pairs, PROPOSE_MAX_PAIRS)
+        batches = [
+            sampled[i : i + PROPOSE_BATCH] for i in range(0, len(sampled), PROPOSE_BATCH)
+        ]
+        results = self.llm.map_concurrent(
+            batches,
+            self._propose_batch,
+            concurrency=max(1, min(self.cfg.llm.concurrency, len(batches))),
+        )
+        out: list[TermCandidate] = []
+        for idx, res in enumerate(results, 1):
+            if isinstance(res, LLMNotConfigured):
+                raise res
+            if isinstance(res, Exception):
+                self._note_error(f"模型抽词第 {idx}/{len(batches)} 批失败：{type(res).__name__}: {res}")
+                continue
+            out.extend(res)
+        if self.log is not None and len(batches) > 1:
+            self.log(f"模型对齐抽词：{len(batches)} 批（抽样 {len(sampled)} 条句对）→ 提议 {len(out)} 条")
         return out
 
     @staticmethod
@@ -312,12 +383,15 @@ class GlossaryPipeline:
             data = extract_json(raw)
         except LLMNotConfigured:
             raise
-        except LLMError:
+        except LLMError as exc:
+            self._note_error(f"术语定译失败：{type(exc).__name__}: {exc}")
             return None
         mapping: dict[str, dict] = {}
         for it in (data.get("terms") if isinstance(data, dict) else data) or []:
             if isinstance(it, dict) and it.get("term"):
-                mapping[str(it["term"])] = it
+                key = str(it["term"]).strip()
+                mapping[key] = it
+                mapping.setdefault(key.casefold(), it)
         return mapping
 
     def _resolve(self, candidates: Sequence[TermCandidate]) -> list[TermCandidate]:
@@ -338,7 +412,7 @@ class GlossaryPipeline:
             if mapping is None:
                 break
             for c in batch:
-                got = mapping.get(c.term)
+                got = mapping.get(c.term) or mapping.get(c.term.casefold())
                 if not got:
                     continue
                 c.translation = str(got.get("translation") or "").strip()
@@ -350,11 +424,14 @@ class GlossaryPipeline:
         return list(candidates)
 
     # ------------------------------------------------------------------ 执行
-    def build(self, *, limit_pairs: int = 2000) -> list[TermCandidate]:
+    def build(
+        self, *, limit_pairs: int = 2000, include_mt: bool | None = None
+    ) -> list[TermCandidate]:
         self.stats = {
             "pairs": 0,
             "pairs_final": 0,
             "pairs_mt": 0,
+            "available_mt": 0,
             "proposed": 0,
             "frequency": 0,
             "deduped": 0,
@@ -362,7 +439,15 @@ class GlossaryPipeline:
             "unresolved": 0,
             "built": 0,
         }
-        pairs = self._translated_pairs(limit=limit_pairs)
+        self.errors = []
+        self.warnings = []
+        pairs = self._translated_pairs(limit=limit_pairs, include_mt=include_mt)
+        if self.log is not None:
+            self.log(
+                f"术语取材：定稿 {self.stats['pairs_final']} 条，机翻 {self.stats['pairs_mt']} 条"
+            )
+        if not pairs:
+            return []
         existing = self.store.term_all()
         platform_terms = {}
         try:
@@ -441,6 +526,8 @@ class GlossaryPipeline:
                 "skipped": 0,
                 "skipped_mt": 0,
                 "dry_run": dry_run,
+                "errors": list(self.errors),
+                "warnings": list(self.warnings),
             }
 
         # 冲突判定必须看**平台**术语表：本地库可能从未 sync，
@@ -478,6 +565,8 @@ class GlossaryPipeline:
                 "skipped": skipped,
                 "skipped_mt": skipped_mt,
                 "dry_run": dry_run,
+                "errors": list(self.errors),
+                "warnings": list(self.warnings),
             }
 
         self.client.import_terms(payload)
@@ -502,6 +591,8 @@ class GlossaryPipeline:
             "skipped": skipped,
             "skipped_mt": skipped_mt,
             "dry_run": False,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
         }
 
     def to_markdown(self, candidates: Sequence[TermCandidate]) -> str:

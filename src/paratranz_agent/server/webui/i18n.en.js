@@ -749,4 +749,12 @@ Object.assign(window.I18N.en, {
   "全部停用": "Disable all",
   "勾选以参与批量操作": "Select for batch actions",
   "已导入本地副本，请到下方已导入区勾选": "Overridden by imported copy; select it in the Imported section below",
+  "显示最近": "showing latest",
+  "反选本页": "Invert page",
+  "过滤探测结果…": "Filter discovered models…",
+  "全选未配置": "Select unconfigured",
+  "取消全选": "Deselect all",
+  "批量删除": "Delete selected",
+  "全选": "Select all",
+  "全选/取消全选": "Toggle all",
 });

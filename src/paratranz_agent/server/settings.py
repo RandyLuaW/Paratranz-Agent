@@ -680,6 +680,59 @@ class SettingsStore:
                 s.routing.default = ""
             return self._persist(s)
 
+    def batch_models(
+        self, pid: str, action: str, ids: list[str]
+    ) -> tuple[RuntimeSettings, dict[str, Any]]:
+        """对同一个源下的多个模型执行单次原子批量操作（enable / disable / delete / add）。"""
+        if action not in ("enable", "disable", "delete", "add"):
+            raise ValueError(f"未知批量动作：{action}")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("ids 必须是非空字符串数组")
+        if len(ids) > 500:
+            raise ValueError("单次批量操作最多 500 个模型")
+        cleaned = list(dict.fromkeys(str(x or "").strip() for x in ids if str(x or "").strip()))
+        if not cleaned:
+            raise ValueError("没有有效的模型 id")
+        with self._lock:
+            s = self.load()
+            p = s.provider(pid)
+            if p is None:
+                raise ValueError("provider 不存在")
+            count = 0
+            skipped = 0
+            if action in ("enable", "disable"):
+                want = action == "enable"
+                target = set(cleaned)
+                for m in p.models:
+                    if m.id in target:
+                        m.enabled = want
+                        count += 1
+            elif action == "delete":
+                target = set(cleaned)
+                before = len(p.models)
+                p.models = [m for m in p.models if m.id not in target]
+                count = before - len(p.models)
+                refs = {join_ref(pid, mid) for mid in target}
+                s.routing.by_tool = {
+                    k: v for k, v in s.routing.by_tool.items() if v not in refs
+                }
+                s.routing.fallback = [x for x in s.routing.fallback if x not in refs]
+                if s.routing.default in refs:
+                    s.routing.default = ""
+            elif action == "add":
+                existing = {m.id for m in p.models}
+                for mid in cleaned:
+                    if mid in existing:
+                        skipped += 1
+                        continue
+                    p.models.append(ModelCfg.model_validate({"id": mid, "enabled": True, "capabilities": ["text"]}))
+                    existing.add(mid)
+                    count += 1
+                if not s.routing.default and p.models:
+                    s.routing.default = join_ref(pid, p.models[0].id)
+            saved = self._persist(s)
+            return saved, {"action": action, "count": count, "skipped": skipped}
+
     def save_routing(self, payload: dict[str, Any]) -> RuntimeSettings:
         """保存任务路由。
 

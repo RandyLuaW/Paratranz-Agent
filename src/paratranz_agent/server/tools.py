@@ -559,8 +559,10 @@ def _pipeline(ctx: AppContext, kind: str, *, job=None, runner=None):
     if isinstance(notes, list):
         notes.clear()
     kwargs: dict[str, Any] = {"system_prompt": ctx.settings.prompt_for(kind)}
-    if cls is ReviewPipeline and job is not None and runner is not None:
+    if cls in (ReviewPipeline, TranslatePipeline, GlossaryPipeline) and job is not None and runner is not None:
         kwargs["log"] = lambda msg: runner.log(job, msg)
+    if cls is TranslatePipeline and job is not None and runner is not None:
+        kwargs["cancel_check"] = lambda: runner.is_cancelled(job.id)
     if job is not None and runner is not None and cls in (TranslatePipeline, ReviewPipeline):
         # **任务内**预算检查点：翻译/校对是在批循环里花钱的，
         # 只在任务开始时查一次，中途超支到跑完才发现（第七轮遗留）。
@@ -804,12 +806,53 @@ def tool_review(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
 def tool_glossary(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
     _preflight(ctx, job, runner)
     dry = _dry_of(ctx, kw)
+    raw_inc = kw.get("include_mt")
+    include_mt: bool | None = None if raw_inc is None else as_bool(raw_inc, name="include_mt")
     pipe = _pipeline(ctx, "glossary", job=job, runner=runner)
-    cands = pipe.build()
+    cands = pipe.build(include_mt=include_mt)
+    auto_mt = False
+    # 项目尚无已检查/已审核词条（stage=3/5），但已有已翻译词条（stage=1）时：
+    # 用户未显式禁用 include_mt → 自动退到 stage=1 抽取，避免"已译 1000+ 条却抽 0 条术语"的假失效。
+    if (
+        include_mt is None
+        and pipe.stats.get("pairs_final", 0) == 0
+        and pipe.stats.get("available_mt", 0) > 0
+    ):
+        auto_mt = True
+        include_mt = True
+        msg = "项目尚无已检查/已审核词条（stage=3/5），自动改从已翻译词条（stage=1）抽取候选术语"
+        if job and runner:
+            runner.log(job, msg, level="warn")
+        cands = pipe.build(include_mt=True)
+        pipe.warnings.append(msg)
+
     if job and runner:
-        runner.log(job, f"抽取到 {len(cands)} 个候选术语")
+        st = pipe.stats
+        runner.log(
+            job,
+            f"取材 {st.get('pairs', 0)} 条（定稿 {st.get('pairs_final', 0)} / 机翻 {st.get('pairs_mt', 0)}）→ "
+            f"模型提议 {st.get('proposed', 0)} + 词频 {st.get('frequency', 0)} → "
+            f"有效候选 {len(cands)} 条（未定译 {st.get('unresolved', 0)}）",
+        )
+        for err in pipe.errors:
+            runner.log(job, err, level="error")
+
+    if not cands and pipe.errors:
+        raise ToolFailed(
+            f"术语抽取失败：{pipe.errors[0]}",
+            {**pipe.stats, "errors": list(pipe.errors), "warnings": list(pipe.warnings), "candidates": []},
+        )
+    if not cands and pipe.stats.get("pairs", 0) == 0:
+        why = "当前项目没有带译文的词条（已翻译/已检查/已审核均为空），无法抽取术语"
+        pipe.warnings.append(why)
+        if job and runner:
+            runner.log(job, why, level="warn")
+
     res = pipe.publish(
-        cands, dry_run=dry, overwrite=as_bool(kw.get("overwrite"), name="overwrite")
+        cands,
+        dry_run=dry,
+        overwrite=as_bool(kw.get("overwrite"), name="overwrite"),
+        include_mt=True if (include_mt or auto_mt) else include_mt,
     )
     if job and runner and dry:
         runner.log(job, "演练模式：未写入术语表")
@@ -1124,22 +1167,66 @@ def tool_extraction_upload(
             "files": [{k: v for k, v in x.items() if k != "blob"} for x in plan[:100]],
         }
 
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import time as _time
+
     created_files: list[dict[str, Any]] = []
     failed_files: list[dict[str, str]] = []
     uploaded_strings = 0
-    for idx, spec in enumerate(plan, 1):
+    t0 = _time.monotonic()
+    workers = max(1, min(6, len(plan)))
+    if workers > 1:
+        log(f"开始并发上传 {len(plan)} 个文件（并发度 {workers}，受限流保护）…")
+
+    def _upload_one(spec: dict[str, Any]) -> tuple[dict[str, Any], Any, Exception | None]:
         if job and runner and runner.is_cancelled(job.id):
-            log(f"已取消，停止剩余 {len(plan) - idx + 1} 个文件上传", level="warn")
-            break
+            return spec, None, None
         try:
             item = ctx.client.create_file(spec["filename"], spec["blob"], path=spec["path"])
-            created_files.append({"id": item.id, "name": item.name, "count": spec["count"]})
-            uploaded_strings += spec["count"]
-            if idx == 1 or idx % 10 == 0 or idx == len(plan):
-                log(f"已上传 {idx}/{len(plan)}：{item.name}（{spec['count']} 条）")
+            return spec, item, None
         except Exception as exc:  # noqa: BLE001 - 单文件失败不阻断其余文件，全部记入报告
-            failed_files.append({"file": spec["full_name"], "error": str(exc)})
-            log(f"上传失败 {spec['full_name']}：{exc}", level="error")
+            return spec, None, exc
+
+    done_n = 0
+    cancelled_n = 0
+    if workers == 1:
+        for spec in plan:
+            if job and runner and runner.is_cancelled(job.id):
+                cancelled_n = len(plan) - done_n
+                break
+            _, item, exc = _upload_one(spec)
+            done_n += 1
+            if exc is not None:
+                failed_files.append({"file": spec["full_name"], "error": str(exc)})
+                log(f"上传失败 {spec['full_name']}：{exc}", level="error")
+            elif item is not None:
+                created_files.append({"id": item.id, "name": item.name, "count": spec["count"]})
+                uploaded_strings += spec["count"]
+                log(f"已上传 {done_n}/{len(plan)}：{item.name}（{spec['count']} 条）")
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_upload_one, spec) for spec in plan]
+            for fut in as_completed(futs):
+                spec, item, exc = fut.result()
+                if item is None and exc is None:
+                    cancelled_n += 1
+                    continue
+                done_n += 1
+                if exc is not None:
+                    failed_files.append({"file": spec["full_name"], "error": str(exc)})
+                    log(f"上传失败 {spec['full_name']}：{exc}", level="error")
+                elif item is not None:
+                    created_files.append({"id": item.id, "name": item.name, "count": spec["count"]})
+                    uploaded_strings += spec["count"]
+                    if done_n == 1 or done_n % 10 == 0 or done_n == len(plan):
+                        log(f"已上传 {done_n}/{len(plan)}：{item.name}（{spec['count']} 条）")
+    if cancelled_n:
+        log(f"已取消，跳过剩余 {cancelled_n} 个文件上传", level="warn")
+    elapsed = round(_time.monotonic() - t0, 1)
+    log(
+        f"镜像上传结束：成功 {len(created_files)} 文件（{uploaded_strings} 条），"
+        f"失败 {len(failed_files)}，耗时 {elapsed}s"
+    )
 
     out = {
         "layout": "mirror",
@@ -1469,7 +1556,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "label_en": "Glossary",
         "description": "从已定稿译文抽术语并批量导入",
         "description_en": "Extract terms from finalized translations and import them in bulk",
-        "params": {"overwrite": "覆盖译法不同的既有术语"},
+        "params": {
+            "overwrite": "覆盖译法不同的既有术语",
+            "include_mt": "包含已翻译未校对词条（stage=1；无定稿词条时自动启用）",
+        },
         "writes": True,
         "agent": "allow",   # /api/agent 能否直接执行（缺标记=拦）
         "endpoint": "PUT /projects/{id}/terms",

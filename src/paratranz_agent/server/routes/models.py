@@ -105,6 +105,23 @@ def register(app: FastAPI, d: Deps) -> None:
         ctx.logs.add(f"新增模型：{pid}::{body.get('id')}", source="model")
         return {"ok": True, **_providers_view()}
 
+    @app.post("/api/providers/{pid}/models/batch")
+    def batch_models(pid: str, body: dict) -> dict:
+        if not isinstance(body, dict):
+            raise HTTPException(400, "body 必须是对象")
+        action = str(body.get("action") or "").strip()
+        ids = body.get("ids")
+        try:
+            _, summary = store.batch_models(pid, action, ids)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ctx.logs.add(
+            f"批量模型操作 {pid} ({action})：{summary['count']} 个"
+            + (f"（跳过 {summary['skipped']}）" if summary["skipped"] else ""),
+            source="model",
+        )
+        return {"ok": True, **summary, **_providers_view()}
+
     @app.put("/api/providers/{pid}/models/{mid:path}")
     def update_model(pid: str, mid: str, body: dict) -> dict:
         try:

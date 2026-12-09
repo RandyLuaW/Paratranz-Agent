@@ -43,6 +43,9 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 # 这里自己切块而不是交给 batch_edit_strings 内部分块：那个方法第 2 块抛错时
 # 第 1 块已经写进平台，而调用方拿不到任何账。
 WRITE_CHUNK = 500
+# 大批次翻译的波次大小：每翻完约 500 条立刻复查 + 写回平台 + 回填 TM/账本；
+# 避免一次翻 4000+ 条全部积压在内存，任一故障导致全部译文丢失与 token 浪费。
+WAVE_SIZE = 500
 
 # 单轮取材条数上限。`iter_strings` 到上限只是安静地 `return`，不告诉调用方
 # 「后面还有」—— 触到上限时把 truncated 写进 stats，否则报表会假装全处理完了。
@@ -171,6 +174,8 @@ class TranslatePipeline:
         llm: BaseLLM,
         system_prompt: str | None = None,
         budget_check: Callable[[], None] | None = None,
+        log: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ):
         self.client = client
         self.cfg = cfg
@@ -178,6 +183,8 @@ class TranslatePipeline:
         self.llm = llm
         # 任务内预算检查点：由 server 层注入（CLI 不注入 = 不检查，行为不变）
         self.budget_check = budget_check
+        self.log = log
+        self.cancel_check = cancel_check
         # 自定义提示词；空串表示用模块内置默认值
         self.system_prompt = (system_prompt or "").strip() or SYSTEM_PROMPT
 
@@ -549,7 +556,7 @@ class TranslatePipeline:
                 if s.stage == int(Stage.UNTRANSLATED) and not s.translation.strip()
             }
         except Exception as exc:  # noqa: BLE001 - 复查失败不能把整轮翻译带崩
-            stats.manual_risk = len(writes)
+            stats.manual_risk += len(writes)
             stats.warnings.append(
                 f"人工译文复查不可用（{type(exc).__name__}: {exc}），"
                 f"按 force_overwrite=false 保守跳过 {len(writes)} 条写回"
@@ -710,92 +717,142 @@ class TranslatePipeline:
             for i in range(0, len(tm_items), ITEM_EVENT_CHUNK):
                 on_items(tm_items[i : i + ITEM_EVENT_CHUNK])
 
-        # 2) 其余走模型
+        by_id = {s.id: s for s in targets}
+        skip_manual_check = bool(getattr(self.cfg.translate, "force_overwrite", False)) or bool(ids)
+
+        def _flush_writes(pending_writes: list[dict]) -> tuple[int, bool]:
+            """把已产出的一波译文落库到平台并推送 written 事件。返回 (本次写入条数, 是否因复查不可用中止)。"""
+            if not pending_writes:
+                return 0, False
+            if dry_run:
+                stats.would_write += len(pending_writes)
+                return 0, False
+            to_write = pending_writes
+            if not skip_manual_check:
+                before_risk = stats.manual_risk
+                to_write = self._protect_manual(pending_writes, by_id, stats)
+                if stats.manual_risk > before_risk:
+                    # 复查不可用（平台/网络故障）：立即停手，绝不继续花 token 翻后续波次
+                    return 0, True
+            if not to_write:
+                return 0, False
+            before_written = stats.written
+            self._write_chunks(to_write, by_id, stats)
+            wrote_now = stats.written - before_written
+            if on_items is not None:
+                rows = [
+                    {
+                        "id": w["id"],
+                        "translation": w["translation"],
+                        "status": "written",
+                        "stage": int(w.get("stage") or Stage.TRANSLATED),
+                    }
+                    for w in to_write
+                    if w["id"] in by_id
+                ]
+                for i in range(0, len(rows), ITEM_EVENT_CHUNK):
+                    on_items(rows[i : i + ITEM_EVENT_CHUNK])
+            return wrote_now, False
+
+        # 2) 按波次并发翻译并随波落盘：
+        #    大批量（如 4000+ 条）时每翻完 ~WRITE_CHUNK 条立刻复查+写回平台并回填 TM/账本：
+        #    ① 复查只覆盖当前波次的文件，避免跨全项目拉取；
+        #    ② 任一波次遇到复查不可用 / 写回中断 / 预算超限 / 用户取消立刻止损，
+        #       前面波次已安全落盘，后面波次不再浪费一分钱 token。
         size = max(1, self.cfg.translate.batch_size)
         batches = [todo[i : i + size] for i in range(0, len(todo), size)]
         stats.llm_batches = len(batches)
-        results = self.llm.map_concurrent(
-            batches,
-            partial(self._translate_batch, terms=terms, on_item=on_items,
-                    budget_check=budget_check),
-            concurrency=self.cfg.llm.concurrency,
-        )
-        for batch, res in zip(batches, results, strict=True):
-            # map_concurrent 把异常装在结果里，这里必须显式处理，
-            # 否则「未配置 API」会被当成"0 条成功"静默通过
-            if isinstance(res, LLMNotConfigured):
-                raise res
-            if isinstance(res, Exception):
-                stats.failed += len(batch)
-                self._note_error(stats, f"{type(res).__name__}: {res}")
-                if on_items is not None:
-                    on_items(
-                        [
-                            {"id": s.id, "original": s.original, "translation": "",
-                             "status": "failed", "reason": f"{type(res).__name__}: {str(res)[:120]}"}
-                            for s in batch
-                        ]
-                    )
-                continue
-            if isinstance(res, tuple):
-                w, blocked, failed, err = res
-                if err.startswith("BudgetExceeded"):
-                    # 预算拦下的批次不算"模型失败"：单独记，并只提示一次
-                    stats.budget_stopped = True
-                    if err not in stats.errors and len(stats.errors) < 5:
-                        stats.errors.append(err)
+        conc = max(1, self.cfg.llm.concurrency)
+        wave_target = max(WAVE_SIZE, size * conc)
+        wave_batches_n = max(conc, (wave_target + size - 1) // size)
+        waves = [batches[i : i + wave_batches_n] for i in range(0, len(batches), wave_batches_n)]
+
+        # 先把 TM 精确命中的部分随第一波（或独立）写回
+        carry_writes: list[dict] = list(writes)
+        if not waves and carry_writes:
+            _flush_writes(carry_writes)
+            carry_writes = []
+
+        total_waves = len(waves)
+        for wave_idx, wave in enumerate(waves, 1):
+            if self.cancel_check is not None and self.cancel_check():
+                if self.log is not None:
+                    self.log(f"检测到取消请求，在波次 {wave_idx}/{total_waves} 前停止（已写入 {stats.written} 条）")
+                break
+            results = self.llm.map_concurrent(
+                wave,
+                partial(self._translate_batch, terms=terms, on_item=on_items,
+                        budget_check=budget_check),
+                concurrency=conc,
+            )
+            wave_writes: list[dict] = carry_writes
+            carry_writes = []
+            wave_llm_ok = 0
+            for batch, res in zip(wave, results, strict=True):
+                # map_concurrent 把异常装在结果里，这里必须显式处理，
+                # 否则「未配置 API」会被当成"0 条成功"静默通过
+                if isinstance(res, LLMNotConfigured):
+                    raise res
+                if isinstance(res, Exception):
+                    stats.failed += len(batch)
+                    self._note_error(stats, f"{type(res).__name__}: {res}")
+                    if on_items is not None:
+                        on_items(
+                            [
+                                {"id": s.id, "original": s.original, "translation": "",
+                                 "status": "failed", "reason": f"{type(res).__name__}: {str(res)[:120]}"}
+                                for s in batch
+                            ]
+                        )
                     continue
-                writes.extend(w)
-                stats.blocked += len(blocked)
-                stats.blocked_samples.extend(b for b in blocked if "original" in b)
-                stats.failed += failed
-                if err:
-                    self._note_error(stats, err)
-        # writes 里前段是 TM 命中，后段才是 LLM 产出；直接取 len 会双计
-        stats.llm_ok = max(0, len(writes) - stats.tm_hit)
+                if isinstance(res, tuple):
+                    w, blocked, failed, err = res
+                    if err.startswith("BudgetExceeded"):
+                        # 预算拦下的批次不算"模型失败"：单独记，并只提示一次
+                        stats.budget_stopped = True
+                        if err not in stats.errors and len(stats.errors) < 5:
+                            stats.errors.append(err)
+                        continue
+                    wave_writes.extend(w)
+                    wave_llm_ok += len(w)
+                    stats.blocked += len(blocked)
+                    stats.blocked_samples.extend(b for b in blocked if "original" in b)
+                    stats.failed += failed
+                    if err:
+                        self._note_error(stats, err)
+            stats.llm_ok += wave_llm_ok
+
+            wrote_now, stopped_on_risk = _flush_writes(wave_writes)
+            if total_waves > 1 and self.log is not None:
+                if dry_run:
+                    self.log(
+                        f"演练波次 {wave_idx}/{total_waves} 完成：累计可写 {stats.would_write}/{stats.fetched} 条"
+                    )
+                else:
+                    self.log(
+                        f"翻译波次 {wave_idx}/{total_waves} 完成：本波写入 {wrote_now} 条，"
+                        f"累计写入 {stats.written}/{stats.fetched} 条（被拦 {stats.blocked}，失败 {stats.failed}）"
+                    )
+            if stopped_on_risk:
+                if wave_idx < total_waves:
+                    rem = sum(len(b) for wv in waves[wave_idx:] for b in wv)
+                    msg = f"人工译文复查不可用，已停止后续 {total_waves - wave_idx} 个波次（{rem} 条），避免继续消耗模型 token"
+                    stats.warnings.append(msg)
+                    if self.log is not None:
+                        self.log(msg)
+                break
+            if stats.budget_stopped:
+                break
 
         # 网关协商结果（如"不支持 json_object 已改用 …"）必须进报表
         for note in getattr(self.llm, "json_warnings", []) or []:
             if note not in stats.warnings:
                 stats.warnings.append(note)
 
-        # 3) 写回（人工译文保护 + 分块提交，块成功即记账）
-        if dry_run:
-            # 演练：`written` 恒为 0（没落平台就是没写），预估值单独给 `would_write`。
-            # 共用一个字段会让 Agent/脚本把"将写入 200 条"当成"已经写进去 200 条"。
-            stats.would_write = len(writes)
-            if writes:
-                stats.warnings.append(
-                    "演练模式：would_write 是预估值（未做写前人工译文复查），written 恒为 0"
-                )
-        elif writes:
-            by_id = {s.id: s for s in targets}
-            # force_overwrite 以前是死配置：默认 false 却从不读取，MT 译文会直接
-            # 盖掉取材之后别人译好的条目。默认走复查，显式 true 才不做。
-            # 点名重翻（ids）等同"用户已明确要覆盖"，也不再走人工译文复查。
-            if not (bool(getattr(self.cfg.translate, "force_overwrite", False)) or ids):
-                writes = self._protect_manual(writes, by_id, stats)
-            if writes:
-                self._write_chunks(writes, by_id, stats)
-                if on_items is not None:
-                    # 分片推送：一次塞进几千条会让 SSE 事件体积失控，
-                    # 界面一次也只显示一屏（分片后能边收边刷）
-                    rows = [
-                        {
-                            "id": w["id"],
-                            "translation": w["translation"],
-                            # 只有**真的写回平台**了才带 stage：前端据此把徽章改成
-                            # 「已翻译」。ok/blocked 事件不带 stage —— 模型产出不等于落库，
-                            # 被拦的条目更不能看起来像写过（真实反馈：被拦的 8 条
-                            # 在列表里也显示成已写入）。
-                            "status": "written",
-                            "stage": int(w.get("stage") or Stage.TRANSLATED),
-                        }
-                        for w in writes
-                        if w["id"] in by_id
-                    ]
-                    for i in range(0, len(rows), ITEM_EVENT_CHUNK):
-                        on_items(rows[i : i + ITEM_EVENT_CHUNK])
+        if dry_run and stats.would_write:
+            stats.warnings.append(
+                "演练模式：would_write 是预估值（未做写前人工译文复查），written 恒为 0"
+            )
 
         return stats
 

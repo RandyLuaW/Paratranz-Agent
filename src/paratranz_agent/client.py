@@ -34,6 +34,10 @@ DEFAULT_UA = "paratranz-agent/0.1 (+https://paratranz.cn)"
 
 # 平台限制：批量词条操作单次上限
 BATCH_LIMIT = 500
+# GET /strings?file=... 单次最多带多少个 fileId：
+# 真实平台前置 Nginx 默认 URL 上限 8KB，一次塞几百个 fileId 会直接 414 Request-URI Too Large。
+# 按 50 分块后单次 URL 约 600 字节，彻底规避 414。
+FILE_FILTER_CHUNK = 50
 TASK_STRING_LIMIT = 1000
 # 平台任务标题上限（plan 侧按这个预算生成标题，client 只做最后一道校验）
 TITLE_LIMIT = 128
@@ -644,8 +648,10 @@ class ParaTranzClient:
     ) -> Iterator[StringItem]:
         """分页迭代词条。
 
-        三道终止条件，缺一不可：
+        四道防护，缺一不可：
 
+        - `file` 列表超过 `FILE_FILTER_CHUNK`（50）时自动分批查询，遇到 414 时进一步对半拆块，
+          彻底规避 Nginx `414 Request-URI Too Large`（真实事故：大批次翻译复查塞入数百个 fileId 报 414）；
         - `max_pages`（默认 2000 页 ≈ 100 万条）硬上限；
         - **重复 id 检测**：若平台忽略 `page` 参数一直返回同一页，第二次
           见到重复 id 就终止，而不是无限循环；
@@ -655,33 +661,59 @@ class ParaTranzClient:
           而 translate 会报「没有待翻译词条，完成」。只有响应是裸数组
           （没有分页元信息）时，才退回到条数判断。
         """
-        page = 1
         hard_cap = max_pages or 2000
         seen: set[int] = set()
         yielded = 0
-        while page <= hard_cap:
-            batch, meta = self._strings_page(
-                page=page, page_size=page_size, file=file, task=task, stage=stage
-            )
-            if not batch:
-                return
-            fresh = [s for s in batch if s.id not in seen]
-            if not fresh:
-                # 全是见过的 id → 平台没有真的翻页，停止而不是空转
-                return
-            for s in fresh:
-                seen.add(s.id)
-                yield s
-                yielded += 1
-                if max_items and yielded >= max_items:
-                    return
-            page_count = meta.get("pageCount")
-            if page_count is not None:
-                if page >= int(page_count):
-                    return
-            elif len(batch) < page_size:
-                return
-            page += 1
+        pages_used = 0
+
+        # 去重保序并按 FILE_FILTER_CHUNK 切分 file 列表；无 file 过滤时为单块 [None]
+        file_chunks: list[list[int] | None]
+        if file:
+            uniq_files = list(dict.fromkeys(int(fid) for fid in file))
+            file_chunks = [
+                uniq_files[i : i + FILE_FILTER_CHUNK]
+                for i in range(0, len(uniq_files), FILE_FILTER_CHUNK)
+            ]
+        else:
+            file_chunks = [None]
+
+        # 使用队列以支持遇到 414 时动态对半拆块重试
+        queue_chunks: list[list[int] | None] = list(file_chunks)
+        while queue_chunks and pages_used < hard_cap:
+            chunk_files = queue_chunks.pop(0)
+            page = 1
+            while pages_used < hard_cap:
+                try:
+                    batch, meta = self._strings_page(
+                        page=page, page_size=page_size, file=chunk_files, task=task, stage=stage
+                    )
+                except ParaTranzError as exc:
+                    if exc.status == 414 and chunk_files and len(chunk_files) > 1:
+                        mid = len(chunk_files) // 2
+                        queue_chunks.insert(0, chunk_files[mid:])
+                        queue_chunks.insert(0, chunk_files[:mid])
+                        break
+                    raise
+                pages_used += 1
+                if not batch:
+                    break
+                fresh = [s for s in batch if s.id not in seen]
+                if not fresh:
+                    # 全是见过的 id → 平台没有真的翻页，停止当前分块而不是空转
+                    break
+                for s in fresh:
+                    seen.add(s.id)
+                    yield s
+                    yielded += 1
+                    if max_items and yielded >= max_items:
+                        return
+                page_count = meta.get("pageCount")
+                if page_count is not None:
+                    if page >= int(page_count):
+                        break
+                elif len(batch) < page_size:
+                    break
+                page += 1
 
     def get_string(self, string_id: int) -> StringItem:
         data = self.request("GET", f"/projects/{{projectId}}/strings/{string_id}")
@@ -710,12 +742,18 @@ class ParaTranzClient:
         return BatchWrite(ids, reported=reported)
 
     def create_strings(
-        self, items: Sequence[dict], file_id: int, *, on_progress=None
+        self,
+        items: Sequence[dict],
+        file_id: int,
+        *,
+        on_progress=None,
+        concurrency: int = 4,
     ) -> dict:
         """在指定文件下创建词条。
 
         平台**没有批量创建接口**（`POST /strings` 一次只能建一条），
-        所以这里是逐条 POST，受全局令牌桶限流保护。
+        这里用受全局令牌桶限流保护的线程池并发创建（默认 4 并发），
+        在 420 req/min 限额内显著缩短逐条建词条的往返等待。
 
         注意：`POST /files/{fileId}/translation` 只更新**已存在**的词条，
         新 key 会被静默忽略——要新增词条必须走这个接口（需管理员权限）。
@@ -723,10 +761,15 @@ class ParaTranzClient:
         items 每项需含 key / original，可选 context。
         返回 {"created": [id...], "failed": [{"key","error"}...]}
         """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         created: list[int] = []
         failed: list[dict] = []
         items = list(items)
-        for idx, it in enumerate(items, 1):
+        if not items:
+            return {"created": created, "failed": failed}
+
+        def _post_one(it: dict) -> tuple[int | None, dict | None]:
             body = {
                 "key": str(it["key"]),
                 "original": str(it.get("original") or ""),
@@ -738,29 +781,44 @@ class ParaTranzClient:
             }
             try:
                 res = self.request(
-                    "POST", "/projects/{projectId}/strings", json_body=body
+                    "POST", "/projects/{projectId}/strings", json_body=body, idempotent=False
                 )
             except Exception as exc:  # noqa: BLE001 - 单条失败不能丢掉已建成的部分
-                # 以前只捕 ParaTranzError：第 N 条抛个非预期异常就整批中断，
-                # 前面已建好的 N-1 条随异常一起丢掉 → 调用方以为「一条都没建成」，
-                # 重试后同 key 再建一遍，平台上留下半套词条。
                 kind = "" if isinstance(exc, ParaTranzError) else f"{type(exc).__name__}: "
-                failed.append({"key": body["key"], "error": f"{kind}{exc}"})
-            else:
-                sid = (res or {}).get("id") if isinstance(res, dict) else None
-                if sid:
-                    created.append(int(sid))
-                else:
-                    # 2xx 却拿不到 id：这条既不能算成功（不知道建成什么）也不能
-                    # 悄悄丢掉 —— 否则「提交 N 条、created+failed 少于 N」，
-                    # 没人看得出少的那几条去哪了。
-                    failed.append({
-                        "key": body["key"],
-                        "error": "平台返回 2xx 但响应体里没有 id，无法确认是否已创建"
-                                 f"（{type(res).__name__}）",
-                    })
-            if on_progress and (idx % 20 == 0 or idx == len(items)):
-                on_progress(idx, len(items))
+                return None, {"key": body["key"], "error": f"{kind}{exc}"}
+            sid = (res or {}).get("id") if isinstance(res, dict) else None
+            if sid:
+                return int(sid), None
+            return None, {
+                "key": body["key"],
+                "error": "平台返回 2xx 但响应体里没有 id，无法确认是否已创建"
+                         f"（{type(res).__name__}）",
+            }
+
+        workers = max(1, min(int(concurrency or 1), len(items), 8))
+        done = 0
+        if workers == 1:
+            for it in items:
+                sid, err = _post_one(it)
+                if sid is not None:
+                    created.append(sid)
+                elif err is not None:
+                    failed.append(err)
+                done += 1
+                if on_progress and (done % 20 == 0 or done == len(items)):
+                    on_progress(done, len(items))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_post_one, it) for it in items]
+                for fut in as_completed(futs):
+                    sid, err = fut.result()
+                    if sid is not None:
+                        created.append(sid)
+                    elif err is not None:
+                        failed.append(err)
+                    done += 1
+                    if on_progress and (done % 20 == 0 or done == len(items)):
+                        on_progress(done, len(items))
         return {"created": created, "failed": failed}
 
     def existing_keys(self, file_id: int) -> set[str]:

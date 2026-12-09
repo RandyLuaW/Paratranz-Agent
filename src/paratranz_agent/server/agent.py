@@ -121,8 +121,11 @@ def _extract_args(text: str, tool: str) -> dict[str, Any]:
 
     if tool == "review" and ("疑问" in text or "打回" in text or "disputed" in low):
         args["include_disputed"] = True
-    if tool == "glossary" and ("覆盖" in text or "overwrite" in low):
-        args["overwrite"] = True
+    if tool == "glossary":
+        if "覆盖" in text or "overwrite" in low:
+            args["overwrite"] = True
+        if any(w in low for w in ("机翻", "未校对", "已翻译", "include_mt")):
+            args["include_mt"] = True
 
     return args
 
