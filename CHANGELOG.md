@@ -2,6 +2,32 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.3.9
+
+> 2026-12-12。相对 v0.3.8：升级源码许可至 v1.2（补齐网络服务修改版源码披露条款），清零 9 项架构与体验待办——规范标题归一与围栏修复、任务/SSE/HTTP 异常全链路脱敏、预算月度索引聚合、提取器 OS 级资源护栏、术语与规范实时进度、词条跨页/整文件检索、概览同快照口径一致、账本 v7 按文件批量下钻，以及开源协作模板与最新界面截图。
+
+**许可升级：`LICENSE` v1.2 网络服务源码披露条款**
+
+- 英文权威正文与中文对照新增第 `2(f)` 条：修改本软件并通过网络对外提供服务（托管服务、Web 应用、API）时，须以显著方式向远端交互使用者通过网络服务器免费提供修改版本的完整对应源代码，并沿用本许可条款；同步更新 `NOTICE.txt`、`README.md`、`README.en.md` 与条款回归断言。
+
+**加固：全链路凭据脱敏与提取器 OS 级资源护栏**
+
+- `AppContext` 沉淀唯一脱敏器 `ctx.redact`（覆盖 `token`、`llm_key` 与全部 `providers[*].api_key`），新增 `redact_diagnostic()` 定向脱敏错误、日志、告警与诊断字段（不误伤原文/译文与合法哈希）；统一接入 `LogStore`、`JobRunner`（`log`/`item`/`error`/`result`）、`Job.as_dict()`、`EventBus`（SSE 全量事件与历史重放）以及 `app.py` 全部异常处理器。
+- 提取器子进程新增 OS 级进程树与资源护栏：Windows 下自动挂接内核 Job Object（`KILL_ON_JOB_CLOSE` + 2 GiB 内存上限 + 32 活跃进程上限），POSIX 下通过 `resource.setrlimit` 限制内存与 CPU 时间，超时或主进程异常退出时原子终止整棵进程树（文件系统与网络仍不隔离，界面与文档继续如实说明、不宣称沙箱）。
+
+**修复与优化：规范公告、预算查询、概览口径与任务下钻**
+
+- **规范公告归一与围栏容错**：`StyleGuidePipeline._title_identity` 支持大小写不敏感、全角/多空白归一，并循环剥除 `vYYYY[-/.]M[-/.]D` 与 `（自动生成）`/`[自动]`/`(auto)` 尾缀；`_merge_content` 改为正则处理多块重复围栏去重（`replaced_dedup`）与残缺孤立围栏修复（`repaired_fence`），完整保留围栏外人工正文。
+- **预算索引与合并查询**：`UsageStore` 新增复合索引 `idx_usage_day_model(day, model)`，月度统计由 `substr(day,1,7)=?` 改为可走 `idx_usage_day` 索引的范围查询 `day>=? AND day<?`；`check_budget` 跳过未启用与零上限规则，并将同时间域聚合合并为单次查询。
+- **概览同时间戳快照一致性**：`tool_status` 由同一份 `list_files()` 快照返回 `progress.pending`（已扣 `hidden`）、`progress.hidden` 与 `snapshot_at`；修复前端原先 `g.total - g.translated` 漏扣 `hidden` 及跨快照混用目录表导致的口径差异，并补齐 `FakeParaTranz` 对 `hidden`/`locked` 的真实统计。
+- **账本 v7 与按文件批量下钻**：本地 SQLite 自动无损升级至 schema v7，为 `ledger` 新增 `file_id` 列并在各写入点（翻译、校对、拦截复核、待复核放行、人工单条编辑）同步落库；`/api/jobs/{id}/strings` 与 `/api/ledger/strings` 优先按涉及文件调用 `get_file_strings` 整文件批量拉取（仅对零散遗漏回退逐条 `GET /strings/{id}`），大幅降低大批量下钻触发平台 420 次/分钟限速的耗时。
+
+**新增：词条跨页检索、术语/规范实时进度与开源门面**
+
+- **词条跨页与整文件检索**：`GET /api/strings` 新增 `q` 与 `max_scan` 参数——选定文件时单次拉取全文件精确检索，全项目模式分页扫描至上限并显式返回 `scanned`、`truncated`、`search_mode`；WebUI 词条页保留输入框即时过滤本页，并新增「跨页搜索」（回车触发）与「清除」按钮及英文 i18n 规则。
+- **术语与规范实时进度**：`GlossaryPipeline` 与 `StyleGuidePipeline` 补齐 `log` 与 `on_items` 逐条/分步进度回报；WebUI 实时进度面板兼容非词条类进度项（`kind: "term"/"step"`），不错误绑定词条详情点击。
+- **协作模板与最新界面截图**：补齐 `.github/ISSUE_TEMPLATE/`（Bug / 功能建议 / 商业授权配置）、`.github/PULL_REQUEST_TEMPLATE.md`、`CONTRIBUTING.md`，并新增「词条」「待复核」「插件与技能」三张隔离演示截图写入双语 README。
+
 ## v0.3.8
 
 > 2026-12-12。相对 v0.3.7：补齐被拦译文持久化人工复核工作台与独立路由 Agent 拦截复核流水线，并修复纯文本整行与带转义 JS 字符串字面量的回写失配。
