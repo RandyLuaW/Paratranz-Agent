@@ -275,6 +275,8 @@ Object.assign(window.I18N.en, {
   "翻译": "Translation",
   "目标风格（注入 prompt）": "Target style (injected into the prompt)",
   "单批词条数": "Strings per batch",
+  "单批原文字符上限": "Max source chars per batch",
+  "0 = 不限；长对话密集时按字符预算提前切批，防止单批过大触发长尾超时。": "0 = unlimited; splits batches early by character budget on dense dialogues to avoid tail timeouts.",
   "单次运行条数上限": "Max strings per run",
   "校对与任务": "Review & tasks",
   "通过后写入 stage": "Stage on pass",

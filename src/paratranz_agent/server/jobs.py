@@ -1,9 +1,11 @@
-"""任务队列 + 事件总线。
+"""任务队列 + 事件总线（多 Worker 并发 + 资源域互斥锁）。
 
-为什么单 worker 串行：
-- 平台限流按用户算，两个 pipeline 并发跑会互相抢额度；
-- 翻译和校对都改词条 stage，并发会出现「刚校对完又被重译」的竞态；
-- 用户从 WebUI 连点两个按钮时，串行执行的结果才可预期。
+并发与安全规则：
+- 平台 480 次/分钟限流由 `ParaTranzClient.limiter` 令牌桶全局把关，不依赖单线程；
+- 写冲突只发生在同一资源域内（例如 `translate` 与 `review` 同时改词条 stage），
+  不同域的任务（如后台跑 `translate` 时同时更新 `styleguide`、抽 `glossary`、
+  `plan` 分派或 `status`/`files` 只读查询）互相独立、立即并发执行；
+- 多域任务（如 `run` 全流程）按固定字典序获取域锁，杜绝死锁。
 
 事件流用 SSE（不是 WebSocket）：单向推送足够，浏览器原生支持，
 不需要额外依赖，断线自动重连。
@@ -19,6 +21,28 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+# 后台并发 Worker 数量：允许长耗时翻译与独立写域/只读查询并行推进
+DEFAULT_JOB_WORKERS = 6
+
+# 工具 → 互斥资源域映射（同一域内串行防止写竞态，跨域或空元组自由并发）
+DEFAULT_TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
+    "status": (),
+    "files": (),
+    "qa_check": (),
+    "extract": (),
+    "extractor_generate": (),
+    "extractor_improve": ("extractor",),
+    "plan": ("plan",),
+    "translate": ("strings",),
+    "review": ("strings",),
+    "extraction_import": ("strings",),
+    "extraction_upload": ("strings",),
+    "glossary": ("glossary",),
+    "styleguide": ("styleguide",),
+    "writeback": ("writeback",),
+    "run": ("plan", "strings", "glossary", "styleguide"),
+}
 
 # 单个任务最多保留多少条日志、整个 runner 最多记住多少个任务。
 # `_order` 原本就有 maxlen，但 `jobs` 字典没有 —— deque 从左边溢出时没人删字典里的
@@ -144,13 +168,24 @@ class EventBus:
 
 
 class JobRunner:
-    """单 worker 线程池（就一个线程）+ 可取消标记。"""
+    """多 Worker 并发调度器 + 无阻塞资源域调度（Condition + active_domains）。
+
+    核心不变量：
+    - 仅当任务所需资源域全部空闲时，空闲 worker 才将其出队并原子占用域锁；
+    - 同域冲突的任务留在 `_pending` 等待，**不占用任何 worker 线程**，避免连续提交
+      多个同域任务（如多个 translate/review）占满全部 worker 导致无冲突任务（如 styleguide）被饿死；
+    - 取消 `queued` 任务直接从 `_pending` 摘除并即时推送终态；取消 `running` 任务置标并解锁后记日志，
+      绝不在持有内部锁时执行外部 I/O 或递归重入不可重入锁。
+    """
 
     def __init__(
         self,
         bus: EventBus,
         registry: dict[str, Callable[..., dict]],
         sink: Any = None,
+        *,
+        max_workers: int = DEFAULT_JOB_WORKERS,
+        tool_domains: dict[str, tuple[str, ...]] | None = None,
     ):
         self.bus = bus
         self.registry = registry
@@ -159,11 +194,21 @@ class JobRunner:
         # 普通 list：用 `deque(maxlen)` 时溢出会**静默丢掉最老的 id**，
         # 那个任务就变成没人认领的孤儿（状态 queued、GET 404、永不被执行）。
         self._order: list[str] = []
-        self._queue: queue.Queue[str] = queue.Queue()
-        self._lock = threading.Lock()
+        self._pending: list[str] = []
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._cancel: set[str] = set()
-        self._worker = threading.Thread(target=self._loop, name="ptz-worker", daemon=True)
-        self._worker.start()
+        self._tool_domains: dict[str, tuple[str, ...]] = dict(
+            DEFAULT_TOOL_DOMAINS if tool_domains is None else tool_domains
+        )
+        self._active_domains: set[str] = set()
+        worker_n = max(1, int(max_workers))
+        self._workers = [
+            threading.Thread(target=self._loop, name=f"ptz-worker-{i + 1}", daemon=True)
+            for i in range(worker_n)
+        ]
+        for w in self._workers:
+            w.start()
 
     # ------------------------------------------------------------------ 提交
     def _prune_locked(self) -> None:
@@ -199,37 +244,61 @@ class JobRunner:
         if tool not in self.registry:
             raise KeyError(f"未知工具: {tool}")
         job = Job(id=uuid.uuid4().hex[:12], tool=tool, args=args or {}, origin=origin)
-        with self._lock:
+        busy_domains: list[str] = []
+        with self._cond:
             self._prune_locked()
             self.jobs[job.id] = job
             self._order.append(job.id)
-        self._queue.put(job.id)
-        self.bus.publish({"type": "job", "job": job.as_dict(with_logs=False)})
+            self._pending.append(job.id)
+            domains = self._tool_domains.get(job.tool, ())
+            busy_domains = sorted(d for d in domains if d in self._active_domains)
+            snap = job.as_dict(with_logs=False)
+            self._cond.notify_all()
+        self.bus.publish({"type": "job", "job": snap})
+        if busy_domains:
+            self.log(job, f"等待同资源域（{'、'.join(busy_domains)}）的前置任务完成…")
         return job
 
     def cancel(self, job_id: str) -> bool:
-        with self._lock:
+        queued_snap: dict[str, Any] | None = None
+        running_job: Job | None = None
+        with self._cond:
             job = self.jobs.get(job_id)
             if not job:
                 return False
             if job.status == "queued":
                 job.status = "cancelled"
                 job.finished_at = time.time()
-                self.bus.publish({"type": "job", "job": job.as_dict(with_logs=False)})
-                return True
-            if job.status == "running":
+                self._cancel.add(job_id)
+                try:
+                    self._pending.remove(job_id)
+                except ValueError:
+                    pass
+                queued_snap = job.as_dict(with_logs=False)
+                self._prune_locked()
+                self._cond.notify_all()
+            elif job.status == "running":
                 self._cancel.add(job_id)  # 由 pipeline 在检查点自行退出
-                self.log(job, "收到取消请求，将在当前批次结束后停止", level="warn")
-                return True
+                running_job = job
+            else:
+                return False
+        if queued_snap is not None:
+            self.bus.publish({"type": "job", "job": queued_snap})
+            return True
+        if running_job is not None:
+            self.log(running_job, "收到取消请求，将在当前批次结束后停止", level="warn")
+            return True
         return False
 
     def is_cancelled(self, job_id: str) -> bool:
-        return job_id in self._cancel
+        with self._lock:
+            return job_id in self._cancel
 
     def log(self, job: Job, msg: str, *, level: str = "info") -> None:
         entry = {"ts": time.time(), "level": level, "msg": msg}
-        job.logs.append(entry)
-        job.log_total += 1
+        with self._lock:
+            job.logs.append(entry)
+            job.log_total += 1
         self.bus.publish({"type": "log", "job_id": job.id, "entry": entry})
         if self.sink is not None:
             try:
@@ -247,8 +316,9 @@ class JobRunner:
         rows = [x for x in items or [] if isinstance(x, dict) and x.get("id") is not None]
         if not rows:
             return
-        for r in rows:
-            job.items.append(r)
+        with self._lock:
+            for r in rows:
+                job.items.append(r)
         self.bus.publish({"type": "item", "job_id": job.id, "items": rows})
 
     def list_jobs(self, limit: int = 50) -> list[dict]:
@@ -260,11 +330,40 @@ class JobRunner:
         with self._lock:
             return self.jobs.get(job_id)
 
+    def running_count(self) -> int:
+        with self._lock:
+            return sum(1 for j in self.jobs.values() if j.status == "running")
+
+    def _pop_runnable(self) -> tuple[str, Job | None, tuple[str, ...]]:
+        """阻塞等待并原子出队下一个所需资源域全部空闲的任务。"""
+        with self._cond:
+            while True:
+                for idx, jid in enumerate(self._pending):
+                    job = self.jobs.get(jid)
+                    if job is None:
+                        self._pending.pop(idx)
+                        return jid, None, ()
+                    if job.status != "queued":
+                        self._pending.pop(idx)
+                        break
+                    domains = tuple(sorted(set(self._tool_domains.get(job.tool, ()))))
+                    if any(d in self._active_domains for d in domains):
+                        continue
+                    self._pending.pop(idx)
+                    if job.tool not in self.registry:
+                        job.status, job.error, job.finished_at = "failed", "工具不存在", time.time()
+                        return jid, job, ()
+                    for d in domains:
+                        self._active_domains.add(d)
+                    job.status, job.started_at = "running", time.time()
+                    return jid, job, domains
+                else:
+                    self._cond.wait()
+
     # ------------------------------------------------------------------ 执行
     def _loop(self) -> None:
         while True:
-            job_id = self._queue.get()
-            job = self.get(job_id)
+            job_id, job, domains = self._pop_runnable()
             if job is None:
                 # 真丢了也要给终态：静默 continue 会让界面永远停在 queued
                 self.bus.publish(
@@ -277,55 +376,71 @@ class JobRunner:
                     }
                 )
                 continue
-            if job.status != "queued":
-                continue
             fn = self.registry.get(job.tool)
             if fn is None:
-                job.status, job.error, job.finished_at = "failed", "工具不存在", time.time()
+                with self._lock:
+                    snap_missing = job.as_dict(with_logs=False)
+                self.bus.publish({"type": "job", "job": snap_missing})
                 continue
 
-            job.status, job.started_at = "running", time.time()
-            self.bus.publish({"type": "job", "job": job.as_dict(with_logs=False)})
-            self.log(job, f"开始执行 {job.tool} {job.args or ''}")
-            ctx_token = current_job.set((job.id, job.tool))
             try:
-                result = fn(job=job, runner=self, **job.args)
-                # 结果先落地再说取消：pipeline 是在「检查点」退出的，
-                # 它返回的那份统计里就写着"已经写进平台多少条"。原先取消时
-                # 直接把结果丢掉，用户看到的是一个 cancelled 的空任务，
-                # 完全不知道平台已经被改了多少（审计报告5 服务端）。
-                job.result = result if isinstance(result, dict) else {"value": result}
-                if self.is_cancelled(job.id):
-                    job.status = "cancelled"
-                    self.log(job, "已取消（已写入的部分结果保留在 result 里）", level="warn")
-                else:
-                    job.status = "done"
-                    self.log(job, "完成")
-            except ToolFailed as exc:
-                # 跑完了但结果不能算成功：状态必须 failed，同时把报表留下
-                job.status = "failed"
-                job.error = str(exc)
-                job.result = exc.result
-                self.log(job, f"未完成：{exc}", level="error")
-            except Exception as exc:  # noqa: BLE001 - 单任务失败不影响队列
-                job.status = "failed"
-                job.error = f"{type(exc).__name__}: {exc}"
-                # 带部分报表的异常（WriteInterrupted / StageWriteInterrupted）：
-                # 里面写着"平台已经改了多少条"，丢掉它等于让用户自己去平台里数。
-                partial = getattr(exc, "stats", None)
-                if partial is not None and hasattr(partial, "as_dict"):
-                    try:
-                        job.result = partial.as_dict()
-                    except Exception:  # noqa: BLE001 - 报表序列化失败不影响报错
-                        job.result = None
-                self.log(job, f"失败：{job.error}", level="error")
-                self.log(job, traceback.format_exc(limit=3), level="debug")
-            finally:
-                current_job.reset(ctx_token)
-                job.finished_at = time.time()
-                self._cancel.discard(job.id)
-                self.bus.publish({"type": "job", "job": job.as_dict(with_logs=False)})
-                # 结束时再清一次：提交时它们可能都还在排队（无处可淘汰），
-                # 不在这里收尾，字典会一直比上限多
                 with self._lock:
-                    self._prune_locked()
+                    snap_start = job.as_dict(with_logs=False)
+                self.bus.publish({"type": "job", "job": snap_start})
+                self.log(job, f"开始执行 {job.tool} {job.args or ''}")
+                ctx_token = current_job.set((job.id, job.tool))
+                try:
+                    result = fn(job=job, runner=self, **job.args)
+                    # 结果先落地再说取消：pipeline 是在「检查点」退出的，
+                    # 它返回的那份统计里就写着"已经写进平台多少条"。原先取消时
+                    # 直接把结果丢掉，用户看到的是一个 cancelled 的空任务，
+                    # 完全不知道平台已经被改了多少（审计报告5 服务端）。
+                    with self._lock:
+                        job.result = result if isinstance(result, dict) else {"value": result}
+                        cancelled_now = job.id in self._cancel
+                        if cancelled_now:
+                            job.status = "cancelled"
+                        else:
+                            job.status = "done"
+                    if cancelled_now:
+                        self.log(job, "已取消（已写入的部分结果保留在 result 里）", level="warn")
+                    else:
+                        self.log(job, "完成")
+                except ToolFailed as exc:
+                    # 跑完了但结果不能算成功：状态必须 failed，同时把报表留下
+                    with self._lock:
+                        job.status = "failed"
+                        job.error = str(exc)
+                        job.result = exc.result
+                    self.log(job, f"未完成：{exc}", level="error")
+                except Exception as exc:  # noqa: BLE001 - 单任务失败不影响队列
+                    err_txt = f"{type(exc).__name__}: {exc}"
+                    partial_dict = None
+                    # 带部分报表的异常（WriteInterrupted / StageWriteInterrupted）：
+                    # 里面写着"平台已经改了多少条"，丢掉它等于让用户自己去平台里数。
+                    partial = getattr(exc, "stats", None)
+                    if partial is not None and hasattr(partial, "as_dict"):
+                        try:
+                            partial_dict = partial.as_dict()
+                        except Exception:  # noqa: BLE001 - 报表序列化失败不影响报错
+                            partial_dict = None
+                    with self._lock:
+                        job.status = "failed"
+                        job.error = err_txt
+                        job.result = partial_dict
+                    self.log(job, f"失败：{err_txt}", level="error")
+                    self.log(job, traceback.format_exc(limit=3), level="debug")
+                finally:
+                    current_job.reset(ctx_token)
+                    with self._cond:
+                        job.finished_at = time.time()
+                        self._cancel.discard(job.id)
+                        snap_end = job.as_dict(with_logs=False)
+                        self._prune_locked()
+                    self.bus.publish({"type": "job", "job": snap_end})
+            finally:
+                if domains:
+                    with self._cond:
+                        for d in domains:
+                            self._active_domains.discard(d)
+                        self._cond.notify_all()

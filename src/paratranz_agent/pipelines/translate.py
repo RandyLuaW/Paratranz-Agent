@@ -10,8 +10,9 @@
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import contextvars
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from ..client import ParaTranzClient
@@ -37,6 +38,40 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 7. 译文不要出现英文原词（专有名词、UI 缩写除外）。
 
 输出格式：严格 JSON，形如 {"items":[{"id":<原样回传>,"translation":"<译文>"}]}，顺序与输入一致，不得遗漏条目。"""
+
+
+# 单批原文+上下文默认字符预算（0 = 不限，纯按 batch_size 切批）
+DEFAULT_BATCH_MAX_CHARS = 6000
+
+
+def _chunk_batches(
+    items: Sequence[StringItem],
+    max_items: int,
+    max_chars: int = DEFAULT_BATCH_MAX_CHARS,
+) -> list[list[StringItem]]:
+    """按「条数上限 + 字符预算」双约束切批。
+
+    - 短 UI 文本按 `max_items` 满批合并，减少请求轮次；
+    - 长对话密集文本一旦累计字符超过 `max_chars` 提前封批，避免单次请求膨胀到
+      数万 token 引发长尾慢响应、输出截断或网关空包；
+    - 单条本身超预算的词条独立成 1 批（不拆断单条原文，也不死循环）。
+    """
+    cap_items = max(1, int(max_items))
+    cap_chars = max(0, int(max_chars))
+    batches: list[list[StringItem]] = []
+    cur: list[StringItem] = []
+    cur_chars = 0
+    for s in items:
+        cost = len(s.original or "") + (len(s.context) if s.context else 0)
+        if cur and (len(cur) >= cap_items or (cap_chars > 0 and cur_chars + cost > cap_chars)):
+            batches.append(cur)
+            cur = []
+            cur_chars = 0
+        cur.append(s)
+        cur_chars += cost
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 # 平台 batchOperateStrings 单次上限（与 client.BATCH_LIMIT 对齐，测试里有断言守着）。
@@ -718,6 +753,7 @@ class TranslatePipeline:
                 on_items(tm_items[i : i + ITEM_EVENT_CHUNK])
 
         by_id = {s.id: s for s in targets}
+        order_of = {s.id: idx for idx, s in enumerate(targets)}
         skip_manual_check = bool(getattr(self.cfg.translate, "force_overwrite", False)) or bool(ids)
 
         def _flush_writes(pending_writes: list[dict]) -> tuple[int, bool]:
@@ -754,95 +790,182 @@ class TranslatePipeline:
                     on_items(rows[i : i + ITEM_EVENT_CHUNK])
             return wrote_now, False
 
-        # 2) 按波次并发翻译并随波落盘：
-        #    大批量（如 4000+ 条）时每翻完 ~WRITE_CHUNK 条立刻复查+写回平台并回填 TM/账本：
-        #    ① 复查只覆盖当前波次的文件，避免跨全项目拉取；
-        #    ② 任一波次遇到复查不可用 / 写回中断 / 预算超限 / 用户取消立刻止损，
-        #       前面波次已安全落盘，后面波次不再浪费一分钱 token。
+        # 2) 滑动窗口持续并发翻译 + 凑满即落盘：
+        #    不设波次同步栅栏（消除「10 批已完、死等 1 批长尾 10 分钟」的木桶效应）：
+        #    维持最多 `conc` 个在飞批次，任意 1 批返回立刻补发下一批；
+        #    每当待写译文累计达到 `WAVE_SIZE` 条或全部派发收尾时，立刻复查 + 写回平台
+        #    并回填 TM/账本；任一落盘遇到复查不可用 / 写回中断 / 预算超限 / 用户取消立刻止损，
+        #    已落盘部分安全保留，未派发批次零 token 消耗。
         size = max(1, self.cfg.translate.batch_size)
-        batches = [todo[i : i + size] for i in range(0, len(todo), size)]
+        max_chars = max(0, int(getattr(self.cfg.translate, "batch_max_chars", DEFAULT_BATCH_MAX_CHARS)))
+        batches = _chunk_batches(todo, size, max_chars)
         stats.llm_batches = len(batches)
         conc = max(1, self.cfg.llm.concurrency)
-        wave_target = max(WAVE_SIZE, size * conc)
-        wave_batches_n = max(conc, (wave_target + size - 1) // size)
-        waves = [batches[i : i + wave_batches_n] for i in range(0, len(batches), wave_batches_n)]
+        flush_threshold = max(1, int(WAVE_SIZE))
+        est_flushes = max(1, (len(todo) + flush_threshold - 1) // flush_threshold) if batches else 0
 
-        # 先把 TM 精确命中的部分随第一波（或独立）写回
-        carry_writes: list[dict] = list(writes)
-        if not waves and carry_writes:
-            _flush_writes(carry_writes)
-            carry_writes = []
+        pending_writes: list[dict] = list(writes)
+        if not batches and pending_writes:
+            _flush_writes(pending_writes)
+            pending_writes = []
 
-        total_waves = len(waves)
-        for wave_idx, wave in enumerate(waves, 1):
-            if self.cancel_check is not None and self.cancel_check():
-                if self.log is not None:
-                    self.log(f"检测到取消请求，在波次 {wave_idx}/{total_waves} 前停止（已写入 {stats.written} 条）")
-                break
-            results = self.llm.map_concurrent(
-                wave,
-                partial(self._translate_batch, terms=terms, on_item=on_items,
-                        budget_check=budget_check),
-                concurrency=conc,
-            )
-            wave_writes: list[dict] = carry_writes
-            carry_writes = []
-            wave_llm_ok = 0
-            for batch, res in zip(wave, results, strict=True):
-                # map_concurrent 把异常装在结果里，这里必须显式处理，
-                # 否则「未配置 API」会被当成"0 条成功"静默通过
-                if isinstance(res, LLMNotConfigured):
-                    raise res
-                if isinstance(res, Exception):
-                    stats.failed += len(batch)
-                    self._note_error(stats, f"{type(res).__name__}: {res}")
-                    if on_items is not None:
-                        on_items(
-                            [
-                                {"id": s.id, "original": s.original, "translation": "",
-                                 "status": "failed", "reason": f"{type(res).__name__}: {str(res)[:120]}"}
-                                for s in batch
-                            ]
-                        )
-                    continue
-                if isinstance(res, tuple):
-                    w, blocked, failed, err = res
-                    if err.startswith("BudgetExceeded"):
-                        # 预算拦下的批次不算"模型失败"：单独记，并只提示一次
-                        stats.budget_stopped = True
-                        if err not in stats.errors and len(stats.errors) < 5:
-                            stats.errors.append(err)
-                        continue
-                    wave_writes.extend(w)
-                    wave_llm_ok += len(w)
-                    stats.blocked += len(blocked)
-                    stats.blocked_samples.extend(b for b in blocked if "original" in b)
-                    stats.failed += failed
-                    if err:
-                        self._note_error(stats, err)
-            stats.llm_ok += wave_llm_ok
+        flush_idx = 0
+        completed_batches = 0
+        stop_dispatch = False
+        stopped_on_risk = False
+        fatal_exc: BaseException | None = None
 
-            wrote_now, stopped_on_risk = _flush_writes(wave_writes)
-            if total_waves > 1 and self.log is not None:
+        def _do_flush(final_flush: bool = False) -> None:
+            nonlocal flush_idx, stopped_on_risk
+            if not pending_writes:
+                return
+            # 按原取材顺序稳定排布再分块写回，保证同文件词条聚合与写回顺序确定性
+            batch_to_flush = sorted(pending_writes, key=lambda w: order_of.get(w["id"], 0))
+            pending_writes.clear()
+            wrote_now, risk_stop = _flush_writes(batch_to_flush)
+            flush_idx += 1
+            denom = flush_idx if final_flush else max(flush_idx, est_flushes)
+            if (denom > 1 or flush_idx > 1) and self.log is not None:
                 if dry_run:
                     self.log(
-                        f"演练波次 {wave_idx}/{total_waves} 完成：累计可写 {stats.would_write}/{stats.fetched} 条"
+                        f"演练波次 {flush_idx}/{denom} 完成：累计可写 {stats.would_write}/{stats.fetched} 条"
+                        f"（已完成 {completed_batches}/{len(batches)} 批）"
                     )
                 else:
                     self.log(
-                        f"翻译波次 {wave_idx}/{total_waves} 完成：本波写入 {wrote_now} 条，"
-                        f"累计写入 {stats.written}/{stats.fetched} 条（被拦 {stats.blocked}，失败 {stats.failed}）"
+                        f"翻译波次 {flush_idx}/{denom} 完成：本波写入 {wrote_now} 条，累计写入 {stats.written}/{stats.fetched} 条"
+                        f"（已完成 {completed_batches}/{len(batches)} 批，被拦 {stats.blocked}，失败 {stats.failed}）"
                     )
+            if risk_stop:
+                stopped_on_risk = True
+
+        if batches:
+            next_idx = 0
+            in_flight: dict[Future[tuple[list[dict], list[dict], int, str]], list[StringItem]] = {}
+            with ThreadPoolExecutor(max_workers=conc) as pool:
+                def _submit_next() -> bool:
+                    nonlocal next_idx
+                    if next_idx >= len(batches):
+                        return False
+                    b = batches[next_idx]
+                    next_idx += 1
+                    ctx_copy = contextvars.copy_context()
+                    fut = pool.submit(
+                        ctx_copy.run,
+                        self._translate_batch,
+                        b,
+                        terms=terms,
+                        on_item=on_items,
+                        budget_check=budget_check,
+                    )
+                    in_flight[fut] = b
+                    return True
+
+                while len(in_flight) < conc and next_idx < len(batches):
+                    if self.cancel_check is not None and self.cancel_check():
+                        stop_dispatch = True
+                        break
+                    _submit_next()
+
+                while in_flight:
+                    done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done_set:
+                        batch = in_flight.pop(fut)
+                        completed_batches += 1
+                        try:
+                            res = fut.result()
+                        except LLMNotConfigured as exc:
+                            fatal_exc = exc
+                            stop_dispatch = True
+                            continue
+                        except Exception as exc:  # noqa: BLE001 - 单批异常不拖垮已产出译文
+                            stats.failed += len(batch)
+                            self._note_error(stats, f"{type(exc).__name__}: {exc}")
+                            if on_items is not None:
+                                on_items(
+                                    [
+                                        {
+                                            "id": s.id,
+                                            "original": s.original,
+                                            "translation": "",
+                                            "status": "failed",
+                                            "reason": f"{type(exc).__name__}: {str(exc)[:120]}",
+                                        }
+                                        for s in batch
+                                    ]
+                                )
+                            continue
+
+                        w, blocked, failed, err = res
+                        if err.startswith("BudgetExceeded"):
+                            stats.budget_stopped = True
+                            stop_dispatch = True
+                            if err not in stats.errors and len(stats.errors) < 5:
+                                stats.errors.append(err)
+                            continue
+                        pending_writes.extend(w)
+                        stats.llm_ok += len(w)
+                        stats.blocked += len(blocked)
+                        stats.blocked_samples.extend(b for b in blocked if "original" in b)
+                        stats.failed += failed
+                        if err:
+                            self._note_error(stats, err)
+
+                    # 止损检查：取消 / 预算超限 / 致命错误时停止继续派发新批次
+                    if not stop_dispatch and self.cancel_check is not None and self.cancel_check():
+                        stop_dispatch = True
+                        if self.log is not None:
+                            self.log(
+                                f"检测到取消请求，停止派发剩余 {len(batches) - next_idx} 个批次"
+                                f"（已写入 {stats.written} 条）"
+                            )
+
+                    # 凑满 ~WAVE_SIZE 条译文立刻落盘，避免积压在内存
+                    if not stopped_on_risk and fatal_exc is None and len(pending_writes) >= flush_threshold:
+                        try:
+                            _do_flush(final_flush=False)
+                        except BaseException as exc:  # noqa: BLE001 - WriteInterrupted 等需先取消未启动批次再抛出
+                            fatal_exc = exc
+                            stop_dispatch = True
+                        if stopped_on_risk:
+                            stop_dispatch = True
+
+                    if stop_dispatch:
+                        for rem_fut in list(in_flight.keys()):
+                            rem_fut.cancel()
+                    else:
+                        while len(in_flight) < conc and next_idx < len(batches):
+                            if self.cancel_check is not None and self.cancel_check():
+                                stop_dispatch = True
+                                break
+                            _submit_next()
+
+            if fatal_exc is not None:
+                raise fatal_exc
+
             if stopped_on_risk:
-                if wave_idx < total_waves:
-                    rem = sum(len(b) for wv in waves[wave_idx:] for b in wv)
-                    msg = f"人工译文复查不可用，已停止后续 {total_waves - wave_idx} 个波次（{rem} 条），避免继续消耗模型 token"
+                # 止损触发时已在飞的批次若随后返回，其译文也不能跳过复查写入，必须如实记入 manual_risk 保持账目闭环
+                unwritten_in_flight = len(pending_writes)
+                if unwritten_in_flight:
+                    stats.manual_risk += unwritten_in_flight
+                    pending_writes.clear()
+                rem = sum(len(b) for b in batches[next_idx:])
+                if rem > 0 or unwritten_in_flight > 0:
+                    extra = f"（另有 {unwritten_in_flight} 条在飞译文因复查不可用未写入）" if unwritten_in_flight else ""
+                    msg = (
+                        f"人工译文复查不可用，已停止后续 {len(batches) - next_idx} 个批次（{rem} 条），"
+                        f"避免继续消耗模型 token{extra}"
+                    )
                     stats.warnings.append(msg)
                     if self.log is not None:
                         self.log(msg)
-                break
-            if stats.budget_stopped:
-                break
+            elif pending_writes:
+                _do_flush(final_flush=True)
+                if stopped_on_risk:
+                    msg = "人工译文复查不可用，剩余译文未写入平台"
+                    stats.warnings.append(msg)
+                    if self.log is not None:
+                        self.log(msg)
 
         # 网关协商结果（如"不支持 json_object 已改用 …"）必须进报表
         for note in getattr(self.llm, "json_warnings", []) or []:

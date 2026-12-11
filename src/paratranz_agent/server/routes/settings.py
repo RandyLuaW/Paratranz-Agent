@@ -32,6 +32,7 @@ _PATCH_CONSTRAINTS: dict[str, tuple] = {
     # 平台限流按用户算，超过 480 必被平台拒；留点余量给别处并发
     "rate_limit_per_min": (int | None, Field(default=None, ge=1, le=480)),
     "batch_size": (int | None, Field(default=None, ge=1, le=200)),
+    "batch_max_chars": (int | None, Field(default=None, ge=0, le=200000)),
     "max_strings_per_task": (int | None, Field(default=None, ge=1)),
     "per_run_limit": (int | None, Field(default=None, ge=1)),
     "llm_concurrency": (int | None, Field(default=None, ge=1, le=64)),

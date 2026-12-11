@@ -364,6 +364,11 @@ class BaseLLM:
         return results
 
 
+# 单次 HTTP 响应体最大允许字节数（2 MiB）：正常 40 条译文 JSON 仅数 KB 到数十 KB，
+# 防止网关异常保活持续吐空白字符或无限输出导致请求长期挂死与内存膨胀
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
 class OpenAICompatLLM(BaseLLM):
     name = "openai-compat"
 
@@ -375,9 +380,22 @@ class OpenAICompatLLM(BaseLLM):
         headers = {k: str(v) for k, v in (cfg.headers or {}).items()}
         headers["Authorization"] = f"Bearer {cfg.api_key}"
         headers["Content-Type"] = "application/json"
+        conc = max(1, int(cfg.concurrency or 4))
+        base_timeout = max(1.0, float(cfg.timeout or 120.0))
+        limits = httpx.Limits(
+            max_connections=max(20, conc * 4),
+            max_keepalive_connections=max(10, conc * 2),
+        )
+        timeout = httpx.Timeout(
+            connect=min(30.0, base_timeout),
+            read=base_timeout,
+            write=min(30.0, base_timeout),
+            pool=min(30.0, base_timeout),
+        )
         self._client = httpx.Client(
             base_url=cfg.base_url.rstrip("/"),
-            timeout=cfg.timeout,
+            timeout=timeout,
+            limits=limits,
             headers=headers,
             # 留空 = 直连。设置页填了代理就必须真的走代理：
             # 只把值存下来、连接时不用，等于「代理已配置」是 UI 幻觉。
@@ -461,8 +479,9 @@ class OpenAICompatLLM(BaseLLM):
                 return ("schema",)
             # 配了 schema 但调用点没给 —— 说清楚，不要静默退成 object
             note = "llm.json_mode=schema，但这个调用点没有提供 json_schema，已按 json_object 处理"
-            if note not in self.json_warnings:
-                self.json_warnings.append(note)
+            with self._lock:
+                if note not in self.json_warnings:
+                    self.json_warnings.append(note)
             return ("object",)
         ladder = self._AUTO_LADDER_SCHEMA if has_schema else self._AUTO_LADDER
         learned = self.json_kind_schema if has_schema else self.json_kind_plain
@@ -483,8 +502,9 @@ class OpenAICompatLLM(BaseLLM):
             "": "不传 response_format（仅靠提示词约束 JSON）",
         }.get(nxt, nxt)
         note = f"网关不接受 response_format={wire.get(kind, kind)}（{detail[:120]}），已改用 {target}"
-        if note not in self.json_warnings:
-            self.json_warnings.append(note)
+        with self._lock:
+            if note not in self.json_warnings:
+                self.json_warnings.append(note)
 
     @staticmethod
     def _response_format(kind: str, schema: dict | None) -> dict | None:
@@ -501,41 +521,69 @@ class OpenAICompatLLM(BaseLLM):
     def _post(self, body: dict[str, Any]) -> str:
         last: Exception | None = None
         t0 = time.monotonic()
+        base_timeout = max(1.0, float(self.cfg.timeout or 120.0))
+        # 单次请求总墙钟上限 + 整次调用（含重试）总预算：
+        # 防止中转站持续发送空格保活（重置 socket read timer）或多次超长重试叠成 15~20 分钟
+        attempt_wall_timeout = max(base_timeout * 1.5, base_timeout + 15.0)
+        total_wall_budget = max(base_timeout * 2.5, attempt_wall_timeout + 30.0)
         for attempt in range(self.cfg.max_retries + 1):
+            attempt_t0 = time.monotonic()
+            if attempt > 0 and (attempt_t0 - t0) >= total_wall_budget:
+                break
             try:
-                resp = self._client.post("/chat/completions", json=body)
+                with self._client.stream("POST", "/chat/completions", json=body) as resp:
+                    status_code = resp.status_code
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    for part in resp.iter_bytes():
+                        now_t = time.monotonic()
+                        if now_t - attempt_t0 > attempt_wall_timeout or now_t - t0 > total_wall_budget:
+                            raise httpx.ReadTimeout(
+                                f"单次请求总耗时超过 {attempt_wall_timeout:.0f}s（疑似持续空字符保活）"
+                            )
+                        if not part:
+                            continue
+                        total_bytes += len(part)
+                        if total_bytes > MAX_RESPONSE_BYTES:
+                            raise LLMError(
+                                f"模型响应体超过 {MAX_RESPONSE_BYTES // 1024}KB 上限（疑似异常保活或输出失控）"
+                            )
+                        chunks.append(part)
+                    raw_text = b"".join(chunks).decode("utf-8", errors="replace")
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 # 用基类收：PoolTimeout / ConnectTimeout / ReadError 都是最典型的
                 # 瞬时错误（恰恰最该重试），以前只写了 3 个子类，其余以裸 httpx
                 # 异常穿透，`max_retries` 完全不生效，报错也只有 "PoolTimeout"。
                 last = exc
-                if attempt < self.cfg.max_retries:
+                if attempt < self.cfg.max_retries and (time.monotonic() - t0) < total_wall_budget:
                     time.sleep(min(2 ** attempt, 20))
-                continue
+                    continue
+                break
 
-            if resp.status_code in (429, 500, 502, 503, 504):
-                last = LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                # 最后一轮还睡就是纯等（最多 20s）然后才报"重试耗尽"，没有意义
-                if attempt < self.cfg.max_retries:
+            if status_code in (429, 500, 502, 503, 504):
+                last = LLMError(f"HTTP {status_code}: {raw_text[:200]}")
+                # 最后一轮或已超总墙钟预算就不必再睡 20s，直接退出释放槽位
+                if attempt < self.cfg.max_retries and (time.monotonic() - t0) < total_wall_budget:
                     time.sleep(min(2 ** attempt, 20))
-                continue
-            if resp.status_code >= 400:
-                text = resp.text[:300]
+                    continue
+                break
+            if status_code >= 400:
+                text = raw_text[:300]
                 # 只有"网关明确拒绝 response_format"才降档：限定请求体参数相关的
                 # 4xx，并且要真的提到这个字段。放宽会让鉴权失败/模型不存在也
                 # 被当成"换个传法就能好"，最后报一个与真实原因无关的错误。
-                if resp.status_code in (400, 422) and "response_format" in text:
-                    raise _ResponseFormatRejected(f"HTTP {resp.status_code}: {text}") from None
-                raise LLMError(f"HTTP {resp.status_code}: {text}")
+                if status_code in (400, 422) and "response_format" in text:
+                    raise _ResponseFormatRejected(f"HTTP {status_code}: {text}") from None
+                raise LLMError(f"HTTP {status_code}: {text}")
 
             try:
-                data = resp.json()
+                data = json.loads(raw_text)
             except ValueError as exc:
                 # 网关回 200 + HTML（登录页/错误页）时，裸 JSONDecodeError 会绕过
                 # 所有 LLMError 分类，上层只能看到 "Expecting value"
                 raise LLMError(
                     "模型接口返回的不是 JSON（API 地址可能填错，或请求被网关拦截）："
-                    + resp.text[:200].replace("\n", " ")
+                    + raw_text[:200].replace("\n", " ")
                 ) from exc
             if not isinstance(data, dict):
                 raise LLMError(f"响应结构异常: {str(data)[:200]}")
@@ -708,8 +756,9 @@ class FallbackLLM(BaseLLM):
                 if idx + 1 < len(self.items) and self.on_switch is not None:
                     self.on_switch(ref, self.items[idx + 1][0], exc)
                 continue
-            if ref not in self.used:
-                self.used.append(ref)
+            with self._lock:
+                if ref not in self.used:
+                    self.used.append(ref)
             self._sync_warnings()
             return out
         self._sync_warnings()
@@ -726,12 +775,13 @@ class FallbackLLM(BaseLLM):
         `pipeline` 用 `getattr(llm, "json_warnings", [])` 读，读的是**包装对象**
         的属性；不汇总就会把「网关不支持 json_object」这条降级说明吞掉。
         """
-        merged: list[str] = []
-        for _, llm in self.items:
-            for note in getattr(llm, "json_warnings", []) or []:
-                if note not in merged:
-                    merged.append(note)
-        self.json_warnings = merged
+        with self._lock:
+            merged: list[str] = list(self.json_warnings)
+            for _, llm in self.items:
+                for note in getattr(llm, "json_warnings", []) or []:
+                    if note not in merged:
+                        merged.append(note)
+            self.json_warnings = merged
 
 
 def build_llm(cfg: LLMCfg) -> BaseLLM:

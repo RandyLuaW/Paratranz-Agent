@@ -554,9 +554,11 @@ def _pipeline(ctx: AppContext, kind: str, *, job=None, runner=None):
         return cls(ctx.client, ctx.cfg, ctx.store)
     llm = ctx.llm_for(kind)
     # 上一轮任务留下的降档说明属于上一轮：不清掉的话每份报表都会重复贴历史警告，
-    # 用户分不清"这次又降档了"还是"早就降过"。
+    # 用户分不清"这次又降档了"还是"早就降过"；若当前有多个并发任务共用同一 LLM，
+    # 不在半途清空，避免擦掉另一个在飞任务的降档提示。
     notes = getattr(llm, "json_warnings", None)
-    if isinstance(notes, list):
+    concurrent_busy = runner is not None and hasattr(runner, "running_count") and runner.running_count() > 1
+    if isinstance(notes, list) and not concurrent_busy:
         notes.clear()
     kwargs: dict[str, Any] = {"system_prompt": ctx.settings.prompt_for(kind)}
     if cls in (ReviewPipeline, TranslatePipeline, GlossaryPipeline) and job is not None and runner is not None:

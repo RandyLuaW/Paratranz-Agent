@@ -8,7 +8,7 @@
 - **零构建前端**：`webui/` 下是原生 HTML/JS/CSS，不引入 node 工具链。
   `pip install -e .` 之后一条 `ptz serve` 就能起，符合「开箱即用」。
 - **SSE 而不是 WebSocket**：日志是单向推送，SSE 断线自动重连、实现更短。
-- **单 worker 串行执行**：见 `jobs.py` 的说明。
+- **多 Worker 并发 + 资源域互斥**：见 `jobs.py` 的说明。
 - **凭据只进不出**：`GET /api/settings` 只回显尾号，前端回传脱敏值不会覆盖真值。
 """
 from __future__ import annotations

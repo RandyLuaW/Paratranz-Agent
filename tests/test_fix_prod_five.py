@@ -260,10 +260,12 @@ def test_translate_wave_writeback_saves_completed_waves_and_stops_on_recheck_err
     pipe = TranslatePipeline(client, cfg, store, FakeLLM(responder=responder), log=wave_logs.append)
     stats = pipe.run(dry_run=False)
 
-    # 第 1 波 30 条已落盘 + TM；第 2 波复查报错后立即止损，第 3/4 波根本不调模型
+    # 第 1 波 30 条已落盘 + TM；第 2 波复查报错后立即止损停止派发新批次
+    # （滑动窗口并发下，触发止损瞬间至多有 conc-1=1 批=15 条已在飞，其译文也如实记入 manual_risk，账目闭环）
     assert stats.written == 30
-    assert stats.manual_risk == 30
-    assert llm_calls["n"] == 4  # 仅第 1 波 2 批 + 第 2 波 2 批，第 3/4 波的 4 批零消耗
+    assert 30 <= stats.manual_risk <= 45
+    assert stats.written + stats.manual_risk == stats.llm_ok
+    assert 4 <= llm_calls["n"] <= 5
     assert store.tm_size() == 30
     assert any("避免继续消耗模型 token" in w for w in stats.warnings)
     assert any("翻译波次 1/4" in ln for ln in wave_logs)

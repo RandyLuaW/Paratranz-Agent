@@ -210,6 +210,7 @@ class RuntimeSettings(BaseModel):
     # ---- 翻译 / 校对 ----
     style: str = "简体中文，口语自然，保留角色语气与口癖；专有名词严格遵循术语表"
     batch_size: int = 40
+    batch_max_chars: int = 6000
     review_pass_stage: int = 3
     review_block_on: str = "error"
 
@@ -439,7 +440,10 @@ class RuntimeSettings(BaseModel):
                     "timeout": p.timeout if p else self.llm_timeout,
                     "max_retries": p.max_retries if p else self.llm_max_retries,
                 },
-                "translate": {"batch_size": self.batch_size},
+                "translate": {
+                    "batch_size": self.batch_size,
+                    "batch_max_chars": self.batch_max_chars,
+                },
                 "review": {
                     "pass_stage": self.review_pass_stage,
                     "block_on": self.review_block_on,

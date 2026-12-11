@@ -344,7 +344,9 @@ function connectSSE() {
                 msg: `任务 ${data.job.tool} → ${data.job.status}` });
       const st = data.job.status;
       if (st && st !== 'running' && st !== 'queued') {
-        settleLive(st);
+        if (!state.liveJob || data.job.id === state.liveJob) {
+          settleLive(st);
+        }
         scheduleProjectRefresh();     // 写完了就让概览的「待翻译」跟上
       }
       refreshJobs();
@@ -793,7 +795,8 @@ async function refreshJobs(rerender = false) {
     const running = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
     const badge = $('#badgeJobs');
     if (badge) badge.textContent = running > 0 ? String(running) : '';
-    const alive = jobs.find((j) => j.status === 'running');
+    const alive = (state.liveJob && jobs.find((j) => j.id === state.liveJob && j.status === 'running'))
+      || jobs.find((j) => j.status === 'running');
     if (alive) hydrateLive(alive.id);
     if (rerender || state.view === 'jobs') render();
     else if (state.view === 'overview') renderRecentJobs();
@@ -2006,6 +2009,11 @@ function renderSettings(main) {
           <textarea class="field" id="s_style" rows="3">${esc(s.style || '')}</textarea></div>
         <div class="formrow"><label class="lbl">单批词条数</label>
           <input class="field" id="s_batch" type="number" value="${esc(s.batch_size || 40)}"></div>
+        <div class="formrow"><label class="lbl">单批原文字符上限</label>
+          <input class="field" id="s_batch_chars" type="number" min="0" max="200000" value="${esc(s.batch_max_chars ?? 6000)}">
+          <div class="muted" style="font-size:11.5px;margin-top:4px">
+            0 = 不限；长对话密集时按字符预算提前切批，防止单批过大触发长尾超时。
+          </div></div>
         <div class="formrow"><label class="lbl">单次运行条数上限</label>
           <input class="field" id="s_limit" type="number" value="${esc(s.per_run_limit || 200)}"></div>
       </div>
@@ -2060,12 +2068,15 @@ function renderSettings(main) {
 }
 
 async function saveSettings() {
+  const rawChars = ($('#s_batch_chars')?.value ?? '').trim();
+  const parsedChars = rawChars === '' ? 6000 : Number(rawChars);
   const body = {
     project_id: Number($('#s_project').value) || 0,
     base_url: $('#s_base').value.trim(),
     rate_limit_per_min: Number($('#s_rate').value) || 420,
     style: $('#s_style').value,
     batch_size: Number($('#s_batch').value) || 40,
+    batch_max_chars: Number.isFinite(parsedChars) ? Math.max(0, Math.trunc(parsedChars)) : 6000,
     per_run_limit: Number($('#s_limit').value) || 200,
     review_pass_stage: Number($('#s_pass').value),
     review_block_on: $('#s_block').value,
@@ -2304,7 +2315,7 @@ function provForm(d, p) {
       </div>
       <div>
         <div class="formrow"><label class="lbl">并发批次数</label>
-          <input class="field" id="p_conc" type="number" min="1" max="32" value="${p.concurrency}"></div>
+          <input class="field" id="p_conc" type="number" min="1" max="64" value="${p.concurrency}"></div>
         <div class="formrow"><label class="lbl">最大重试</label>
           <input class="field" id="p_retries" type="number" min="0" max="10" value="${p.max_retries}"></div>
         <div class="formrow"><label class="lbl">代理地址（可选）</label>

@@ -70,6 +70,9 @@ class LLMCfg(_Strict):
 
 class TranslateCfg(_Strict):
     batch_size: int = 40
+    # 单批原文字符上限（0 = 不限字符数，纯按 batch_size 切批）：
+    # 长对话密集时按字符预算提前切批，防止单批膨胀到数万 token 引发长尾超时或截断
+    batch_max_chars: int = 6000
     # 每批塞多少条 TM 参考
     tm_top_k: int = 5
     # 低于该相似度的 TM 不作为参考
