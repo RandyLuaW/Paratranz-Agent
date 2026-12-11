@@ -168,8 +168,50 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ledger_job ON ledger(job)")
 
 
+def _migrate_to_v5(conn: sqlite3.Connection) -> None:
+    """v5：新增 `blocked_queue` 表 —— 持久化被占位符/规则拦截的译文供人工复核。"""
+    conn.execute(
+        """
+CREATE TABLE IF NOT EXISTS blocked_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project INTEGER NOT NULL DEFAULT 0,
+    job_id TEXT NOT NULL DEFAULT '',
+    string_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL DEFAULT 0,
+    key_name TEXT NOT NULL DEFAULT '',
+    original TEXT NOT NULL,
+    translation TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(project, string_id)
+);
+"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_blocked_queue_status ON blocked_queue(project, status, id DESC)"
+    )
+
+
+def _migrate_to_v6(conn: sqlite3.Connection) -> None:
+    """v6：`blocked_queue` 增加 `review_decision` 与 `review_note`，记录 Agent 复核意见。"""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(blocked_queue)")}
+    if "review_decision" not in cols:
+        conn.execute("ALTER TABLE blocked_queue ADD COLUMN review_decision TEXT NOT NULL DEFAULT ''")
+    if "review_note" not in cols:
+        conn.execute("ALTER TABLE blocked_queue ADD COLUMN review_note TEXT NOT NULL DEFAULT ''")
+
+
 # 迁移步骤：下标 + 1 就是它升到的版本号，严格按顺序执行，只能往后追加。
-MIGRATIONS = (_migrate_to_v1, _migrate_to_v2, _migrate_to_v3, _migrate_to_v4)
+MIGRATIONS = (
+    _migrate_to_v1,
+    _migrate_to_v2,
+    _migrate_to_v3,
+    _migrate_to_v4,
+    _migrate_to_v5,
+    _migrate_to_v6,
+)
 
 # 当前 schema 版本，记在库文件的 `PRAGMA user_version` 里（不用 meta 表：版本号
 # 必须在建表之前就读得到）。由迁移表长度推出，避免常数和步骤数各写一遍而走样。
@@ -634,3 +676,272 @@ class Store:
         with self._lock:
             row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
         return row["v"] if row else None
+
+    # ----------------------------------------------------------- Blocked Queue
+    def blocked_upsert(
+        self,
+        *,
+        project: int,
+        string_id: int,
+        original: str,
+        translation: str,
+        reason: str,
+        job_id: str = "",
+        file_id: int = 0,
+        key_name: str = "",
+    ) -> None:
+        if not job_id and self._job_provider is not None:
+            try:
+                job_id = str(self._job_provider() or "")
+            except Exception:  # noqa: BLE001 - 取不到任务号不影响入队
+                job_id = ""
+        now = time.time()
+        with self._lock:
+            self.db.execute(
+                """
+INSERT INTO blocked_queue(
+    project, job_id, string_id, file_id, key_name, original, translation, reason, status,
+    review_decision, review_note, created_at, updated_at
+) VALUES(?,?,?,?,?,?,?,?, 'pending', '', '', ?, ?)
+ON CONFLICT(project, string_id) DO UPDATE SET
+    job_id=excluded.job_id,
+    file_id=excluded.file_id,
+    key_name=excluded.key_name,
+    original=excluded.original,
+    translation=excluded.translation,
+    reason=excluded.reason,
+    status='pending',
+    review_decision='',
+    review_note='',
+    updated_at=excluded.updated_at
+""",
+                (
+                    int(project),
+                    str(job_id or "")[:32],
+                    int(string_id),
+                    int(file_id or 0),
+                    str(key_name or "")[:200],
+                    str(original or ""),
+                    str(translation or ""),
+                    str(reason or "")[:500],
+                    now,
+                    now,
+                ),
+            )
+            self.db.commit()
+
+    def blocked_list(
+        self,
+        *,
+        project: int | None = None,
+        status: str = "pending",
+        q: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict:
+        proj = int(project) if project is not None else None
+        st = (status or "pending").strip().lower()
+        kw = (q or "").strip().lower()
+        like = f"%{kw}%" if kw else ""
+        lim = max(1, min(500, int(limit)))
+        off = max(0, int(offset))
+        filter_params = (proj, proj, st, st, kw, like, like, like, like)
+        with self._lock:
+            total = int(
+                self.db.execute(
+                    "SELECT COUNT(*) c FROM blocked_queue"
+                    " WHERE (? IS NULL OR project IN (0, ?))"
+                    " AND (? = 'all' OR status = ?)"
+                    " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                    " OR lower(reason) LIKE ? OR CAST(string_id AS TEXT) LIKE ?)",
+                    filter_params,
+                ).fetchone()["c"]
+            )
+            pending_cnt = int(
+                self.db.execute(
+                    "SELECT COUNT(*) c FROM blocked_queue"
+                    " WHERE status = 'pending' AND (? IS NULL OR project IN (0, ?))",
+                    (proj, proj),
+                ).fetchone()["c"]
+            )
+            rows = self.db.execute(
+                "SELECT * FROM blocked_queue"
+                " WHERE (? IS NULL OR project IN (0, ?))"
+                " AND (? = 'all' OR status = ?)"
+                " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                " OR lower(reason) LIKE ? OR CAST(string_id AS TEXT) LIKE ?)"
+                " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*filter_params, lim, off),
+            ).fetchall()
+        return {
+            "total": total,
+            "pending_count": pending_cnt,
+            "items": [
+                {
+                    "id": int(r["id"]),
+                    "project": int(r["project"]),
+                    "job_id": r["job_id"],
+                    "string_id": int(r["string_id"]),
+                    "file_id": int(r["file_id"]),
+                    "key_name": r["key_name"],
+                    "original": r["original"],
+                    "translation": r["translation"],
+                    "reason": r["reason"],
+                    "status": r["status"],
+                    "review_decision": r["review_decision"],
+                    "review_note": r["review_note"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ],
+        }
+
+    def blocked_get_by_ids(self, ids: Sequence[int], *, project: int | None = None) -> list[dict]:
+        clean = [int(x) for x in ids if int(x) > 0]
+        if not clean:
+            return []
+        sql = "SELECT * FROM blocked_queue WHERE 1=1"
+        sql += " AND id IN (%s)" % ",".join("?" * len(clean))
+        params: list[object] = list(clean)
+        if project is not None:
+            sql += " AND project IN (0, ?)"
+            params.append(int(project))
+        with self._lock:
+            rows = self.db.execute(sql, params).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "project": int(r["project"]),
+                "job_id": r["job_id"],
+                "string_id": int(r["string_id"]),
+                "file_id": int(r["file_id"]),
+                "key_name": r["key_name"],
+                "original": r["original"],
+                "translation": r["translation"],
+                "reason": r["reason"],
+                "status": r["status"],
+                "review_decision": r["review_decision"],
+                "review_note": r["review_note"],
+            }
+            for r in rows
+        ]
+
+    def blocked_update_translation(self, row_id: int, translation: str, *, project: int | None = None) -> dict | None:
+        now = time.time()
+        sql = "UPDATE blocked_queue SET translation=?, updated_at=? WHERE id=?"
+        params: list[object] = [str(translation), now, int(row_id)]
+        if project is not None:
+            sql += " AND project IN (0, ?)"
+            params.append(int(project))
+        with self._lock:
+            cur = self.db.execute(sql, params)
+            self.db.commit()
+            if cur.rowcount <= 0:
+                return None
+            r = self.db.execute("SELECT * FROM blocked_queue WHERE id=?", (int(row_id),)).fetchone()
+        if not r:
+            return None
+        return {
+            "id": int(r["id"]),
+            "project": int(r["project"]),
+            "job_id": r["job_id"],
+            "string_id": int(r["string_id"]),
+            "file_id": int(r["file_id"]),
+            "key_name": r["key_name"],
+            "original": r["original"],
+            "translation": r["translation"],
+            "reason": r["reason"],
+            "status": r["status"],
+            "review_decision": r["review_decision"],
+            "review_note": r["review_note"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def blocked_set_review(
+        self,
+        row_id: int,
+        *,
+        decision: str,
+        note: str = "",
+        translation: str | None = None,
+        status: str | None = None,
+        project: int | None = None,
+    ) -> bool:
+        """记录 Agent 复核结论（可同时更新修正译文与状态）。"""
+        if status is not None and status not in ("pending", "approved", "discarded"):
+            raise ValueError(f"非法状态：{status}")
+        now = time.time()
+        dec = str(decision or "")[:24]
+        nt = str(note or "")[:500]
+        proj = int(project) if project is not None else None
+        with self._lock:
+            if translation is not None and status is not None:
+                cur = self.db.execute(
+                    "UPDATE blocked_queue SET translation=?, status=?, review_decision=?, review_note=?, updated_at=?"
+                    " WHERE id=? AND (? IS NULL OR project IN (0, ?))",
+                    (str(translation), status, dec, nt, now, int(row_id), proj, proj),
+                )
+            elif translation is not None:
+                cur = self.db.execute(
+                    "UPDATE blocked_queue SET translation=?, review_decision=?, review_note=?, updated_at=?"
+                    " WHERE id=? AND (? IS NULL OR project IN (0, ?))",
+                    (str(translation), dec, nt, now, int(row_id), proj, proj),
+                )
+            elif status is not None:
+                cur = self.db.execute(
+                    "UPDATE blocked_queue SET status=?, review_decision=?, review_note=?, updated_at=?"
+                    " WHERE id=? AND (? IS NULL OR project IN (0, ?))",
+                    (status, dec, nt, now, int(row_id), proj, proj),
+                )
+            else:
+                cur = self.db.execute(
+                    "UPDATE blocked_queue SET review_decision=?, review_note=?, updated_at=?"
+                    " WHERE id=? AND (? IS NULL OR project IN (0, ?))",
+                    (dec, nt, now, int(row_id), proj, proj),
+                )
+            self.db.commit()
+            return int(cur.rowcount or 0) > 0
+
+    def blocked_set_status(self, ids: Sequence[int], status: str, *, project: int | None = None) -> int:
+        if status not in ("pending", "approved", "discarded"):
+            raise ValueError(f"非法状态：{status}")
+        clean = [int(x) for x in ids if int(x) > 0]
+        if not clean:
+            return 0
+        now = time.time()
+        sql = "UPDATE blocked_queue SET status=?, updated_at=? WHERE 1=1"
+        sql += " AND id IN (%s)" % ",".join("?" * len(clean))
+        params: list[object] = [status, now, *clean]
+        if project is not None:
+            sql += " AND project IN (0, ?)"
+            params.append(int(project))
+        with self._lock:
+            cur = self.db.execute(sql, params)
+            self.db.commit()
+            return int(cur.rowcount or 0)
+
+    def blocked_resolve_strings(
+        self,
+        string_ids: Sequence[int],
+        *,
+        project: int,
+        note: str = "后续翻译已通过并写回平台",
+    ) -> int:
+        """翻译流水线成功写回平台后，自动将同词条遗留的 pending 待复核记录结案，防旧草稿误覆盖。"""
+        clean = sorted({int(x) for x in string_ids if int(x) > 0})
+        if not clean:
+            return 0
+        now = time.time()
+        nt = str(note or "")[:500]
+        proj = int(project)
+        with self._lock:
+            cur = self.db.executemany(
+                "UPDATE blocked_queue"
+                " SET status='approved', review_decision='resolved', review_note=?, updated_at=?"
+                " WHERE status='pending' AND project=? AND string_id=?",
+                [(nt, now, proj, sid) for sid in clean],
+            )
+            self.db.commit()
+            return int(cur.rowcount or 0)

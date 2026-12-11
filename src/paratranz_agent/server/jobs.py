@@ -36,6 +36,7 @@ DEFAULT_TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
     "plan": ("plan",),
     "translate": ("strings",),
     "review": ("strings",),
+    "blocked_review": ("strings",),
     "extraction_import": ("strings",),
     "extraction_upload": ("strings",),
     "glossary": ("glossary",),

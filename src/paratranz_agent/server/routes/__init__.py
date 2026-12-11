@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from ..deps import Deps
 from . import (
     agent,
+    blocked,
     extensions,
     extract,
     health,
@@ -33,3 +34,4 @@ def register_all(app: FastAPI, d: Deps) -> None:
     extract.register(app, d)
     writeback.register(app, d)
     strings.register(app, d)
+    blocked.register(app, d)

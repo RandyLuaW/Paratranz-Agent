@@ -28,13 +28,16 @@ log = logging.getLogger("ptz.settings")
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 
-MODEL_TASKS: tuple[str, ...] = ("agent", "translate", "review", "glossary", "styleguide", "extractor")
+MODEL_TASKS: tuple[str, ...] = (
+    "agent", "translate", "review", "blocked_review", "glossary", "styleguide", "extractor",
+)
 # 环节 id → 界面文案。「模型页的任务路由」与「提示词页的环节名」是同一批环节，
 # 所以只存这一份表；英文界面用下面的 `_EN`，缺项回落中文。
 TASK_LABELS = {
     "agent": "Agent 意图解析",
     "translate": "翻译",
     "review": "校对",
+    "blocked_review": "拦截复核",
     "glossary": "术语抽取",
     "styleguide": "规范生成",
     "extractor": "提取脚本生成",
@@ -43,6 +46,7 @@ TASK_LABELS_EN = {
     "agent": "Agent intent parsing",
     "translate": "Translation",
     "review": "Review",
+    "blocked_review": "Blocked review",
     "glossary": "Glossary extraction",
     "styleguide": "Style guide",
     "extractor": "Extractor script generation",
@@ -155,6 +159,7 @@ class PromptCfg(BaseModel):
     prefix: str = ""
     translate: str = ""
     review: str = ""
+    blocked_review: str = ""
     glossary: str = ""
     styleguide: str = ""
     agent: str = ""
@@ -162,7 +167,7 @@ class PromptCfg(BaseModel):
 
 
 PROMPT_TASKS: tuple[str, ...] = (
-    "translate", "review", "glossary", "styleguide", "agent", "extractor"
+    "translate", "review", "blocked_review", "glossary", "styleguide", "agent", "extractor"
 )
 # 提示词环节清单。展示用文案统一走 `TASK_LABELS`（与「模型 → 任务路由」
 # 是同一批环节，各存一份表必然漂移，所以只留一份）。
@@ -211,6 +216,7 @@ class RuntimeSettings(BaseModel):
     style: str = "简体中文，口语自然，保留角色语气与口癖；专有名词严格遵循术语表"
     batch_size: int = 40
     batch_max_chars: int = 6000
+    blocked_mode: str = "queue"
     review_pass_stage: int = 3
     review_block_on: str = "error"
 
@@ -443,6 +449,7 @@ class RuntimeSettings(BaseModel):
                 "translate": {
                     "batch_size": self.batch_size,
                     "batch_max_chars": self.batch_max_chars,
+                    "blocked_mode": "dispute" if self.blocked_mode == "dispute" else "queue",
                 },
                 "review": {
                     "pass_stage": self.review_pass_stage,

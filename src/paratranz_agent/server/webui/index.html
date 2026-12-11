@@ -75,6 +75,10 @@
     <circle cx="12" cy="12" r="3"/>
     <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 8.9 19a1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 5 8.9a1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
   </symbol>
+  <symbol id="i-blocked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z"/>
+    <path d="M12 8.5v4"/><circle cx="12" cy="15.8" r="0.8"/>
+  </symbol>
 </svg>
 
 <div id="app">
@@ -87,6 +91,7 @@
       <button data-view="overview" class="active"><svg><use href="#i-overview"/></svg>概览</button>
       <button data-view="jobs"><svg><use href="#i-jobs"/></svg>任务<span class="badge" id="badgeJobs"></span></button>
       <button data-view="strings"><svg><use href="#i-strings"/></svg>词条</button>
+      <button data-view="blocked"><svg><use href="#i-blocked"/></svg>待复核<span class="badge" id="badgeBlocked"></span></button>
       <button data-view="files"><svg><use href="#i-files"/></svg>文件</button>
       <button data-view="extract"><svg><use href="#i-extract"/></svg>提取</button>
       <button data-view="writeback"><svg><use href="#i-writeback"/></svg>回写</button>

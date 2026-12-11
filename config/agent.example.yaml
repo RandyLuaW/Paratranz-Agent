@@ -29,6 +29,7 @@ llm:
 translate:
   batch_size: 40
   batch_max_chars: 6000      # 单批原文+上下文字符上限（0 = 不限），长文本自动提前切批防超时
+  blocked_mode: queue        # 被拦译文处理：queue=仅存本地待复核队列 / dispute=同时写入平台「有疑问」stage=2
   tm_top_k: 5                # 每批塞几条 TM 参考
   tm_min_score: 0.45
   enforce_terms: true

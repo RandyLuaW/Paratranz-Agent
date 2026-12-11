@@ -459,3 +459,98 @@ def test_line_family_is_strict(locator: str, expected: bool) -> None:
 def test_family_ignores_surrounding_whitespace() -> None:
     """key 拆出来的定位符可能带空格，剥掉后照常认。"""
     assert family_of_key("f.txt::  L12#2  ") == "line"
+
+
+# --------------------------------------------------------------- 纯文本整行回写
+def test_whole_line_plain_text_without_quotes_and_with_dialogue_quotes() -> None:
+    """无 pattern 的 `.txt` 整行提取器：纯旁白行与含对话引号/撇号的行均应精确写回。"""
+    l1 = "You tap the compact open. {{girl.name}} shuts her eyes."
+    l3 = '*"If you poke me I\'m telling,"* she murmurs.'
+    l5 = '*"Blink."*'
+    content = f"{l1}\r\n\r\n  {l3}  \r\n\r\n{l5}\r\n"
+    items = [
+        WriteItem(key=key("L1"), original=l1, translation="你轻敲打开粉盒。{{girl.name}}闭上眼睛。"),
+        WriteItem(key=key("L3"), original=l3, translation="“戳到我我就告状，”她咕哝道。"),
+        WriteItem(key=key("L5"), original=l5, translation="“眨眼。”"),
+    ]
+
+    res = apply_line(content, items)
+
+    assert res.written == [key("L1"), key("L3"), key("L5")]
+    assert (res.mismatched, res.missing, res.errors) == ([], [], [])
+    # 保留 CRLF 与第 3 行原有前导/尾随空格
+    assert res.content == (
+        "你轻敲打开粉盒。{{girl.name}}闭上眼睛。\r\n\r\n"
+        "  “戳到我我就告状，”她咕哝道。  \r\n\r\n"
+        "“眨眼。”\r\n"
+    )
+
+
+def test_whole_line_preserves_utf8_bom_and_refuses_mismatch() -> None:
+    """首行带 UTF-8 BOM 时保留 BOM；整行原文对不上时仍严格拒绝写入。"""
+    content = "\ufeffFirst narration line.\nSecond narration line.\n"
+    items = [
+        WriteItem(key=key("L1"), original="First narration line.", translation="第一行旁白。"),
+        WriteItem(key=key("L2"), original="Changed narration line.", translation="不应写入"),
+    ]
+
+    res = apply_line(content, items)
+
+    assert res.written == [key("L1")]
+    assert res.missing == [key("L2")]
+    assert res.content == "\ufeff第一行旁白。\nSecond narration line.\n"
+
+
+# --------------------------------------------------------------- JS 带转义字符串回写
+def test_js_escaped_single_and_double_quoted_literals() -> None:
+    """JS 单/双引号字面量含 \\'、\\\"、\\n 时应按反转义原文精确匹配并正确转义写回。"""
+    rel = "addons/kink/addon.js"
+    content = (
+        "const data = {\n"
+        "  prompt: 'She\\'s secured — what now?',\n"
+        '  text: \'Line 1. *"Trust me?"*\\n\\nShe doesn\\\'t move.\',\n'
+        '  reply: "He said *\\"Stay still.\\"*\\n\\nOkay.",\n'
+        "};\n"
+    )
+    items = [
+        WriteItem(
+            key=key("L2", rel=rel),
+            original="She's secured — what now?",
+            translation="她已被绑好——现在怎么做？",
+        ),
+        WriteItem(
+            key=key("L3", rel=rel),
+            original='Line 1. *"Trust me?"*\n\nShe doesn\'t move.',
+            translation='第一段。*"相信我？"*\n\n她一动不动，\'安静\'等着。',
+        ),
+        WriteItem(
+            key=key("L4", rel=rel),
+            original='He said *"Stay still."*\n\nOkay.',
+            translation='他说*"别动。"*\n\n好的。',
+        ),
+    ]
+
+    res = apply_line(content, items)
+
+    assert res.written == [key("L2", rel=rel), key("L3", rel=rel), key("L4", rel=rel)]
+    assert (res.mismatched, res.missing, res.errors, res.unsupported) == ([], [], [], [])
+    # 写回后不漏出真实换行，单引号内转义单引号而不给双引号加多余转义，双引号内转义双引号
+    assert res.content.count("\n") == content.count("\n")
+    assert "prompt: '她已被绑好——现在怎么做？'," in res.content
+    assert 'text: \'第一段。*"相信我？"*\\n\\n她一动不动，\\\'安静\\\'等着。\',' in res.content
+    assert 'reply: "他说*\\"别动。\\"*\\n\\n好的。",' in res.content
+
+
+def test_js_escaped_literal_mismatch_still_refused() -> None:
+    """带转义的 JS 字面量若解码后与平台原文不一致，仍必须拒绝写入。"""
+    rel = "addons/kink/addon.js"
+    content = "  prompt: 'She\\'s here',\n"
+    items = [
+        WriteItem(key=key("L1", rel=rel), original="He's here", translation="不该写入"),
+    ]
+
+    res = apply_line(content, items)
+
+    assert res.written == []
+    assert [k for k, _ in res.mismatched] == [key("L1", rel=rel)]
+    assert res.content == content

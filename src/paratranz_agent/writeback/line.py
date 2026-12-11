@@ -50,7 +50,13 @@ from .base import ApplyResult, WriteItem, split_key
 # 行号族定位符：整串全匹配，`L12.code401` 这类 JSON 路径不会被误吞。
 _LOCATOR_RE = re.compile(r"L(\d+)(?:#(\d+))?")
 
-# 没有 pattern 时的兜底候选：行内所有双引号串或单引号串（各自不跨行）。
+# 没有 pattern 时的兜底候选：
+# 1) 转义感知引号串：完整识别 JS/TS/Python 等字面量里的 `\'`、`\"`、`\n`、`\\`，
+#    避免在 `'She\'s ...'` 或 `"He said \"hi\""` 处被提前截断；
+# 2) 简单引号串：兼容不含转义语义的纯文本文件。
+_ESCAPED_QUOTED_RE = re.compile(
+    r'"((?:\\.|[^"\\\r\n])*)"|\'((?:\\.|[^\'\\\r\n])*)\''
+)
 _QUOTED_RE = re.compile(r"\"([^\"\n]*)\"|'([^'\n]*)'")
 
 # 提取器 `extractor.yaml` 里的默认值，opts 没给时沿用，保证序号算得一样。
@@ -58,7 +64,7 @@ _DEFAULT_GROUP = 1
 _DEFAULT_MIN_LEN = 2
 _DEFAULT_MAX_LEN = 5000
 
-# JSON 字符串里需要转义的字符（其余控制字符走 \u00xx）
+# 双引号（JSON / JS）与单引号（JS）字符串里需要转义的字符（其余控制字符走 \u00xx）
 _JSON_ESCAPE = {
     "\\": "\\\\",
     '"': '\\"',
@@ -68,6 +74,28 @@ _JSON_ESCAPE = {
     "\b": "\\b",
     "\f": "\\f",
 }
+_SINGLE_QUOTE_ESCAPE = {
+    "\\": "\\\\",
+    "'": "\\'",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\b": "\\b",
+    "\f": "\\f",
+}
+_LITERAL_UNESCAPE = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+}
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+_HEX2_RE = re.compile(r"[0-9a-fA-F]{2}")
 
 
 class _Unrepresentable(ValueError):
@@ -164,13 +192,18 @@ class _Settings:
             loose = [
                 h for _, h in self._iter_hits(self.rx, line_text, filtered=False, offset=offset)
             ]
-        else:
-            loose = [
-                _Hit(offset + h.start, offset + h.end, h.text)
-                for h in _by_quoted_strings(line_text)
-            ]
+            return [strict, loose] if loose != strict else [strict]
+
+        # 无 pattern 时优先用转义感知引号串（正确处理 JS/代码里的 \'、\"、\n），
+        # 若与简单引号串扫描结果不同，再补简单引号串作为备选。
+        out: list[list[_Hit]] = []
+        for raw_hits in (_by_escaped_quoted_strings(line_text), _by_quoted_strings(line_text)):
+            loose = [_Hit(offset + h.start, offset + h.end, h.text) for h in raw_hits]
             strict = [h for h in loose if self._passes(h.text)]
-        return [strict, loose] if loose != strict else [strict]
+            for cand in (strict, loose):
+                if cand not in out:
+                    out.append(cand)
+        return out or [[]]
 
     def _iter_hits(
         self, rx: re.Pattern[str], text: str, *, filtered: bool, offset: int = 0
@@ -218,6 +251,23 @@ class _Catalog:
             self._local[line_no] = local
         return [bucket.get(line_no, []) for bucket in self._whole] + local
 
+    @property
+    def allow_whole_line(self) -> bool:
+        """未提供提取正则 `pattern` 时，允许按整行精确匹配兜底（如纯文本 `.txt` 按行提取器）。"""
+        return self._settings.rx is None
+
+    def whole_line_hit(self, line_no: int) -> _Hit:
+        """返回第 `line_no` 行的整行片段（剥掉首行 UTF-8 BOM 与行尾 `\\r` 以完整保留原格式）。"""
+        start, end = self._spans[line_no - 1]
+        text = self._content[start:end]
+        if text.endswith("\r"):
+            end -= 1
+            text = text[:-1]
+        if line_no == 1 and text.startswith("\ufeff"):
+            start += 1
+            text = text[1:]
+        return _Hit(start, end, text)
+
 
 def _opt_str(opts: Mapping[str, str] | None, name: str) -> str | None:
     if not opts:
@@ -256,6 +306,16 @@ def _line_spans(content: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _by_escaped_quoted_strings(line_text: str) -> list[_Hit]:
+    """转义感知兜底候选：行内所有带转义的 `"…"` 与 `'…'`，按出现顺序排列（行内坐标）。"""
+    hits: list[_Hit] = []
+    for m in _ESCAPED_QUOTED_RE.finditer(line_text):
+        which = 1 if m.group(1) is not None else 2
+        start, end = m.span(which)
+        hits.append(_Hit(start, end, m.group(which)))
+    return hits
+
+
 def _by_quoted_strings(line_text: str) -> list[_Hit]:
     """兜底候选：行内所有 `"…"` 与 `'…'`，按出现顺序排列（行内坐标）。"""
     hits: list[_Hit] = []
@@ -266,20 +326,61 @@ def _by_quoted_strings(line_text: str) -> list[_Hit]:
     return hits
 
 
-def _escape(text: str, *, json_mode: bool) -> str:
+def _unescape_string_literal(raw: str) -> str:
+    """将 JS/JSON 字符串字面量内容解码为运行时文本（支持 \\'、\\\"、\\n、\\uXXXX 与代理对）。"""
+    if "\\" not in raw:
+        return raw
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nx = raw[i + 1]
+            mapped = _LITERAL_UNESCAPE.get(nx)
+            if mapped is not None:
+                out.append(mapped)
+                i += 2
+                continue
+            if nx == "u" and i + 6 <= n and _HEX4_RE.fullmatch(raw[i + 2 : i + 6]):
+                code = int(raw[i + 2 : i + 6], 16)
+                i += 6
+                if 0xD800 <= code <= 0xDBFF and raw.startswith("\\u", i) and i + 6 <= n:
+                    lo_hex = raw[i + 2 : i + 6]
+                    if _HEX4_RE.fullmatch(lo_hex):
+                        lo = int(lo_hex, 16)
+                        if 0xDC00 <= lo <= 0xDFFF:
+                            code = 0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00))
+                            i += 6
+                out.append(chr(code))
+                continue
+            if nx == "x" and i + 4 <= n and _HEX2_RE.fullmatch(raw[i + 2 : i + 4]):
+                out.append(chr(int(raw[i + 2 : i + 4], 16)))
+                i += 4
+                continue
+            out.append(nx)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _escape(text: str, *, json_mode: bool = False, single_quote_mode: bool = False) -> str:
     """把译文转成目标位置能表示的写法。
 
-    `json_mode`（`.json` 文件，或原文本来就被双引号包着）按 JSON 字符串字面量转义：
-    反斜杠、双引号、真换行等都要变成转义序列，否则会把引号/结构打断。
-    纯文本行内没有换行的表示法 —— 遇到换行宁可报错也不硬塞。
+    - `json_mode`（`.json` 文件，或原文本来就被双引号包着）按双引号 JSON/JS 字符串字面量转义；
+    - `single_quote_mode`（原文本来就被单引号包着）按单引号 JS 字符串字面量转义；
+    - 纯文本行内没有换行的表示法 —— 遇到换行宁可报错也不硬塞。
     """
-    if json_mode:
+    if json_mode or single_quote_mode:
+        table = _JSON_ESCAPE if json_mode else _SINGLE_QUOTE_ESCAPE
         out: list[str] = []
         for ch in text:
-            escaped = _JSON_ESCAPE.get(ch)
+            escaped = table.get(ch)
             if escaped is not None:
                 out.append(escaped)
-            elif ch < " ":  # 其余控制字符转成 \u00xx，保证仍是合法 JSON
+            elif ch < " ":  # 其余控制字符转成 \u00xx，保证仍是合法字符串字面量
                 out.append(f"\\u{ord(ch):04x}")
             else:
                 out.append(ch)
@@ -369,7 +470,14 @@ def _locate(
         # 没原文就无法确认「文件里这段还是不是当初那句」，宁可不动
         return _Outcome(mismatch="平台未提供原文，无法校验当前位置，拒绝写入")
 
-    picked = _pick(catalog.for_line(line_no), index, expected)
+    picked = _pick(catalog.for_line(line_no), index, expected, content=content)
+    if (picked is None or not picked[1]) and index == 0 and catalog.allow_whole_line:
+        # 按整行提取的纯文本文件（如 `.txt` 剧情段落）不含提取正则 `pattern`，
+        # 行内可能没有引号（纯旁白）或包含局部对话引号（如 `*"Blink."*`）；
+        # 仅当整行 strip() 与平台原文完全一致时才走整行替换，绝不猜位置。
+        line_hit = catalog.whole_line_hit(line_no)
+        if line_hit.text.strip() == expected:
+            picked = (line_hit, True)
     if picked is None:
         return _Outcome(missing=True)  # 这一行凑不出第 index 个命中
     hit, matched = picked
@@ -386,16 +494,33 @@ def _locate(
     lead = len(hit.text) - len(hit.text.lstrip())
     tail = len(hit.text) - len(hit.text.rstrip())
     start, end = hit.start + lead, hit.end - tail
-    json_mode = rel.lower().endswith(".json") or _wrapped_in_double_quotes(content, start, end)
+    in_double = _wrapped_in_double_quotes(content, hit.start, hit.end)
+    in_single = (not in_double) and _wrapped_in_single_quotes(content, hit.start, hit.end)
+    json_mode = rel.lower().endswith(".json") or in_double
     try:
-        text = _escape(translation, json_mode=json_mode)
+        text = _escape(
+            translation,
+            json_mode=json_mode,
+            single_quote_mode=(not json_mode) and in_single,
+        )
     except _Unrepresentable as exc:
         return _Outcome(error=str(exc))
     return _Outcome(edit=_Edit(seq=seq, key=key, start=start, end=end, text=text))
 
 
+def _matches_expected(hit: _Hit, expected: str, *, content: str) -> bool:
+    if hit.text.strip() == expected:
+        return True
+    if "\\" in hit.text and (
+        _wrapped_in_double_quotes(content, hit.start, hit.end)
+        or _wrapped_in_single_quotes(content, hit.start, hit.end)
+    ):
+        return _unescape_string_literal(hit.text).strip() == expected
+    return False
+
+
 def _pick(
-    catalog: Sequence[Sequence[_Hit]], index: int, expected: str
+    catalog: Sequence[Sequence[_Hit]], index: int, expected: str, *, content: str
 ) -> tuple[_Hit, bool] | None:
     """在第 index 位上挑候选：优先能对上 `expected` 的那种解释。
 
@@ -409,18 +534,28 @@ def _pick(
         hit = candidates[index]
         if fallback is None:
             fallback = hit
-        if hit.text.strip() == expected:
+        if _matches_expected(hit, expected, content=content):
             return hit, True
     return None if fallback is None else (fallback, False)
 
 
 def _wrapped_in_double_quotes(content: str, start: int, end: int) -> bool:
-    """这段文本两侧紧贴着双引号吗（决定要不要按 JSON 字符串转义）。"""
+    """这段文本两侧紧贴着双引号吗（决定要不要按双引号 JSON/JS 字符串转义）。"""
     return (
         start > 0
         and end < len(content)
         and content[start - 1] == '"'
         and content[end] == '"'
+    )
+
+
+def _wrapped_in_single_quotes(content: str, start: int, end: int) -> bool:
+    """这段文本两侧紧贴着单引号吗（决定要不要按单引号 JS 字符串转义）。"""
+    return (
+        start > 0
+        and end < len(content)
+        and content[start - 1] == "'"
+        and content[end] == "'"
     )
 
 

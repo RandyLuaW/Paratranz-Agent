@@ -18,6 +18,7 @@ from ..config import AgentConfig, LLMCfg
 from ..errors import BudgetExceeded
 from ..llm import BaseLLM, FallbackLLM, UsageEvent, UnavailableLLM, build_llm
 from ..pipelines import (
+    BlockedReviewPipeline,
     GlossaryPipeline,
     PlanPipeline,
     ReviewPipeline,
@@ -528,6 +529,7 @@ _PIPELINES: dict[str, tuple[type, bool]] = {
     "plan": (PlanPipeline, False),
     "translate": (TranslatePipeline, True),
     "review": (ReviewPipeline, True),
+    "blocked_review": (BlockedReviewPipeline, True),
     "glossary": (GlossaryPipeline, True),
     "styleguide": (StyleGuidePipeline, True),
 }
@@ -561,11 +563,13 @@ def _pipeline(ctx: AppContext, kind: str, *, job=None, runner=None):
     if isinstance(notes, list) and not concurrent_busy:
         notes.clear()
     kwargs: dict[str, Any] = {"system_prompt": ctx.settings.prompt_for(kind)}
-    if cls in (ReviewPipeline, TranslatePipeline, GlossaryPipeline) and job is not None and runner is not None:
+    if cls in (ReviewPipeline, TranslatePipeline, BlockedReviewPipeline, GlossaryPipeline) and job is not None and runner is not None:
         kwargs["log"] = lambda msg: runner.log(job, msg)
-    if cls is TranslatePipeline and job is not None and runner is not None:
+    if cls in (TranslatePipeline, BlockedReviewPipeline) and job is not None and runner is not None:
         kwargs["cancel_check"] = lambda: runner.is_cancelled(job.id)
-    if job is not None and runner is not None and cls in (TranslatePipeline, ReviewPipeline):
+    if cls is BlockedReviewPipeline:
+        kwargs["write_lock"] = ctx.write_lock
+    if job is not None and runner is not None and cls in (TranslatePipeline, ReviewPipeline, BlockedReviewPipeline):
         # **任务内**预算检查点：翻译/校对是在批循环里花钱的，
         # 只在任务开始时查一次，中途超支到跑完才发现（第七轮遗留）。
         def _budget_gate() -> None:
@@ -649,8 +653,13 @@ def _why_nothing_written(stats: Any) -> str:
         return "写回前的人工译文复查不可用（网络/限流），为防覆盖人工译文，本轮整轮未写入"
     if stats.blocked:
         first = (stats.blocked_samples or [{}])[0]
+        extra_disp = (
+            f"（其中 {stats.blocked_disputed} 条已写入平台「有疑问」stage=2 并存入本地待复核队列）"
+            if getattr(stats, "blocked_disputed", 0)
+            else "（已存入本地「待复核」队列供人工审核）"
+        )
         return (
-            f"{stats.blocked} 条全部被 QA 拦下（占位符/控制符不一致或空译文），一条未写入；"
+            f"{stats.blocked} 条全部被 QA 拦下（占位符/控制符不一致或空译文），未写入已翻译{extra_disp}；"
             f"例：{str(first.get('reason') or '')[:80]}"
         )
     if stats.failed:
@@ -721,10 +730,11 @@ def tool_translate(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict
         written_txt = f"将写入 {stats.would_write} 条" if dry else f"写入 {stats.written} 条"
         # 一行里必须能看出「取材多少 / 写进去多少 / 失败多少」：
         # 只报 written 的老写法让"全程 0 条"和"翻完了"长得一模一样。
+        disp_txt = f"（标有疑问 {stats.blocked_disputed}）" if getattr(stats, "blocked_disputed", 0) else ""
         runner.log(
             job,
             f"取材 {stats.fetched} 条 → {written_txt}{tag}；"
-            f"TM 命中 {stats.tm_hit}，被拦 {stats.blocked}，失败 {stats.failed}",
+            f"TM 命中 {stats.tm_hit}，被拦 {stats.blocked}{disp_txt}，失败 {stats.failed}",
         )
         for note in stats.warnings:
             runner.log(job, note, level="warn")
@@ -766,6 +776,50 @@ def tool_translate(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict
         out["reason"] = why
         if job and runner:
             runner.log(job, f"没有取到可翻译的词条：{why}", level="warn")
+    return out
+
+
+def tool_blocked_review(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
+    _preflight(ctx, job, runner)
+    limit, dry = _limit_of(ctx, kw), _dry_of(ctx, kw)
+    ids = _ids_of(kw)
+    if ids:
+        limit = len(ids)
+    pipe = _pipeline(ctx, "blocked_review", job=job, runner=runner)
+    on_items = (lambda rows: runner.item(job, rows)) if (job and runner) else None
+    if job and runner:
+        got = ctx.settings.resolve_for("blocked_review")
+        model_tag = f"（模型：{got[0].id}::{got[1].id}）" if got else ""
+        runner.log(
+            job,
+            f"开始 Agent 复核勾选的 {len(ids)} 条被拦译文{model_tag}" if ids
+            else f"拉取待复核队列中的被拦译文，上限 {limit} 条{model_tag}",
+        )
+    stats = pipe.run(ids=ids, limit=limit, dry_run=dry, on_items=on_items)
+    out = stats.as_dict()
+    if job and runner:
+        tag = "（演练模式：仅预览，未改平台与队列）" if dry else ""
+        written_txt = f"将写回 {stats.would_write} 条" if dry else f"已写回 {stats.written} 条"
+        runner.log(
+            job,
+            f"取材 {stats.fetched} 条 → 原样放行 {stats.approved}，修正放行 {stats.fixed}，"
+            f"留待人工 {stats.manual}（安全护栏拦下 {stats.guard_rejected}），"
+            f"失败 {stats.failed}，{written_txt}{tag}",
+        )
+        for note in stats.warnings:
+            runner.log(job, note, level="warn")
+        for err in stats.errors:
+            runner.log(job, f"拦截复核模型失败：{err}", level="error")
+    if stats.fetched and not (stats.would_write if dry else stats.written) and not stats.manual and (
+        stats.errors or stats.failed
+    ):
+        why = f"模型调用失败：{stats.errors[0]}" if stats.errors else f"{stats.failed} 条均未获得有效复核结果"
+        raise ToolFailed(why, out)
+    if not stats.fetched:
+        why = "当前没有待复核的被拦译文"
+        out["reason"] = why
+        if job and runner:
+            runner.log(job, why, level="info")
     return out
 
 
@@ -1476,6 +1530,7 @@ def build_registry(ctx: AppContext) -> dict[str, Callable[..., dict]]:
         "plan": bind("plan", tool_plan),
         "translate": bind("translate", tool_translate),
         "review": bind("review", tool_review),
+        "blocked_review": bind("blocked_review", tool_blocked_review),
         "glossary": bind("glossary", tool_glossary),
         "styleguide": bind("styleguide", tool_styleguide),
         "run": bind("run", tool_run),
@@ -1551,6 +1606,17 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "writes": True,
         "agent": "allow",   # /api/agent 能否直接执行（缺标记=拦）
         "endpoint": "PUT /projects/{id}/strings (stage)",
+    },
+    {
+        "name": "blocked_review",
+        "label": "拦截复核",
+        "label_en": "Blocked review",
+        "description": "用独立路由模型复核待复核队列中被占位符拦截的译文（中文自然省略重复代词自动放行、大小写/遗漏自动修复、存疑留待人工）",
+        "description_en": "Review blocked translations with a dedicated model: approve natural pronoun omissions, fix casing/missing vars, or keep for manual review",
+        "params": {"limit": "本次最多复核条数", "ids": "可选：只复核指定的待复核记录 id 列表"},
+        "writes": True,
+        "agent": "allow",   # /api/agent 能否直接执行（缺标记=拦）
+        "endpoint": "PUT /projects/{id}/strings (stage=1)",
     },
     {
         "name": "glossary",

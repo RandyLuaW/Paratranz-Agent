@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import Field, create_model
 
 from ...client import ParaTranzError
+from ...pipelines.blocked_review import BLOCKED_REVIEW_SYSTEM
 from ...pipelines.glossary import PROPOSE_SYSTEM
 from ...pipelines.review import REVIEW_SYSTEM
 from ...pipelines.styleguide import STYLE_SYSTEM
@@ -33,6 +34,7 @@ _PATCH_CONSTRAINTS: dict[str, tuple] = {
     "rate_limit_per_min": (int | None, Field(default=None, ge=1, le=480)),
     "batch_size": (int | None, Field(default=None, ge=1, le=200)),
     "batch_max_chars": (int | None, Field(default=None, ge=0, le=200000)),
+    "blocked_mode": (Literal["queue", "dispute"] | None, None),
     "max_strings_per_task": (int | None, Field(default=None, ge=1)),
     "per_run_limit": (int | None, Field(default=None, ge=1)),
     "llm_concurrency": (int | None, Field(default=None, ge=1, le=64)),
@@ -66,6 +68,7 @@ SettingsPatch = create_model(
 DEFAULT_PROMPTS = {
     "translate": TRANSLATE_SYSTEM,
     "review": REVIEW_SYSTEM,
+    "blocked_review": BLOCKED_REVIEW_SYSTEM,
     "glossary": PROPOSE_SYSTEM,
     "styleguide": STYLE_SYSTEM,
     "agent": AGENT_SYSTEM,

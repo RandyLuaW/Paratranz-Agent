@@ -11,6 +11,7 @@
 from .plan import PlanPipeline, PlannedTask
 from .translate import TranslatePipeline, TranslateStats
 from .review import ReviewPipeline, ReviewStats
+from .blocked_review import BlockedReviewPipeline, BlockedReviewStats
 from .glossary import GlossaryPipeline, TermCandidate
 from .styleguide import StyleGuidePipeline
 
@@ -21,6 +22,8 @@ __all__ = [
     "TranslateStats",
     "ReviewPipeline",
     "ReviewStats",
+    "BlockedReviewPipeline",
+    "BlockedReviewStats",
     "GlossaryPipeline",
     "TermCandidate",
     "StyleGuidePipeline",

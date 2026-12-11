@@ -73,6 +73,11 @@ class TranslateCfg(_Strict):
     # 单批原文字符上限（0 = 不限字符数，纯按 batch_size 切批）：
     # 长对话密集时按字符预算提前切批，防止单批膨胀到数万 token 引发长尾超时或截断
     batch_max_chars: int = 6000
+    # 被占位符/规则拦截的译文处理方式：
+    # queue   = 仅存入本地待复核队列，不写平台（默认，保守）；
+    # dispute = 存入本地待复核队列的同时，将非空草稿写入平台 stage=2（有疑问）供网页端复核，
+    #           且避免下轮翻译重复拉取烧 token。
+    blocked_mode: Literal["queue", "dispute"] = "queue"
     # 每批塞多少条 TM 参考
     tm_top_k: int = 5
     # 低于该相似度的 TM 不作为参考

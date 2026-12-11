@@ -30,7 +30,7 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 
 硬性规则：
 1. 只输出译文，不解释、不加注、不翻译控制符。
-2. 占位符与控制符必须原样保留且数量一致：\\N[1] \\V[1] \\C[2] \\I[3] \\FS[20] %s %d {0} {name} <b> 等。
+2. 占位符与控制符必须原样保留且数量、大小写完全一致（含首字母大小写如 `{{girl.pronouns.Subject}}` 与 `{{girl.pronouns.subject}}` 不得互换或漏写）：\\N[1] \\V[1] \\C[2] \\I[3] \\FS[20] %s %d {0} {name} {{var}} <b> 等；多处重复出现同类变量时避免擅自省略或改写大小写导致拦截。
 3. 术语表给出的译法必须使用，不得同义替换。
 4. 保留原文的首尾空白与换行数量。
 5. 数字、单位、编号保持原值。
@@ -125,6 +125,8 @@ class TranslateStats:
     llm_ok: int = 0
     written: int = 0
     blocked: int = 0
+    # blocked_mode=dispute 时已写入平台「有疑问」(stage=2) 的被拦草稿条数
+    blocked_disputed: int = 0
     failed: int = 0
     # 短于 min_length 被跳过（永远停在 stage=0，必须让用户看见）
     skipped_short: int = 0
@@ -163,6 +165,7 @@ class TranslateStats:
             "llm_ok": self.llm_ok,
             "written": self.written,
             "blocked": self.blocked,
+            "blocked_disputed": self.blocked_disputed,
             # 被拦样本（最多 20 条）：界面上要能点名"是哪几条被拦、为什么"，
             # 只给一个数字的话用户无从追查（真实反馈）。
             "blocked_samples": [
@@ -521,21 +524,21 @@ class TranslatePipeline:
                      "status": "failed", "reason": "模型没有返回这一条"}
                 )
                 continue
-            # 硬拦：占位符/控制符不一致，或空译文 —— 不写回
+            # 硬拦：占位符/控制符不一致，或空译文 —— 返回完整明细，由 run() 落本地待复核队列
+            # （dry_run 不落盘；blocked_mode=dispute 时由 run() 写入平台 stage=2）
             hard = check_placeholders(s.original, tr)
             if hard or not tr.strip():
                 reason = "; ".join(i.message for i in hard) or "空译文"
-                if len(blocked) < 20:
-                    blocked.append(
-                        {
-                            "id": s.id,
-                            "original": s.original,
-                            "translation": tr,
-                            "reason": reason,
-                        }
-                    )
-                else:
-                    blocked.append({"id": s.id, "reason": "…"})
+                blocked.append(
+                    {
+                        "id": s.id,
+                        "file_id": int(s.file_id or 0),
+                        "key": s.key or "",
+                        "original": s.original,
+                        "translation": tr,
+                        "reason": reason,
+                    }
+                )
                 final.append(
                     {"id": s.id, "original": s.original, "translation": tr,
                      "status": "blocked", "reason": reason}
@@ -674,6 +677,10 @@ class TranslatePipeline:
                     self.name, str(i), "write", "mt", project=self.client.project_id
                 )
             self.store.ledger_commit()
+            try:
+                self.store.blocked_resolve_strings(ids, project=self.client.project_id)
+            except Exception:  # noqa: BLE001 - 清理旧待复核记录失败不影响已写回账目
+                pass
             stats.written += len(ids)
 
     def run(
@@ -755,6 +762,56 @@ class TranslatePipeline:
         by_id = {s.id: s for s in targets}
         order_of = {s.id: idx for idx, s in enumerate(targets)}
         skip_manual_check = bool(getattr(self.cfg.translate, "force_overwrite", False)) or bool(ids)
+        blocked_mode = str(getattr(self.cfg.translate, "blocked_mode", "queue") or "queue")
+
+        def _flush_disputes(pending_disputes: list[dict]) -> tuple[int, bool]:
+            """blocked_mode=dispute 时把非空被拦译文写入平台 stage=2（有疑问），不入 TM。"""
+            if not pending_disputes or dry_run:
+                return 0, False
+            to_write = sorted(pending_disputes, key=lambda w: order_of.get(w["id"], 0))
+            if not skip_manual_check:
+                before_risk = stats.manual_risk
+                to_write = self._protect_manual(to_write, by_id, stats)
+                if stats.manual_risk > before_risk:
+                    return 0, True
+                if not to_write:
+                    return 0, False
+            disputed_now = 0
+            for start in range(0, len(to_write), WRITE_CHUNK):
+                part = to_write[start : start + WRITE_CHUNK]
+                try:
+                    done = self.client.batch_edit_strings(part, chunk=WRITE_CHUNK)
+                except Exception as exc:  # noqa: BLE001 - 有疑问草稿写入失败不拖垮已通过 QA 的主流程
+                    stats.warnings.append(
+                        f"被拦译文写入「有疑问」失败（{type(exc).__name__}: {exc}），译文仍保存在本地待复核队列"
+                    )
+                    break
+                confirmed = list(done)
+                if not confirmed and done.reported >= len(part):
+                    confirmed = [int(w["id"]) for w in part]
+                for i in confirmed:
+                    self.store.ledger_mark(
+                        self.name, str(i), "dispute", "blocked_dispute",
+                        replace=True, project=self.client.project_id,
+                    )
+                self.store.ledger_commit()
+                disputed_now += len(confirmed)
+                stats.blocked_disputed += len(confirmed)
+                if on_items is not None and confirmed:
+                    conf_set = set(confirmed)
+                    rows = [
+                        {
+                            "id": w["id"],
+                            "translation": w["translation"],
+                            "status": "dispute",
+                            "stage": int(Stage.DISPUTED),
+                        }
+                        for w in part
+                        if w["id"] in conf_set
+                    ]
+                    for i in range(0, len(rows), ITEM_EVENT_CHUNK):
+                        on_items(rows[i : i + ITEM_EVENT_CHUNK])
+            return disputed_now, False
 
         def _flush_writes(pending_writes: list[dict]) -> tuple[int, bool]:
             """把已产出的一波译文落库到平台并推送 written 事件。返回 (本次写入条数, 是否因复查不可用中止)。"""
@@ -805,6 +862,7 @@ class TranslatePipeline:
         est_flushes = max(1, (len(todo) + flush_threshold - 1) // flush_threshold) if batches else 0
 
         pending_writes: list[dict] = list(writes)
+        pending_disputes: list[dict] = []
         if not batches and pending_writes:
             _flush_writes(pending_writes)
             pending_writes = []
@@ -906,7 +964,30 @@ class TranslatePipeline:
                         pending_writes.extend(w)
                         stats.llm_ok += len(w)
                         stats.blocked += len(blocked)
-                        stats.blocked_samples.extend(b for b in blocked if "original" in b)
+                        for b in blocked:
+                            if len(stats.blocked_samples) < 20:
+                                stats.blocked_samples.append(b)
+                            if not dry_run:
+                                try:
+                                    self.store.blocked_upsert(
+                                        project=self.client.project_id,
+                                        string_id=int(b["id"]),
+                                        original=b.get("original") or "",
+                                        translation=b.get("translation") or "",
+                                        reason=b.get("reason") or "",
+                                        file_id=int(b.get("file_id") or 0),
+                                        key_name=b.get("key") or "",
+                                    )
+                                except Exception:  # noqa: BLE001 - 复核队列落盘失败不阻断流水线
+                                    pass
+                                if blocked_mode == "dispute" and (b.get("translation") or "").strip():
+                                    pending_disputes.append(
+                                        {
+                                            "id": int(b["id"]),
+                                            "translation": b["translation"],
+                                            "stage": int(Stage.DISPUTED),
+                                        }
+                                    )
                         stats.failed += failed
                         if err:
                             self._note_error(stats, err)
@@ -928,6 +1009,13 @@ class TranslatePipeline:
                             fatal_exc = exc
                             stop_dispatch = True
                         if stopped_on_risk:
+                            stop_dispatch = True
+                    if not stopped_on_risk and fatal_exc is None and len(pending_disputes) >= flush_threshold:
+                        batch_disp = list(pending_disputes)
+                        pending_disputes.clear()
+                        _, disp_risk = _flush_disputes(batch_disp)
+                        if disp_risk:
+                            stopped_on_risk = True
                             stop_dispatch = True
 
                     if stop_dispatch:
@@ -966,6 +1054,10 @@ class TranslatePipeline:
                     stats.warnings.append(msg)
                     if self.log is not None:
                         self.log(msg)
+            if not stopped_on_risk and pending_disputes:
+                batch_disp = list(pending_disputes)
+                pending_disputes.clear()
+                _flush_disputes(batch_disp)
 
         # 网关协商结果（如"不支持 json_object 已改用 …"）必须进报表
         for note in getattr(self.llm, "json_warnings", []) or []:

@@ -845,7 +845,7 @@ def main() -> int:
         check("有 provider（自动迁移）", len(d["providers"]) >= 1,
               str([p["id"] for p in d["providers"]]))
         check("每个源带 models 数组", all("models" in p for p in d["providers"]))
-        check("任务清单 6 项", len(d["tasks"]) == 6, str([t["id"] for t in d["tasks"]]))
+        check("任务清单 7 项", len(d["tasks"]) == 7, str([t["id"] for t in d["tasks"]]))
         check("凭据只回尾号",
               all(("api_key" not in p) and ("masked_key" in p) for p in d["providers"]))
 
@@ -917,7 +917,7 @@ def main() -> int:
 
         print("\n== 提示词 ==")
         d = c.get("/api/prompts").json()
-        check("6 个环节", len(d["tasks"]) == 6, str([t["id"] for t in d["tasks"]]))
+        check("7 个环节", len(d["tasks"]) == 7, str([t["id"] for t in d["tasks"]]))
         check("默认值非空", all(d["defaults"].get(t["id"]) for t in d["tasks"]))
         check("初始未自定义", not any(d["prompts"][t["id"]] for t in d["tasks"]))
 

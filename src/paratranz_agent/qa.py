@@ -67,8 +67,11 @@ RM_TOKENS = re.compile(r"\\[A-Za-z]+\[\d+\]|\\[.|!|{|}|\\<>]|\\\\")
 # 通用占位符: {0} {name} %s %d %1$s ${x} {{x}} <b> [tag]
 GENERIC_TOKENS = re.compile(
     # 标签内**不允许引号**：`<b>`、`<color=red>` 要保护，
-    # 但 Twee/SugarCube 的 `<link "Back">` 里引号内是可译文本，不能整体当占位符
-    r"\{\{?[^{}]*\}?\}|\$\{[^}]*\}|%[\d$]*[sdfioxX%]|%\{\w+\}"
+    # 但 Twee/SugarCube 的 `<link "Back">` 里引号内是可译文本，不能整体当占位符；
+    # `\$\{(?!\{)[^}]*\}` 排除 `$` 后紧跟 `{{` 的写法（如 `${{external.cost}}` = 美元符号 + Mustache 变量），
+    # 否则从左向右扫描会先命中 `\$\{` 把它截断成畸形的 `${{external.cost}`。
+    r"\{\{[^}]+\}\}|\{[^{}]*\}"
+    r"|\$\{(?!\{)[^}]*\}|%[\d$]*[sdfioxX%]|%\{\w+\}"
     r"|<[^<>\"']{1,20}>"
     # `[[…]]` 必须排在单层方括号之前：正则按「最左 + 分支先后」匹配，
     # 顺序反了会把 `[[显示文本|Passage]]` 拆成两个单层标签，译文一改动就误报。
@@ -162,6 +165,56 @@ def check_placeholders(src: str, dst: str) -> list[Issue]:
                 "检查是否误用了 \\ 转义或残留标签",
             ))
     return issues
+
+
+# 仅允许经 Agent 语义复核后省略的纯数据插值双花括号变量（例如 {{girl.pronouns.subject}}）：
+# 排除控制流/块级语法（如 {{#if ...}}、{{/if}}、{{else}}、{{! ...}}）。
+_OMITTABLE_INTERPOLATION = re.compile(r"^\{\{\s*[A-Za-z_][A-Za-z0-9_.-]*\s*\}\}$")
+_CONTROL_KEYWORDS = {"if", "else", "elseif", "elif", "endif", "end", "for", "endfor", "each", "with"}
+
+
+def _is_omittable_var(token: str) -> bool:
+    if not _OMITTABLE_INTERPOLATION.match(token):
+        return False
+    inner = token[2:-2].strip().lower()
+    return inner not in _CONTROL_KEYWORDS
+
+
+def check_blocked_review_safety(src: str, dst: str) -> list[str]:
+    """Agent 拦截复核的安全硬护栏。
+
+    返回禁止自动放行的硬原因列表（空列表 = 允许 Agent 放行）：
+    - 严禁空译文；
+    - 严禁任何多出/拼错/改错大小写的占位符（placeholder_extra_*）；
+    - 严禁丢失 RPG Maker 控制符、Twee 变量或任何非纯双花括号插值的控制/格式标签
+      （如 `{if ...}`、`{/if}`、`%s`、`<b>`、`[[...]]`、`${x}`、`{0}`）；
+    - 仅允许在零 extra 的前提下，由复核 Agent 按语义确认省略纯双花括号数据插值变量
+      （如中文自然表达省略重复主语/物主代词 `{{girl.pronouns.subject}}`）。
+    """
+    reasons: list[str] = []
+    if not (dst or "").strip():
+        return ["译文为空"]
+    for name, pat, norm in (
+        ("rm", RM_TOKENS, None),
+        ("generic", GENERIC_TOKENS, _norm_token),
+        ("twee", TWEE_VAR, None),
+    ):
+        a = _token_multiset(pat, src, norm=norm)
+        b = _token_multiset(pat, dst, norm=norm)
+        missing = sorted(k for k, v in a.items() if b.get(k, 0) < v)
+        extra = sorted(k for k, v in b.items() if a.get(k, 0) < v)
+        if extra:
+            reasons.append(f"存在多出/大小写不匹配的占位符({name}): {', '.join(extra)}")
+        if missing:
+            if name != "generic":
+                reasons.append(f"丢失不可省略的控制符/变量({name}): {', '.join(missing)}")
+            else:
+                unsafe_missing = [k for k in missing if not _is_omittable_var(k)]
+                if unsafe_missing:
+                    reasons.append(
+                        f"丢失不可省略的控制/格式标签: {', '.join(unsafe_missing)}"
+                    )
+    return reasons
 
 
 def check_whitespace(src: str, dst: str) -> list[Issue]:
