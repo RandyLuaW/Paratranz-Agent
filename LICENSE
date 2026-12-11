@@ -1,7 +1,7 @@
 Paratranz Agent 源码许可 / Source Code License
 ==============================================
 
-版本 1.1 · 2026-10-26（1.1：增加专利授权、违约补救期与商业授权渠道）
+版本 1.2 · 2026-12-12（1.2：增加网络服务修改版源码披露条款；1.1：增加专利授权、违约补救期与商业授权渠道）
 Copyright (c) 2026 RandyLuaW. All rights reserved except as expressly granted below.
 
 本文件为英文正文与中文对照。若两者存在歧义，以**英文正文**为准。
@@ -48,10 +48,18 @@ No fee, royalty, or permission from the author is required for the acts above.
       hosted or SaaS offering), you may NOT charge any fee for access to it, in
       any form — including subscriptions, one-off payments, credit systems,
       "donation required for access", or bundling it into a paid offering in
-      which this software is a material part. Conditions 2(a) and 2(b) also
-      apply to such deployments, and the attribution and the official
+      which this software is a material part. Conditions 2(a), 2(b), and 2(f)
+      also apply to such deployments, and the attribution and the official
       repository link must be visible in the user interface or the accessible
       documentation.
+
+  (f) NETWORK SERVICE SOURCE DISCLOSURE. If you modify this software and make
+      the modified version available to third parties as a network service (for
+      example a hosted service, web application, or API), you must prominently
+      offer all users interacting with it remotely through a computer network
+      an opportunity to receive the complete corresponding source code of your
+      modified version, free of charge from a network server, under the same
+      license terms as this file.
 
 3. RIGHTS RESERVED
 
@@ -159,8 +167,13 @@ repository.
   (e) 禁止付费网络服务。如果您将本软件或其任何修改版本作为网络服务对外
       提供（例如托管服务、SaaS 服务），则不得以任何形式就该服务收费，包括
       但不限于订阅费、一次性费用、积分或额度制、"付费后才能访问"，以及将
-      本软件作为实质性组成部分打包进付费产品。此类部署同样适用 2(a) 与
-      2(b)，且署名与官方仓库链接必须在用户界面或可访问的文档中可见。
+      本软件作为实质性组成部分打包进付费产品。此类部署同样适用 2(a)、2(b)
+      与 2(f)，且署名与官方仓库链接必须在用户界面或可访问的文档中可见。
+
+  (f) 网络服务源码披露。如果您修改了本软件，并将修改版本作为网络服务对外
+      提供（例如托管服务、网页应用或 API），您必须以显著方式向所有通过
+      计算机网络与之交互的使用者提供获取该修改版本完整对应源代码的途径，
+      须通过网络服务器免费提供，且沿用与本文件相同的许可条款。
 
 3. 保留权利
 

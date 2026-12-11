@@ -283,13 +283,30 @@ class GlossaryPipeline:
             )
         return out
 
-    def _propose(self, pairs: Sequence[StringItem]) -> list[TermCandidate]:
+    def _propose(
+        self,
+        pairs: Sequence[StringItem],
+        *,
+        on_items: Callable[[list[dict]], None] | None = None,
+    ) -> list[TermCandidate]:
         if not pairs:
             return []
         sampled = self._sample_pairs(pairs, PROPOSE_MAX_PAIRS)
         batches = [
             sampled[i : i + PROPOSE_BATCH] for i in range(0, len(sampled), PROPOSE_BATCH)
         ]
+        if on_items is not None:
+            on_items(
+                [
+                    {
+                        "id": f"glossary:propose:{idx}",
+                        "kind": "step",
+                        "original": f"模型对齐抽词（第 {idx}/{len(batches)} 批，{len(b)} 句）",
+                        "status": "running",
+                    }
+                    for idx, b in enumerate(batches, 1)
+                ]
+            )
         results = self.llm.map_concurrent(
             batches,
             self._propose_batch,
@@ -300,9 +317,44 @@ class GlossaryPipeline:
             if isinstance(res, LLMNotConfigured):
                 raise res
             if isinstance(res, Exception):
-                self._note_error(f"模型抽词第 {idx}/{len(batches)} 批失败：{type(res).__name__}: {res}")
+                err_txt = f"模型抽词第 {idx}/{len(batches)} 批失败：{type(res).__name__}: {res}"
+                self._note_error(err_txt)
+                if on_items is not None:
+                    on_items(
+                        [
+                            {
+                                "id": f"glossary:propose:{idx}",
+                                "kind": "step",
+                                "original": f"模型对齐抽词（第 {idx}/{len(batches)} 批）",
+                                "status": "failed",
+                                "reason": f"{type(res).__name__}: {res}",
+                            }
+                        ]
+                    )
                 continue
             out.extend(res)
+            if on_items is not None:
+                rows: list[dict] = [
+                    {
+                        "id": f"glossary:propose:{idx}",
+                        "kind": "step",
+                        "original": f"模型对齐抽词（第 {idx}/{len(batches)} 批）",
+                        "translation": f"提议 {len(res)} 条术语",
+                        "status": "ok",
+                    }
+                ]
+                for c in res[:20]:
+                    rows.append(
+                        {
+                            "id": f"term:{c.term}",
+                            "kind": "term",
+                            "original": c.term,
+                            "translation": c.translation,
+                            "status": "ok",
+                            "reason": c.pos,
+                        }
+                    )
+                on_items(rows)
         if self.log is not None and len(batches) > 1:
             self.log(f"模型对齐抽词：{len(batches)} 批（抽样 {len(sampled)} 条句对）→ 提议 {len(out)} 条")
         return out
@@ -394,7 +446,12 @@ class GlossaryPipeline:
                 mapping.setdefault(key.casefold(), it)
         return mapping
 
-    def _resolve(self, candidates: Sequence[TermCandidate]) -> list[TermCandidate]:
+    def _resolve(
+        self,
+        candidates: Sequence[TermCandidate],
+        *,
+        on_items: Callable[[list[dict]], None] | None = None,
+    ) -> list[TermCandidate]:
         """给统计法产出的、还没有译文的候选定译（从对齐样例里取）。
 
         每批 `RESOLVE_BATCH` 条**循环发完**。原来是 `need[:80]` 一刀截断：
@@ -408,24 +465,67 @@ class GlossaryPipeline:
             return list(candidates)
         for i in range(0, len(need), RESOLVE_BATCH):
             batch = need[i : i + RESOLVE_BATCH]
+            if on_items is not None:
+                on_items(
+                    [
+                        {
+                            "id": f"term:{c.term}",
+                            "kind": "term",
+                            "original": c.term,
+                            "status": "running",
+                            "reason": f"词频 {c.occurrences} 次，等待定译",
+                        }
+                        for c in batch[:40]
+                    ]
+                )
             mapping = self._resolve_batch(batch)
             if mapping is None:
+                if on_items is not None:
+                    on_items(
+                        [
+                            {
+                                "id": f"term:{c.term}",
+                                "kind": "term",
+                                "original": c.term,
+                                "status": "failed",
+                                "reason": "定译请求失败",
+                            }
+                            for c in batch[:40]
+                        ]
+                    )
                 break
+            done_rows: list[dict] = []
             for c in batch:
                 got = mapping.get(c.term) or mapping.get(c.term.casefold())
-                if not got:
-                    continue
-                c.translation = str(got.get("translation") or "").strip()
-                if got.get("pos"):
-                    c.pos = str(got["pos"])
-                if got.get("note"):
-                    c.note = str(got["note"])[:200]
+                if got:
+                    c.translation = str(got.get("translation") or "").strip()
+                    if got.get("pos"):
+                        c.pos = str(got["pos"])
+                    if got.get("note"):
+                        c.note = str(got["note"])[:200]
+                if on_items is not None and len(done_rows) < 40:
+                    done_rows.append(
+                        {
+                            "id": f"term:{c.term}",
+                            "kind": "term",
+                            "original": c.term,
+                            "translation": c.translation,
+                            "status": "ok" if c.translation else "skip",
+                            "reason": c.pos if c.translation else "未在样例中找到对应译法",
+                        }
+                    )
+            if on_items is not None and done_rows:
+                on_items(done_rows)
         self.stats["resolved"] = sum(1 for c in need if c.translation)
         return list(candidates)
 
     # ------------------------------------------------------------------ 执行
     def build(
-        self, *, limit_pairs: int = 2000, include_mt: bool | None = None
+        self,
+        *,
+        limit_pairs: int = 2000,
+        include_mt: bool | None = None,
+        on_items: Callable[[list[dict]], None] | None = None,
     ) -> list[TermCandidate]:
         self.stats = {
             "pairs": 0,
@@ -441,7 +541,30 @@ class GlossaryPipeline:
         }
         self.errors = []
         self.warnings = []
+        if on_items is not None:
+            on_items(
+                [
+                    {
+                        "id": "glossary:fetch",
+                        "kind": "step",
+                        "original": "拉取已译句对作为术语依据",
+                        "status": "running",
+                    }
+                ]
+            )
         pairs = self._translated_pairs(limit=limit_pairs, include_mt=include_mt)
+        if on_items is not None:
+            on_items(
+                [
+                    {
+                        "id": "glossary:fetch",
+                        "kind": "step",
+                        "original": "拉取已译句对作为术语依据",
+                        "translation": f"定稿 {self.stats['pairs_final']} 条 / 机翻 {self.stats['pairs_mt']} 条",
+                        "status": "ok" if pairs else "skip",
+                    }
+                ]
+            )
         if self.log is not None:
             self.log(
                 f"术语取材：定稿 {self.stats['pairs_final']} 条，机翻 {self.stats['pairs_mt']} 条"
@@ -459,7 +582,7 @@ class GlossaryPipeline:
 
         # 1) 模型对齐抽取
         if self.cfg.glossary.llm_propose:
-            proposed = self._propose(pairs)
+            proposed = self._propose(pairs, on_items=on_items)
             self.stats["proposed"] = len(proposed)
             candidates.extend(proposed)
 
@@ -489,7 +612,7 @@ class GlossaryPipeline:
         candidates = self._dedupe(candidates)
 
         # 5) 统计候选定译（分批发完，不再截断前 80）
-        candidates = self._resolve(candidates)
+        candidates = self._resolve(candidates, on_items=on_items)
 
         # 6) 过滤：已有术语、无译文、与平台冲突
         result: list[TermCandidate] = []
@@ -515,6 +638,7 @@ class GlossaryPipeline:
         dry_run: bool = False,
         overwrite: bool = False,
         include_mt: bool | None = None,
+        on_items: Callable[[list[dict]], None] | None = None,
     ) -> dict:
         # 机翻（stage=1）来源的候选默认不提交：没校对过就不该变成强制术语。
         if include_mt is None:
@@ -559,6 +683,21 @@ class GlossaryPipeline:
             payload.append(c.as_import())
 
         if dry_run or not payload:
+            if on_items is not None and payload:
+                on_items(
+                    [
+                        {
+                            "id": f"term:{p['term']}",
+                            "kind": "term",
+                            "original": p["term"],
+                            "translation": p["translation"],
+                            "status": "ok",
+                            "reason": "演练：待写入术语表",
+                            "dry_run": True,
+                        }
+                        for p in payload[:40]
+                    ]
+                )
             return {
                 **self.stats,
                 "submitted": len(payload),
@@ -585,6 +724,20 @@ class GlossaryPipeline:
             )
         self.store.term_commit()
         self.store.ledger_commit()
+        if on_items is not None:
+            on_items(
+                [
+                    {
+                        "id": f"term:{p['term']}",
+                        "kind": "term",
+                        "original": p["term"],
+                        "translation": p["translation"],
+                        "status": "written",
+                        "reason": p.get("pos") or "",
+                    }
+                    for p in payload[:40]
+                ]
+            )
         return {
             **self.stats,
             "submitted": len(payload),

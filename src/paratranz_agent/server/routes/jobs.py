@@ -22,25 +22,103 @@ class JobCreate(BaseModel):
 RESERVED_ARG_NAMES = frozenset({"ctx", "job", "runner", "self", "kw"})
 
 
-def _rows_for_ids(ctx, ids: list[int], *, workers: int = 8) -> list[dict]:
-    """并发把这批 id 拉成词条行（删除/失败的单条跳过，不让整页 500）。"""
+def _rows_for_ids(
+    ctx,
+    ids: list[int],
+    *,
+    file_ids: dict[int, int] | None = None,
+    workers: int = 8,
+) -> list[dict]:
+    """把这批 id 拉成词条行：优先按涉及文件整文件批量拉取，零散遗漏才回退逐条 GET。
+
+    原实现无论多少条都逐条 `GET /strings/{id}`：192 条实测 25.7 秒（受 420 次/分限速）。
+    平台有整文件不分页接口 `GET /files/{fid}/translation`：若 200 条分布在 3 个文件里，
+    只需 3 次请求（<1 秒）就能全部取回，大幅规避限速瓶颈。
+    """
     from concurrent.futures import ThreadPoolExecutor
 
     from ...client import ParaTranzError
     from .strings import _case
 
     client = ctx.client
+    want = set(ids)
+    found: dict[int, dict] = {}
 
-    def fetch(sid: int):
+    # 1) 账本带了 file_id 时，先按涉及的去重文件集合整文件拉取（每次请求换回整个文件的词条）
+    hint_fids: list[int] = []
+    if file_ids:
+        seen_f: set[int] = set()
+        for sid in ids:
+            fid = int(file_ids.get(sid) or 0)
+            if fid > 0 and fid not in seen_f:
+                seen_f.add(fid)
+                hint_fids.append(fid)
+
+    # 只有涉及文件数少于目标条数时才走整文件批量，否则直接逐条更省请求数
+    if hint_fids and len(hint_fids) < len(ids):
+        file_names: dict[int, str] = {}
         try:
-            return _case(client.get_string(sid))
-        except ParaTranzError:
-            return None
-        except Exception:      # noqa: BLE001 - 单条失败不该拖垮整个下钻
-            return None
+            file_names = {f.id: f.name for f in client.list_files()}
+        except Exception:  # noqa: BLE001 - 文件名补全失败不影响整文件拉取
+            pass
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return [r for r in pool.map(fetch, ids) if r is not None]
+        def _fetch_file(fid: int) -> None:
+            try:
+                rows = client.get_file_strings(fid)
+            except Exception:  # noqa: BLE001 - 单文件拉取失败时交给后续逐条兜底
+                return
+            fname = file_names.get(fid, "")
+            for s in rows:
+                if s.id in want:
+                    row = _case(s)
+                    if fname and (not row["file_name"] or row["file_name"].startswith("#")):
+                        row["file_name"] = fname
+                    found[s.id] = row
+
+        with ThreadPoolExecutor(max_workers=min(workers, max(1, len(hint_fids)))) as pool:
+            list(pool.map(_fetch_file, hint_fids))
+
+    # 2) 老账本没有 file_id 但目标条数较多时：若项目总文件数明显少于剩余条数，扫文件更省额度
+    missing = [sid for sid in ids if sid not in found]
+    if len(missing) >= 12 and not hint_fids:
+        try:
+            all_files = client.list_files()
+        except Exception:  # noqa: BLE001
+            all_files = []
+        if all_files and len(all_files) <= max(12, len(missing) // 3):
+            rem = set(missing)
+            for f in all_files:
+                if not rem:
+                    break
+                try:
+                    rows = client.get_file_strings(f.id)
+                except Exception:  # noqa: BLE001
+                    continue
+                for s in rows:
+                    if s.id in rem:
+                        row = _case(s)
+                        if f.name and (not row["file_name"] or row["file_name"].startswith("#")):
+                            row["file_name"] = f.name
+                        found[s.id] = row
+                        rem.discard(s.id)
+
+    # 3) 剩余零散条回退并发逐条 GET（删除/失败的单条跳过，不让整页 500）
+    still_missing = [sid for sid in ids if sid not in found]
+    if still_missing:
+        def fetch(sid: int):
+            try:
+                return sid, _case(client.get_string(sid))
+            except ParaTranzError:
+                return sid, None
+            except Exception:  # noqa: BLE001 - 单条失败不该拖垮整个下钻
+                return sid, None
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(still_missing))) as pool:
+            for sid, row in pool.map(fetch, still_missing):
+                if row is not None:
+                    found[sid] = row
+
+    return [found[sid] for sid in ids if sid in found]
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -72,12 +150,16 @@ def register(app: FastAPI, d: Deps) -> None:
                     for i in (job.items or []) if i.get("id") is not None]
             source = "memory"
         ids: list[int] = []
+        file_ids: dict[int, int] = {}
         seen: set[int] = set()
         for r in rows:
             try:
                 v = int(r["item_id"])
             except (TypeError, ValueError):
                 continue
+            fid = int(r.get("file_id") or 0)
+            if fid > 0 and v not in file_ids:
+                file_ids[v] = fid
             if v in seen:
                 continue
             seen.add(v)
@@ -86,7 +168,7 @@ def register(app: FastAPI, d: Deps) -> None:
         if not ids:
             return {"job_id": job_id, "count": 0, "items": [], "missing": 0, "source": source}
 
-        got = _rows_for_ids(ctx, ids)
+        got = _rows_for_ids(ctx, ids, file_ids=file_ids)
         return {
             "job_id": job_id,
             "count": len(got),
@@ -116,18 +198,22 @@ def register(app: FastAPI, d: Deps) -> None:
             project=ctx.settings.project_id or None,
         )
         ids: list[int] = []
+        file_ids: dict[int, int] = {}
         seen: set[int] = set()
         for r in rows:
             try:
                 v = int(r["item_id"])
             except (TypeError, ValueError):
                 continue
+            fid = int(r.get("file_id") or 0)
+            if fid > 0 and v not in file_ids:
+                file_ids[v] = fid
             if v in seen:
                 continue
             seen.add(v)
             ids.append(v)
         ids = ids[:limit]
-        got = _rows_for_ids(ctx, ids)
+        got = _rows_for_ids(ctx, ids, file_ids=file_ids)
         return {
             "job_id": f"ledger:{hours}h",
             "window_hours": hours,
@@ -154,14 +240,14 @@ def register(app: FastAPI, d: Deps) -> None:
             job = runner.submit(body.tool, body.args, origin="webui")
         except KeyError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return {"job": job.as_dict()}
+        return {"job": runner.job_dict(job)}
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict:
         job = runner.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
-        return {"job": job.as_dict()}
+        return {"job": runner.job_dict(job)}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str) -> dict:

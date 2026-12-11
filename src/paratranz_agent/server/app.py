@@ -85,9 +85,9 @@ def create_app(
 
     store = SettingsStore(state_dir / "settings.json")
     ctx = AppContext(store, state_dir, mock=mock)
-    bus = EventBus()
+    bus = EventBus(redactor=ctx.redact)
     registry = build_registry(ctx)
-    runner = JobRunner(bus, registry, sink=ctx.logs)
+    runner = JobRunner(bus, registry, sink=ctx.logs, redactor=ctx.redact)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -159,25 +159,19 @@ def create_app(
         `detail` 是个**数组**，toast 里会渲染成 `[object Object]`；脚本调用方
         也得写两套解析。统一成 `{"error", "fields"}`，只改一处。
         """
-        from .redact import redact
-
         fields = []
         for err in exc.errors():
             loc = ".".join(str(x) for x in err.get("loc", ()) if x != "body")
-            fields.append(f"{loc or 'body'}: {err.get('msg', '')}")
-        secrets = [store.load().token, store.load().llm_key]
+            fields.append(ctx.redact(f"{loc or 'body'}: {err.get('msg', '')}"))
         return JSONResponse(
-            {"error": redact("请求参数不合法：" + "；".join(fields), secrets),
+            {"error": ctx.redact("请求参数不合法：" + "；".join(fields)),
              "fields": fields},
             status_code=422,
         )
 
     @app.exception_handler(HTTPException)
     async def http_exc(_: Request, exc: HTTPException):  # pragma: no cover
-        from .redact import redact
-
-        secrets = [store.load().token, store.load().llm_key]
-        return JSONResponse({"error": redact(str(exc.detail), secrets)}, status_code=exc.status_code)
+        return JSONResponse({"error": ctx.redact(str(exc.detail))}, status_code=exc.status_code)
 
     @app.exception_handler(NotConfigured)
     async def not_configured(_: Request, exc: NotConfigured):
@@ -187,18 +181,12 @@ def create_app(
         前端把 500 当「服务端坏了」，排查方向直接跑偏（同一个原因在
         `/api/project` 是 400，在别处是 500）。
         """
-        from .redact import redact
-
-        secrets = [store.load().token, store.load().llm_key]
-        return JSONResponse({"error": redact(str(exc), secrets)}, status_code=400)
+        return JSONResponse({"error": ctx.redact(str(exc))}, status_code=400)
 
     @app.exception_handler(Exception)
     async def unhandled(_: Request, exc: Exception):  # pragma: no cover
-        from .redact import redact
-
-        secrets = [store.load().token, store.load().llm_key]
         return JSONResponse(
-            {"error": redact(f"{type(exc).__name__}: {exc}", secrets)}, status_code=500
+            {"error": ctx.redact(f"{type(exc).__name__}: {exc}")}, status_code=500
         )
 
     return app

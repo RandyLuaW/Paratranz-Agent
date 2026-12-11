@@ -103,7 +103,12 @@ Translation and review modify remote data in batches, so failures need to be vis
 <td><img src="docs/screenshots/models-dark.png" alt="Models"><br/><sub><b>Models</b>: source → model → task routing, three layers</sub></td>
 </tr>
 <tr>
-<td colspan="2"><img src="docs/screenshots/prefs-light.png" alt="Settings"><br/><sub><b>Settings</b> (English, light theme): theme modes, interface language and about</sub></td>
+<td><img src="docs/screenshots/strings-dark.png" alt="Strings Workbench"><br/><sub><b>Strings</b>: cross-page / full-file search, stage filter, batch actions, and read-back details</sub></td>
+<td><img src="docs/screenshots/blocked-dark.png" alt="Review Queue"><br/><sub><b>Review Queue</b>: in-place editing, live placeholder checks, and dedicated-model Agent review</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/extensions-dark.png" alt="Plugins & Skills"><br/><sub><b>Plugins &amp; Skills</b>: local skill auto-discovery, zero-copy dynamic linking, and batch management</sub></td>
+<td><img src="docs/screenshots/prefs-light.png" alt="Settings"><br/><sub><b>Settings</b> (English, light theme): theme modes, interface language and about</sub></td>
 </tr>
 </table>
 
@@ -196,6 +201,7 @@ This tool **executes code on the user's machine** (extractors), **modifies game 
 | Document | Contents |
 | --- | --- |
 | [WebUI Guide (in Chinese)](WebUI说明.md) | How to use each page, the two safety switches, and an API overview |
+| [CONTRIBUTING](CONTRIBUTING.md) | Contribution guidelines, product invariants, and local verification commands |
 | [config/agent.example.yaml](config/agent.example.yaml) | Configuration file template (everything can also be configured in the UI) |
 | `ptz --help` / `<subcommand> --help` | Command-line usage (write operations default to a dry run and require `--yes`) |
 
@@ -242,7 +248,7 @@ The same notice appears in the console on first launch (bilingual), and permanen
 
 This project uses a [custom source-available license](LICENSE). It is **not** an OSI-approved open-source license; the English text in `LICENSE` is authoritative.
 
-In short: free to use, modify and redistribute at no charge; redistribution must credit the original author (RandyLuaW) and include the official repository link <https://github.com/RandyLuaW/Paratranz-Agent>; providing this software (or a modified version) to third parties as a network service for a fee — in any form — is not permitted. All rights not expressly granted are reserved by the author.
+In short: free to use, modify and redistribute at no charge; redistribution must credit the original author (RandyLuaW) and include the official repository link <https://github.com/RandyLuaW/Paratranz-Agent>; providing this software (or a modified version) to third parties as a network service for a fee — in any form — is not permitted, and if you modify this software and offer it as a network service you must prominently provide the complete corresponding source code of your modified version to remote users free of charge under the same license. All rights not expressly granted are reserved by the author.
 
 Third-party dependencies keep their own licenses; see [`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt).
 

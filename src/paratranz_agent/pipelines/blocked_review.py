@@ -463,6 +463,7 @@ class BlockedReviewPipeline:
                     f"blocked_review_{w['decision']}",
                     replace=True,
                     project=self.client.project_id,
+                    file_id=int(row.get("file_id") or 0),
                 )
                 written_events.append(
                     {

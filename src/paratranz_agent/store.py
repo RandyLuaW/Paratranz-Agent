@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS ledger (
     ts REAL NOT NULL,
     project INTEGER NOT NULL DEFAULT 0,
     job TEXT NOT NULL DEFAULT '',
+    file_id INTEGER NOT NULL DEFAULT 0,
     UNIQUE(pipeline, item_id, action, project)
 );
 
@@ -203,6 +204,13 @@ def _migrate_to_v6(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE blocked_queue ADD COLUMN review_note TEXT NOT NULL DEFAULT ''")
 
 
+def _migrate_to_v7(conn: sqlite3.Connection) -> None:
+    """v7：账本加 `file_id` 列 —— 任务下钻按文件批量拉取词条，避免 200 次逐条 GET 触限速。"""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(ledger)")}
+    if "file_id" not in cols:
+        conn.execute("ALTER TABLE ledger ADD COLUMN file_id INTEGER NOT NULL DEFAULT 0")
+
+
 # 迁移步骤：下标 + 1 就是它升到的版本号，严格按顺序执行，只能往后追加。
 MIGRATIONS = (
     _migrate_to_v1,
@@ -211,6 +219,7 @@ MIGRATIONS = (
     _migrate_to_v4,
     _migrate_to_v5,
     _migrate_to_v6,
+    _migrate_to_v7,
 )
 
 # 当前 schema 版本，记在库文件的 `PRAGMA user_version` 里（不用 meta 表：版本号
@@ -533,7 +542,7 @@ class Store:
         """某个任务写过的词条（按记录顺序）。用于「本批写入的 N 条」下钻。"""
         if not job:
             return []
-        sql = "SELECT item_id, action, ts FROM ledger WHERE job=?"
+        sql = "SELECT item_id, action, ts, file_id FROM ledger WHERE job=?"
         params: list[object] = [job]
         if actions:
             sql += " AND action IN (%s)" % ",".join("?" * len(actions))
@@ -544,12 +553,20 @@ class Store:
         sql += " ORDER BY ts, id"
         with self._lock:
             rows = self.db.execute(sql, params).fetchall()
-        return [{"item_id": r["item_id"], "action": r["action"], "ts": r["ts"]} for r in rows]
+        return [
+            {
+                "item_id": r["item_id"],
+                "action": r["action"],
+                "ts": r["ts"],
+                "file_id": int(r["file_id"] or 0),
+            }
+            for r in rows
+        ]
 
     def ledger_items_between(self, start: float, end: float, *, pipeline: str = "",
                              project: int | None = None) -> list[dict]:
         """时间窗内的词条记录（老任务没有 job 列时用它兜底）。"""
-        sql = "SELECT item_id, action, ts FROM ledger WHERE ts BETWEEN ? AND ?"
+        sql = "SELECT item_id, action, ts, file_id FROM ledger WHERE ts BETWEEN ? AND ?"
         params: list[object] = [float(start), float(end)]
         if pipeline:
             sql += " AND pipeline=?"
@@ -560,7 +577,15 @@ class Store:
         sql += " ORDER BY ts, id"
         with self._lock:
             rows = self.db.execute(sql, params).fetchall()
-        return [{"item_id": r["item_id"], "action": r["action"], "ts": r["ts"]} for r in rows]
+        return [
+            {
+                "item_id": r["item_id"],
+                "action": r["action"],
+                "ts": r["ts"],
+                "file_id": int(r["file_id"] or 0),
+            }
+            for r in rows
+        ]
 
     def ledger_done(
         self, pipeline: str, item_id: str, action: str, *, project: int | None = None
@@ -585,6 +610,7 @@ class Store:
         replace: bool = False,
         project: int = 0,
         job: str = "",
+        file_id: int = 0,
     ) -> None:
         """记一笔。`replace=True` 时同一条目的同一动作会被**覆盖**（ts 也跟着更新）。
 
@@ -607,10 +633,10 @@ class Store:
         verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
         with self._lock:
             self.db.execute(
-                f"{verb} INTO ledger(pipeline, item_id, action, detail, ts, project, job) "
-                "VALUES(?,?,?,?,?,?,?)",
+                f"{verb} INTO ledger(pipeline, item_id, action, detail, ts, project, job, file_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
                 (pipeline, str(item_id), action, detail[:500], time.time(),
-                 int(project), job[:32]),
+                 int(project), job[:32], int(file_id or 0)),
             )
             # 同 term_upsert：自己提交，别把「写事务没提交」留给调用方决定
             self.db.commit()

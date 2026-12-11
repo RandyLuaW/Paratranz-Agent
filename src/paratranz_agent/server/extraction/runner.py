@@ -37,6 +37,10 @@ _ENV_ALLOW = frozenset(
 
 # 输出体积上限：提取器写错循环就可能把磁盘写满。超限按失败处理并删掉该文件。
 MAX_OUTPUT_MB = 256
+# OS 级资源护栏默认上限（内存 2 GiB / 进程树最多 32 个并发子进程）。
+# 说明：这是 OS 级资源与进程树强杀约束，但文件系统与网络不隔离，不宣称沙箱。
+MAX_MEMORY_MB = 2048
+MAX_ACTIVE_PROCESSES = 32
 
 
 def _safe_env(extra: dict[str, str]) -> dict[str, str]:
@@ -86,8 +90,152 @@ def _cap_log(path: Path) -> None:
         pass
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
-    """超时后连子进程一起杀：只 kill 直接子进程会留下孙进程继续写文件。"""
+class _WinJobGuard:
+    """Windows Job Object：把提取器及其全部孙进程关进同一内核作业对象。
+
+    作用：
+    1. `KILL_ON_JOB_CLOSE`：超时或主进程异常退出时由内核原子结束整棵进程树，不留孤儿；
+    2. `JOB_MEMORY` 与 `ACTIVE_PROCESS`：拦截内存爆炸与 fork-bomb 类死循环脚本。
+    （注意：仍不隔离文件系统与网络，绝不称其为沙箱。）
+    """
+
+    def __init__(self, *, memory_mb: int = MAX_MEMORY_MB, max_processes: int = MAX_ACTIVE_PROCESSES):
+        self._handle: int = 0
+        self._kernel32: Any = None
+        self.active: bool = False
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _BASIC_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _EXTENDED_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC_LIMIT),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD
+            ]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _EXTENDED_LIMIT()
+            # KILL_ON_JOB_CLOSE (0x2000) | ACTIVE_PROCESS (0x0008) | JOB_MEMORY (0x0200)
+            flags = 0x2000
+            if max_processes > 0:
+                flags |= 0x0008
+                info.BasicLimitInformation.ActiveProcessLimit = int(max_processes)
+            if memory_mb > 0:
+                flags |= 0x0200
+                info.JobMemoryLimit = int(memory_mb) * 1024 * 1024
+            info.BasicLimitInformation.LimitFlags = flags
+            # JobObjectExtendedLimitInformation = 9
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return
+            self._kernel32 = k32
+            self._handle = int(job)
+        except Exception:  # noqa: BLE001 - 环境不支持 Job Object 时回落 taskkill
+            self._handle = 0
+
+    def assign(self, proc: subprocess.Popen) -> bool:
+        if not self._handle or self._kernel32 is None:
+            return False
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            return False
+        try:
+            ok = bool(self._kernel32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+            self.active = ok
+            return ok
+        except Exception:  # noqa: BLE001
+            return False
+
+    def terminate(self) -> None:
+        if self._handle and self._kernel32 is not None:
+            try:
+                self._kernel32.TerminateJobObject(self._handle, 1)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def close(self) -> None:
+        if self._handle and self._kernel32 is not None:
+            try:
+                self._kernel32.CloseHandle(self._handle)
+            except Exception:  # noqa: BLE001
+                pass
+            self._handle = 0
+            self.active = False
+
+
+def _posix_rlimit_fn(memory_mb: int, timeout: int):
+    """POSIX 子进程资源上限（RLIMIT_AS + RLIMIT_CPU），用于 preexec_fn。"""
+
+    def _apply() -> None:
+        try:
+            import resource
+
+            if memory_mb > 0:
+                limit = int(memory_mb) * 1024 * 1024
+                soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+                target = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+                resource.setrlimit(resource.RLIMIT_AS, (target, hard))
+            if timeout > 0:
+                cpu = int(timeout) + 30
+                soft_c, hard_c = resource.getrlimit(resource.RLIMIT_CPU)
+                target_c = cpu if hard_c == resource.RLIM_INFINITY else min(cpu, hard_c)
+                resource.setrlimit(resource.RLIMIT_CPU, (target_c, hard_c))
+        except Exception:  # noqa: BLE001 - 容器/平台不许降限时不阻断正常执行
+            pass
+
+    return _apply
+
+
+def _kill_tree(proc: subprocess.Popen, job_guard: _WinJobGuard | None = None) -> None:
+    """超时后连子进程一起杀：优先用 Windows Job Object 原子终止，失败退回 taskkill / killpg。"""
+    if job_guard is not None and job_guard.active:
+        job_guard.terminate()
+        return
     try:
         if os.name == "nt":
             subprocess.run(  # noqa: S603 - 参数固定，pid 来自本进程创建的子进程
@@ -184,13 +332,16 @@ def run_extractor(
         status="failed",
         options={k: v for k, v in (options or {}).items() if v is not None and v != ""},
     )
-    # 子进程放进**独立进程组**：超时要连它拉起的孙进程一起杀，
-    # 否则 `proc.kill()` 之后孙进程还在继续写文件。
+    # 子进程放进**独立进程组** + OS 级资源护栏（Windows Job Object / POSIX rlimit）：
+    # 超时或主进程退出时连孙进程一起结束，同时限制内存与进程数上限。
     popen_kw: dict[str, Any] = {}
+    job_guard: _WinJobGuard | None = None
     if os.name == "nt":
         popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        job_guard = _WinJobGuard()
     else:
         popen_kw["start_new_session"] = True
+        popen_kw["preexec_fn"] = _posix_rlimit_fn(MAX_MEMORY_MB, timeout)
 
     # 输出**直接落盘**而不是 PIPE：提取器如果往 stdout/stderr 狂刷（死循环 print、
     # 把整个文件 dump 出来），communicate() 会把它们全读进内存 —— 几秒钟就能把
@@ -211,17 +362,22 @@ def run_extractor(
                 _write_meta(jdir, meta, res)
                 return res
 
+            if job_guard is not None:
+                job_guard.assign(proc)
+
             timed_out = False
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _kill_tree(proc)
+                _kill_tree(proc, job_guard)
                 try:
                     proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:  # pragma: no cover - 杀不掉
                     pass
     finally:
+        if job_guard is not None:
+            job_guard.close()
         _cap_log(log_file)
 
     res.duration_ms = int((time.monotonic() - t0) * 1000)

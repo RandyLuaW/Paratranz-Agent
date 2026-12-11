@@ -22,6 +22,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .redact import redact_diagnostic
+
 # 后台并发 Worker 数量：允许长耗时翻译与独立写域/只读查询并行推进
 DEFAULT_JOB_WORKERS = 6
 
@@ -92,18 +94,32 @@ class Job:
     result: dict[str, Any] | None = None
     error: str | None = None
     origin: str = "webui"  # webui | agent | cli
+    _redactor: Callable[[str], str] | None = field(default=None, repr=False, compare=False)
 
-    def as_dict(self, *, with_logs: bool = True) -> dict[str, Any]:
+    def as_dict(
+        self,
+        *,
+        with_logs: bool = True,
+        redactor: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        fn = redactor if redactor is not None else self._redactor
+        args = redact_diagnostic(self.args, fn) if fn is not None else self.args
+        err = fn(self.error) if (fn is not None and self.error) else self.error
+        res = (
+            redact_diagnostic(self.result, fn)
+            if (fn is not None and self.result is not None)
+            else self.result
+        )
         d = {
             "id": self.id,
             "tool": self.tool,
-            "args": self.args,
+            "args": args,
             "status": self.status,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "result": self.result,
-            "error": self.error,
+            "result": res,
+            "error": err,
             "origin": self.origin,
             "log_total": self.log_total,
             "duration": (
@@ -126,10 +142,11 @@ class EventBus:
     只丢弃多余的 `item` 预览事件，确保日志与任务终态不丢失。
     """
 
-    def __init__(self, history: int = 300):
+    def __init__(self, history: int = 300, *, redactor: Callable[[str], str] | None = None):
         self._subs: set[queue.Queue] = set()
         self._lock = threading.Lock()
         self._history: deque[dict] = deque(maxlen=history)
+        self._redact = redactor
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=4000)
@@ -149,6 +166,8 @@ class EventBus:
 
     def publish(self, event: dict) -> None:
         event = {"ts": time.time(), **event}
+        if self._redact is not None:
+            event = redact_diagnostic(event, self._redact)
         is_item = event.get("type") == "item"
         # 历史缓冲只留关键事件（log / job / settings），不被 item 刷屏冲空
         if not is_item:
@@ -187,10 +206,12 @@ class JobRunner:
         *,
         max_workers: int = DEFAULT_JOB_WORKERS,
         tool_domains: dict[str, tuple[str, ...]] | None = None,
+        redactor: Callable[[str], str] | None = None,
     ):
         self.bus = bus
         self.registry = registry
         self.sink = sink  # LogStore：任务日志同时进日志页与磁盘
+        self._redact = redactor or (lambda x: x)
         self.jobs: dict[str, Job] = {}
         # 普通 list：用 `deque(maxlen)` 时溢出会**静默丢掉最老的 id**，
         # 那个任务就变成没人认领的孤儿（状态 queued、GET 404、永不被执行）。
@@ -241,10 +262,20 @@ class JobRunner:
             except ValueError:  # pragma: no cover - 并发下已被移走
                 return
 
+    def job_dict(self, job: Job, *, with_logs: bool = True) -> dict[str, Any]:
+        """任务对外序列化的唯一出口：确保 args / error / result 均经过脱敏。"""
+        return job.as_dict(with_logs=with_logs, redactor=self._redact)
+
     def submit(self, tool: str, args: dict[str, Any] | None = None, *, origin: str = "webui") -> Job:
         if tool not in self.registry:
             raise KeyError(f"未知工具: {tool}")
-        job = Job(id=uuid.uuid4().hex[:12], tool=tool, args=args or {}, origin=origin)
+        job = Job(
+            id=uuid.uuid4().hex[:12],
+            tool=tool,
+            args=args or {},
+            origin=origin,
+            _redactor=self._redact,
+        )
         busy_domains: list[str] = []
         with self._cond:
             self._prune_locked()
@@ -253,7 +284,7 @@ class JobRunner:
             self._pending.append(job.id)
             domains = self._tool_domains.get(job.tool, ())
             busy_domains = sorted(d for d in domains if d in self._active_domains)
-            snap = job.as_dict(with_logs=False)
+            snap = self.job_dict(job, with_logs=False)
             self._cond.notify_all()
         self.bus.publish({"type": "job", "job": snap})
         if busy_domains:
@@ -275,7 +306,7 @@ class JobRunner:
                     self._pending.remove(job_id)
                 except ValueError:
                     pass
-                queued_snap = job.as_dict(with_logs=False)
+                queued_snap = self.job_dict(job, with_logs=False)
                 self._prune_locked()
                 self._cond.notify_all()
             elif job.status == "running":
@@ -296,25 +327,30 @@ class JobRunner:
             return job_id in self._cancel
 
     def log(self, job: Job, msg: str, *, level: str = "info") -> None:
-        entry = {"ts": time.time(), "level": level, "msg": msg}
+        safe_msg = self._redact(str(msg))
+        entry = {"ts": time.time(), "level": level, "msg": safe_msg}
         with self._lock:
             job.logs.append(entry)
             job.log_total += 1
         self.bus.publish({"type": "log", "job_id": job.id, "entry": entry})
         if self.sink is not None:
             try:
-                self.sink.add(msg, level=level, job_id=job.id, source=job.tool)
+                self.sink.add(safe_msg, level=level, job_id=job.id, source=job.tool)
             except Exception:  # noqa: BLE001 - 日志写失败不影响任务
                 pass
 
     def item(self, job: Job, items: Any) -> None:
-        """逐条进度：`[{id, original?, translation?, status, reason?}]`。
+        """逐条进度：`[{id, original?, translation?, status, reason?, kind?}]`。
 
         只做展示（界面上的"正在处理的词条"面板与词条列表联动），
         **不参与任何判定** —— 成功与否一律看任务结果里的计数。
         所以这里不做去重也不抛错，坏数据直接跳过即可。
         """
-        rows = [x for x in items or [] if isinstance(x, dict) and x.get("id") is not None]
+        rows = [
+            redact_diagnostic(x, self._redact)
+            for x in items or []
+            if isinstance(x, dict) and x.get("id") is not None
+        ]
         if not rows:
             return
         with self._lock:
@@ -325,7 +361,7 @@ class JobRunner:
     def list_jobs(self, limit: int = 50) -> list[dict]:
         with self._lock:
             ids = list(self._order)[-limit:]
-            return [self.jobs[i].as_dict(with_logs=False) for i in reversed(ids) if i in self.jobs]
+            return [self.job_dict(self.jobs[i], with_logs=False) for i in reversed(ids) if i in self.jobs]
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
@@ -380,15 +416,15 @@ class JobRunner:
             fn = self.registry.get(job.tool)
             if fn is None:
                 with self._lock:
-                    snap_missing = job.as_dict(with_logs=False)
+                    snap_missing = self.job_dict(job, with_logs=False)
                 self.bus.publish({"type": "job", "job": snap_missing})
                 continue
 
             try:
                 with self._lock:
-                    snap_start = job.as_dict(with_logs=False)
+                    snap_start = self.job_dict(job, with_logs=False)
                 self.bus.publish({"type": "job", "job": snap_start})
-                self.log(job, f"开始执行 {job.tool} {job.args or ''}")
+                self.log(job, f"开始执行 {job.tool} {snap_start.get('args') or ''}")
                 ctx_token = current_job.set((job.id, job.tool))
                 try:
                     result = fn(job=job, runner=self, **job.args)
@@ -397,7 +433,8 @@ class JobRunner:
                     # 直接把结果丢掉，用户看到的是一个 cancelled 的空任务，
                     # 完全不知道平台已经被改了多少（审计报告5 服务端）。
                     with self._lock:
-                        job.result = result if isinstance(result, dict) else {"value": result}
+                        raw_res = result if isinstance(result, dict) else {"value": result}
+                        job.result = redact_diagnostic(raw_res, self._redact)
                         cancelled_now = job.id in self._cancel
                         if cancelled_now:
                             job.status = "cancelled"
@@ -409,20 +446,26 @@ class JobRunner:
                         self.log(job, "完成")
                 except ToolFailed as exc:
                     # 跑完了但结果不能算成功：状态必须 failed，同时把报表留下
+                    safe_err = self._redact(str(exc))
+                    safe_res = (
+                        redact_diagnostic(exc.result, self._redact)
+                        if exc.result is not None
+                        else None
+                    )
                     with self._lock:
                         job.status = "failed"
-                        job.error = str(exc)
-                        job.result = exc.result
-                    self.log(job, f"未完成：{exc}", level="error")
+                        job.error = safe_err
+                        job.result = safe_res
+                    self.log(job, f"未完成：{safe_err}", level="error")
                 except Exception as exc:  # noqa: BLE001 - 单任务失败不影响队列
-                    err_txt = f"{type(exc).__name__}: {exc}"
+                    err_txt = self._redact(f"{type(exc).__name__}: {exc}")
                     partial_dict = None
                     # 带部分报表的异常（WriteInterrupted / StageWriteInterrupted）：
                     # 里面写着"平台已经改了多少条"，丢掉它等于让用户自己去平台里数。
                     partial = getattr(exc, "stats", None)
                     if partial is not None and hasattr(partial, "as_dict"):
                         try:
-                            partial_dict = partial.as_dict()
+                            partial_dict = redact_diagnostic(partial.as_dict(), self._redact)
                         except Exception:  # noqa: BLE001 - 报表序列化失败不影响报错
                             partial_dict = None
                     with self._lock:
@@ -430,13 +473,13 @@ class JobRunner:
                         job.error = err_txt
                         job.result = partial_dict
                     self.log(job, f"失败：{err_txt}", level="error")
-                    self.log(job, traceback.format_exc(limit=3), level="debug")
+                    self.log(job, self._redact(traceback.format_exc(limit=3)), level="debug")
                 finally:
                     current_job.reset(ctx_token)
                     with self._cond:
                         job.finished_at = time.time()
                         self._cancel.discard(job.id)
-                        snap_end = job.as_dict(with_logs=False)
+                        snap_end = self.job_dict(job, with_logs=False)
                         self._prune_locked()
                     self.bus.publish({"type": "job", "job": snap_end})
             finally:

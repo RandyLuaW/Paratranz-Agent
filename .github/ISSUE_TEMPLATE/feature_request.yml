@@ -1,0 +1,29 @@
+name: Feature Request / 功能建议
+description: 提出新功能、游戏引擎提取器支持或体验改进建议 / Suggest a feature or improvement
+title: "[Feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 场景与痛点 / Use Case & Problem
+      description: 你在什么汉化场景下遇到了什么不便？
+      placeholder: 例如：处理某引擎的游戏文本时，希望回写前支持……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 你希望它如何交互或工作？（若涉及新游戏格式，欢迎附上脱敏的 1-2 个样例片段）
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 确认 / Confirmation
+      options:
+        - label: 我已确认该需求不违背「凭据仅存本机 / 无假降级 / 危险动作显式确认」原则
+          required: false

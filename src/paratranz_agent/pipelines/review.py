@@ -590,6 +590,8 @@ class ReviewPipeline:
             stats.would_write = len(dispute_ids) + len(local_pass) + len(reset_ids)
             return stats
 
+        file_id_by_sid = {s.id: (s.file_id or 0) for s in targets}
+
         def _write(ids: list[int], stage: Stage, action: str, label: str) -> None:
             """写一批 stage，并按**平台报告改动的条数**累加 stats.written。
 
@@ -622,7 +624,9 @@ class ReviewPipeline:
                 stats.written += res.reported
                 for sid in part:
                     self.store.ledger_mark(
-                        self.name, str(sid), action, project=self.client.project_id
+                        self.name, str(sid), action,
+                        project=self.client.project_id,
+                        file_id=file_id_by_sid.get(sid, 0),
                     )
                 if res.reported > len(res):
                     # 条数对不上 id 明细时留痕：数字是真的，但具体改了哪些查不到

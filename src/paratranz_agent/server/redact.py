@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 # 常见密钥形态。注意顺序：先匹配更具体的。
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -67,7 +67,7 @@ def redact(text: str, secrets: Iterable[str] = ()) -> str:
     return out
 
 
-def make_redactor(secret_provider) -> "callable":
+def make_redactor(secret_provider) -> Callable[[str], str]:
     """返回一个可复用的脱敏函数；每次调用时取当前密钥，配置改了立刻生效。"""
 
     def _do(text: str) -> str:
@@ -78,3 +78,51 @@ def make_redactor(secret_provider) -> "callable":
         return redact(text, secrets)
 
     return _do
+
+
+# 错误/诊断字段集合：对结构化对象（Job.result / SSE event）只脱敏文本诊断键，
+# 绝不误伤游戏原文、译文或合法的 sha256/hash 字段。
+_REDACT_TEXT_KEYS = frozenset(
+    {
+        "error",
+        "errors",
+        "warning",
+        "warnings",
+        "msg",
+        "message",
+        "reason",
+        "detail",
+        "note",
+        "notes",
+        "llm_notes",
+        "tasks_error",
+        "terms_error",
+        "samples_error",
+    }
+)
+
+
+def redact_diagnostic(obj: Any, redactor: Callable[[str], str], *, _in_diag: bool = False) -> Any:
+    """递归脱敏诊断对象（`Job.result` / SSE 事件负载）中的错误与日志文本。"""
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        return redactor(obj) if _in_diag else obj
+    if isinstance(obj, list):
+        return [redact_diagnostic(x, redactor, _in_diag=_in_diag) for x in obj]
+    if isinstance(obj, tuple):
+        return [redact_diagnostic(x, redactor, _in_diag=_in_diag) for x in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_l = str(k).lower()
+            child_diag = _in_diag or (key_l in _REDACT_TEXT_KEYS)
+            # 已知含凭据的参数键（如 job.args 里用户手误塞入 api_key/token）也一并遮掉
+            if isinstance(v, str) and any(
+                tok in key_l for tok in ("token", "api_key", "apikey", "secret", "password")
+            ):
+                out[k] = redactor(v) if v else v
+            else:
+                out[k] = redact_diagnostic(v, redactor, _in_diag=child_diag)
+        return out
+    return obj

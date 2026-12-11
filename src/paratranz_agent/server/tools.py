@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -64,14 +65,15 @@ class AppContext:
         self.state_dir = state_dir
         self.mock = mock
         self.usage = UsageStore(state_dir / "usage.db")
+        # 唯一脱敏器：LogStore / JobRunner / EventBus / app 异常处理器全部共用，
+        # 覆盖 token / 旧 llm_key 与全部 providers[*].api_key，改配置立刻生效。
+        self.redact = make_redactor(
+            lambda: [self.settings.token, self.settings.llm_key]
+            + [p.api_key for p in self.settings.providers if p.api_key]
+        )
         self.logs = LogStore(
             state_dir / "logs",
-            redactor=make_redactor(
-                lambda: [self.settings.token, self.settings.llm_key]
-                # provider 的 api_key 也必须是「已知密钥」：SSE / /api/jobs / 异常处理器
-                # 都走这个 redactor，漏了它就会把源里的 Key 原文漏进日志与事件流
-                + [p.api_key for p in self.settings.providers if p.api_key]
-            ),
+            redactor=self.redact,
         )
         self.extensions = ExtensionStore(state_dir)
         self._lock = threading.Lock()
@@ -418,11 +420,16 @@ def tool_status(ctx: AppContext, *, job=None, runner=None, **_: Any) -> dict:
     _guard(ctx)
     info = ctx.client.get_project()
     files = ctx.client.list_files()
+    snapshot_at = time.time()
     total = sum(f.total for f in files)
     translated = sum(f.translated for f in files)
     checked = sum(f.checked for f in files)
     reviewed = sum(f.reviewed for f in files)
     disputed = sum(f.disputed for f in files)
+    hidden = sum(getattr(f, "hidden", 0) for f in files)
+    dirs = _dir_rollup(files)
+    # 与目录表同源：FileItem.pending 已扣掉 hidden，保证 概览「待翻译」=== Σ目录待翻译
+    pending = sum(d["pending"] for d in dirs)
 
     tasks: list = []
     tasks_error = ""
@@ -440,6 +447,7 @@ def tool_status(ctx: AppContext, *, job=None, runner=None, **_: Any) -> dict:
         terms_error = f"{type(exc).__name__}: {exc}"
 
     return {
+        "snapshot_at": snapshot_at,
         "project": {
             "id": info.id,
             "name": info.name,
@@ -455,10 +463,12 @@ def tool_status(ctx: AppContext, *, job=None, runner=None, **_: Any) -> dict:
             "checked": checked,
             "reviewed": reviewed,
             "disputed": disputed,
+            "hidden": hidden,
+            "pending": pending,
             "words": sum(f.words for f in files),
             "percent": round(translated / total * 100, 1) if total else 0.0,
         },
-        "dirs": _dir_rollup(files),
+        "dirs": dirs,
         "tasks": [
             {
                 "id": t.id,
@@ -563,7 +573,7 @@ def _pipeline(ctx: AppContext, kind: str, *, job=None, runner=None):
     if isinstance(notes, list) and not concurrent_busy:
         notes.clear()
     kwargs: dict[str, Any] = {"system_prompt": ctx.settings.prompt_for(kind)}
-    if cls in (ReviewPipeline, TranslatePipeline, BlockedReviewPipeline, GlossaryPipeline) and job is not None and runner is not None:
+    if cls in (ReviewPipeline, TranslatePipeline, BlockedReviewPipeline, GlossaryPipeline, StyleGuidePipeline) and job is not None and runner is not None:
         kwargs["log"] = lambda msg: runner.log(job, msg)
     if cls in (TranslatePipeline, BlockedReviewPipeline) and job is not None and runner is not None:
         kwargs["cancel_check"] = lambda: runner.is_cancelled(job.id)
@@ -865,7 +875,8 @@ def tool_glossary(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
     raw_inc = kw.get("include_mt")
     include_mt: bool | None = None if raw_inc is None else as_bool(raw_inc, name="include_mt")
     pipe = _pipeline(ctx, "glossary", job=job, runner=runner)
-    cands = pipe.build(include_mt=include_mt)
+    on_items = (lambda rows: runner.item(job, rows)) if (job and runner) else None
+    cands = pipe.build(include_mt=include_mt, on_items=on_items)
     auto_mt = False
     # 项目尚无已检查/已审核词条（stage=3/5），但已有已翻译词条（stage=1）时：
     # 用户未显式禁用 include_mt → 自动退到 stage=1 抽取，避免"已译 1000+ 条却抽 0 条术语"的假失效。
@@ -879,7 +890,7 @@ def tool_glossary(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
         msg = "项目尚无已检查/已审核词条（stage=3/5），自动改从已翻译词条（stage=1）抽取候选术语"
         if job and runner:
             runner.log(job, msg, level="warn")
-        cands = pipe.build(include_mt=True)
+        cands = pipe.build(include_mt=True, on_items=on_items)
         pipe.warnings.append(msg)
 
     if job and runner:
@@ -909,6 +920,7 @@ def tool_glossary(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
         dry_run=dry,
         overwrite=as_bool(kw.get("overwrite"), name="overwrite"),
         include_mt=True if (include_mt or auto_mt) else include_mt,
+        on_items=on_items,
     )
     if job and runner and dry:
         runner.log(job, "演练模式：未写入术语表")
@@ -919,9 +931,12 @@ def tool_styleguide(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dic
     _preflight(ctx, job, runner)
     dry = _dry_of(ctx, kw)
     pipe = _pipeline(ctx, "styleguide", job=job, runner=runner)
-    md = pipe.build(with_llm=as_bool(kw.get("with_llm") if kw.get("with_llm") is not None else True,
-                                    name="with_llm"))
-    res = pipe.publish(md, dry_run=dry)
+    on_items = (lambda rows: runner.item(job, rows)) if (job and runner) else None
+    md = pipe.build(
+        with_llm=as_bool(kw.get("with_llm") if kw.get("with_llm") is not None else True, name="with_llm"),
+        on_items=on_items,
+    )
+    res = pipe.publish(md, dry_run=dry, on_items=on_items)
     if job and runner and dry:
         runner.log(job, "演练模式：未发布公告")
     return {**res, "markdown": md}

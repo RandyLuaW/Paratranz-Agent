@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_job ON usage(job_id);
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
+CREATE INDEX IF NOT EXISTS idx_usage_day_model ON usage(day, model);
 
 CREATE TABLE IF NOT EXISTS budget_event (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,14 +240,23 @@ class UsageStore:
         }
 
     # ------------------------------------------------------------------ 查询
-    # where 子句全部来自这张白名单，绝不接受外部输入拼接
+    # where 子句全部来自这张白名单，绝不接受外部输入拼接；
+    # month 用 `day >= ? AND day < ?` 范围查询以命中 idx_usage_day（`substr(day,1,7)=?` 会退化成全表扫）。
     _SUM_WHERE = {
         "job": "job_id=?",
         "today": "day=?",
-        "month": "substr(day,1,7)=?",
+        "month": "day>=? AND day<?",
         "model_today": "day=? AND model=?",
         "total": "1=1",
     }
+
+    @staticmethod
+    def _month_bounds(day: str) -> tuple[str, str]:
+        """`YYYY-MM-DD` → (本月第一天, 下月第一天)，供 `day>=? AND day<?` 走索引。"""
+        year, mon = int(day[:4]), int(day[5:7])
+        start = f"{year:04d}-{mon:02d}-01"
+        end = f"{year + 1:04d}-01-01" if mon == 12 else f"{year:04d}-{mon + 1:02d}-01"
+        return start, end
 
     def _sum(self, where: str, params: Iterable[Any] = ()) -> dict[str, Any]:
         with self._lock:
@@ -265,19 +275,19 @@ class UsageStore:
     def spent(self, scope: str, *, job_id: str = "", model: str = "") -> dict[str, Any]:
         """按维度取已花费。scope 只接受白名单值，未知值退化为全量。"""
         today = time.strftime("%Y-%m-%d")
-        month = today[:7]
+        m_start, m_end = self._month_bounds(today)
         where = self._SUM_WHERE.get(scope, self._SUM_WHERE["total"])
         params: tuple[Any, ...] = {
             "job": (job_id,),
             "today": (today,),
-            "month": (month,),
+            "month": (m_start, m_end),
             "model_today": (today, model),
         }.get(scope, ())
         return self._sum(where, params)
 
     def summary(self, *, days: int = 7) -> dict[str, Any]:
         today = time.strftime("%Y-%m-%d")
-        month = today[:7]
+        m_start, m_end = self._month_bounds(today)
         with self._lock:
             rows = self.db.execute(
                 "SELECT day, COUNT(*) calls, SUM(prompt_tokens+completion_tokens) tokens,"
@@ -299,7 +309,7 @@ class UsageStore:
             ).fetchall()
         return {
             "today": self._sum("day=?", (today,)),
-            "month": self._sum("substr(day,1,7)=?", (month,)),
+            "month": self._sum("day>=? AND day<?", (m_start, m_end)),
             "total": self._sum("1=1"),
             "daily": [
                 {"day": r["day"], "calls": r["calls"], "tokens": r["tokens"] or 0,
@@ -349,6 +359,76 @@ class UsageStore:
             self.db.commit()
 
     # ------------------------------------------------------------------ 预算
+    def _budget_snapshot(
+        self,
+        *,
+        need_job: bool,
+        need_today: bool,
+        need_model: bool,
+        need_month: bool,
+        job_id: str,
+        model: str,
+    ) -> dict[str, dict[str, Any]]:
+        """把启用的预算维度合并为最少次数的索引查询（避免每批 4 次 SQL + 月维度全表扫）。"""
+        empty = {"tokens": 0, "cost_usd": 0.0}
+        out: dict[str, dict[str, Any]] = {
+            "job": dict(empty),
+            "today": dict(empty),
+            "model_today": dict(empty),
+            "month": dict(empty),
+        }
+        today = time.strftime("%Y-%m-%d")
+        m_start, m_end = self._month_bounds(today)
+
+        with self._lock:
+            if need_month:
+                # 扫本月索引区间，一次聚合算出 month + today + model_today（三合一）
+                row = self.db.execute(
+                    "SELECT"
+                    " COALESCE(SUM(prompt_tokens + completion_tokens), 0) m_tok,"
+                    " COALESCE(SUM(cost_usd), 0) m_usd,"
+                    " COALESCE(SUM(CASE WHEN day=? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) d_tok,"
+                    " COALESCE(SUM(CASE WHEN day=? THEN cost_usd ELSE 0 END), 0) d_usd,"
+                    " COALESCE(SUM(CASE WHEN day=? AND model=? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) dm_tok,"
+                    " COALESCE(SUM(CASE WHEN day=? AND model=? THEN cost_usd ELSE 0 END), 0) dm_usd"
+                    " FROM usage WHERE day>=? AND day<?",
+                    (today, today, today, model, today, model, m_start, m_end),
+                ).fetchone()
+                out["month"] = {"tokens": int(row["m_tok"]), "cost_usd": round(float(row["m_usd"]), 6)}
+                out["today"] = {"tokens": int(row["d_tok"]), "cost_usd": round(float(row["d_usd"]), 6)}
+                out["model_today"] = {"tokens": int(row["dm_tok"]), "cost_usd": round(float(row["dm_usd"]), 6)}
+            elif need_today:
+                # 仅需当日：扫 idx_usage_day，顺带算出 model_today
+                row = self.db.execute(
+                    "SELECT"
+                    " COALESCE(SUM(prompt_tokens + completion_tokens), 0) d_tok,"
+                    " COALESCE(SUM(cost_usd), 0) d_usd,"
+                    " COALESCE(SUM(CASE WHEN model=? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) dm_tok,"
+                    " COALESCE(SUM(CASE WHEN model=? THEN cost_usd ELSE 0 END), 0) dm_usd"
+                    " FROM usage WHERE day=?",
+                    (model, model, today),
+                ).fetchone()
+                out["today"] = {"tokens": int(row["d_tok"]), "cost_usd": round(float(row["d_usd"]), 6)}
+                out["model_today"] = {"tokens": int(row["dm_tok"]), "cost_usd": round(float(row["dm_usd"]), 6)}
+            elif need_model:
+                # 仅需单模型当日：直走复合索引 idx_usage_day_model
+                row = self.db.execute(
+                    "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) tok,"
+                    " COALESCE(SUM(cost_usd), 0) usd FROM usage WHERE day=? AND model=?",
+                    (today, model),
+                ).fetchone()
+                out["model_today"] = {"tokens": int(row["tok"]), "cost_usd": round(float(row["usd"]), 6)}
+
+            if need_job:
+                # 直走 idx_usage_job
+                row = self.db.execute(
+                    "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) tok,"
+                    " COALESCE(SUM(cost_usd), 0) usd FROM usage WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                out["job"] = {"tokens": int(row["tok"]), "cost_usd": round(float(row["usd"]), 6)}
+        return out
+
     def check_budget(
         self, cfg: BudgetConfig, *, job_id: str = "", model: str = ""
     ) -> dict[str, Any]:
@@ -357,16 +437,34 @@ class UsageStore:
         action: ok | warn | stop | downgrade
         多个维度同时超限时取**最严重**的（stop > downgrade > warn）。
         """
+        def _active(rule: BudgetRule) -> bool:
+            return bool(rule.enabled and (rule.max_usd > 0 or rule.max_tokens > 0))
+
+        need_job = _active(cfg.per_job)
+        need_today = _active(cfg.daily)
+        need_model = _active(cfg.per_model)
+        need_month = _active(cfg.monthly)
+        worst = {"action": "ok", "scope": "", "reason": "", "spent_usd": 0.0, "limit_usd": 0.0}
+        if not (need_job or need_today or need_model or need_month):
+            return worst
+
+        snap = self._budget_snapshot(
+            need_job=need_job,
+            need_today=need_today,
+            need_model=need_model,
+            need_month=need_month,
+            job_id=job_id,
+            model=model,
+        )
         checks: list[tuple[BudgetRule, str, dict[str, Any]]] = [
-            (cfg.per_job, "job", self.spent("job", job_id=job_id)),
-            (cfg.daily, "today", self.spent("today")),
-            (cfg.per_model, "model_today", self.spent("model_today", model=model)),
-            (cfg.monthly, "month", self.spent("month")),
+            (cfg.per_job, "job", snap["job"]),
+            (cfg.daily, "today", snap["today"]),
+            (cfg.per_model, "model_today", snap["model_today"]),
+            (cfg.monthly, "month", snap["month"]),
         ]
         severity = {"ok": 0, "warn": 1, "downgrade": 2, "stop": 3}
-        worst = {"action": "ok", "scope": "", "reason": "", "spent_usd": 0.0, "limit_usd": 0.0}
         for rule, scope, spent in checks:
-            if not rule.enabled:
+            if not _active(rule):
                 continue
             over_usd = rule.max_usd > 0 and spent["cost_usd"] >= rule.max_usd
             over_tok = rule.max_tokens > 0 and spent["tokens"] >= rule.max_tokens

@@ -13,7 +13,7 @@ from __future__ import annotations
 import datetime as _dt
 import re
 from collections import Counter
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from ..config import AgentConfig
 from ..llm import BaseLLM, LLMError, LLMNotConfigured, build_messages, extract_json
@@ -42,13 +42,40 @@ class StyleGuidePipeline:
         store: "Store",
         llm: BaseLLM,
         system_prompt: str | None = None,
+        log: Callable[[str], None] | None = None,
     ):
         self.client = client
         self.cfg = cfg
         self.store = store
         self.llm = llm
+        self.log = log
         # 自定义提示词；空串表示用模块内置默认值
         self.system_prompt = (system_prompt or "").strip() or STYLE_SYSTEM
+
+    def _emit_step(
+        self,
+        on_items: Callable[[list[dict]], None] | None,
+        step_id: str,
+        label: str,
+        status: str,
+        *,
+        detail: str = "",
+        reason: str = "",
+    ) -> None:
+        if on_items is None:
+            return
+        on_items(
+            [
+                {
+                    "id": f"styleguide:{step_id}",
+                    "kind": "step",
+                    "original": label,
+                    "translation": detail,
+                    "status": status,
+                    "reason": reason,
+                }
+            ]
+        )
 
     # ------------------------------------------------------------------ 数据
     # 点后必须是 1-5 位 ASCII 字母数字才算扩展名，否则记 unknown。
@@ -131,7 +158,13 @@ class StyleGuidePipeline:
         )
 
     # ------------------------------------------------------------------ 生成
-    def build(self, *, with_llm: bool = True) -> str:
+    def build(
+        self,
+        *,
+        with_llm: bool = True,
+        on_items: Callable[[list[dict]], None] | None = None,
+    ) -> str:
+        self._emit_step(on_items, "files", "统计项目文件与进度", "running")
         files, kinds = self._file_stats()
         total = sum(f.total for f in files)
         translated = sum(f.translated for f in files)
@@ -139,7 +172,14 @@ class StyleGuidePipeline:
         reviewed = sum(f.reviewed for f in files)
         words = sum(f.words for f in files)
         pct = (translated / total * 100) if total else 0.0
+        self._emit_step(
+            on_items, "files", "统计项目文件与进度", "ok",
+            detail=f"{len(files)} 个文件 · {translated}/{total} 条已译（{pct:.1f}%）",
+        )
+        if self.log is not None:
+            self.log(f"规范统计：{len(files)} 个文件，{translated}/{total} 条已译（{pct:.1f}%）")
 
+        self._emit_step(on_items, "samples", "抽样已审核译文样例", "running")
         samples: list[tuple[str, str]] = []
         self._samples_error = ""
         try:
@@ -153,15 +193,32 @@ class StyleGuidePipeline:
             # 但要留下痕迹：否则「没有已审核译文」和「读失败了」都会表现成
             # 风格章节里空空的样例，事后没法区分。
             self._samples_error = f"{type(exc).__name__}: {exc}"
+        self._emit_step(
+            on_items, "samples", "抽样已审核译文样例",
+            "ok" if not self._samples_error else "skip",
+            detail=f"取到 {len(samples)} 条样例" if not self._samples_error else "",
+            reason=self._samples_error,
+        )
 
         # 关掉模型就真的不碰模型（见 _style_default 的说明）
-        style_section = (
-            self._style_section(kinds, samples) if with_llm else self._style_default()
-        )
+        if with_llm:
+            self._emit_step(on_items, "llm", "生成语言风格与语气章节", "running")
+            style_section = self._style_section(kinds, samples)
+            self._emit_step(
+                on_items, "llm", "生成语言风格与语气章节", "ok",
+                detail=f"{len(style_section)} 字",
+            )
+        else:
+            style_section = self._style_default()
+            self._emit_step(
+                on_items, "llm", "生成语言风格与语气章节", "ok",
+                detail="已使用内置风格模板（with_llm=false）",
+            )
+
+        self._emit_step(on_items, "assemble", "拼装规范正文与术语表", "running")
         today = _dt.date.today().isoformat()
         kind_line = "、".join(f"`{k}` × {v}" for k, v in kinds.most_common(8)) or "—"
-
-        return f"""# {self._project_name()} 汉化规范
+        md = f"""# {self._project_name()} 汉化规范
 
 > 版本：{today} · 由 paratranz-agent 依据项目当前状态自动生成
 > 项目进度：{translated}/{total} 条已翻译（{pct:.1f}%），已检查 {checked}，已审核 {reviewed}，总词数约 {words}
@@ -234,6 +291,10 @@ class StyleGuidePipeline:
 - 无法确定的原文含义 → 置「有疑问(2)」并在评论写明候选译法，不要留空；
 - 规范本身需要修订 → 在本公告下评论，下一版由 Agent 重新生成。
 """
+        self._emit_step(
+            on_items, "assemble", "拼装规范正文与术语表", "ok", detail=f"共 {len(md)} 字"
+        )
+        return md
 
     def _project_name(self, *, strict: bool = False) -> str:
         """项目名：配置里没有就用平台真实名字，再退化成「本项目」。
@@ -266,9 +327,17 @@ class StyleGuidePipeline:
         return self._cached_project_name or "本项目"
 
     # ------------------------------------------------------------------ 发布
-    # 旧版本把日期写进标题（`... 汉化规范 v2024-05-01`），一天一个新标题 →
-    # 每天新建一条公告。这里用固定标题，日期只留在正文（`> 版本：{today}`）。
-    _TITLE_VERSION_SUFFIX = re.compile(r"\s*v\d{4}-\d{2}-\d{2}\s*$")
+    # 旧版本把日期写进标题（`... 汉化规范 v2024-05-01` / `v2024-5-1` / `（自动生成）`），
+    # 人工微调大小写或全角空格也会导致标题对不上 → 重复新建公告。
+    # 统一在 `_title_identity` 做空白/大小写归一并循环剥除尾部版本号与自动标记。
+    _TITLE_VERSION_SUFFIX = re.compile(
+        r"(?:"
+        r"(?:\s*[-–—·]?\s*)?[vV]\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+        r"|(?:\s*[-–—·]?\s*)?(?:\(|（|\[|【)\s*(?:自动生成|自动|auto(?:-generated)?)\s*(?:\)|）|\]|】)"
+        r")\s*$",
+        re.IGNORECASE,
+    )
+    _WS_RE = re.compile(r"[\s\u3000\u00a0]+")
 
     def _style_title(self) -> str:
         """固定标题：不含日期，才能「已存在则更新」而不是每天新建。"""
@@ -276,13 +345,23 @@ class StyleGuidePipeline:
 
     @classmethod
     def _title_identity(cls, title: str) -> str:
-        """标题归一：剥掉历史遗留的 `vYYYY-MM-DD` 尾巴，用于识别旧公告。"""
-        return cls._TITLE_VERSION_SUFFIX.sub("", title).strip()
+        """标题归一：统一全角/多空白、不区分大小写，并剥掉尾部日期与「自动生成」后缀。"""
+        s = cls._WS_RE.sub(" ", (title or "").strip())
+        while True:
+            nxt = cls._TITLE_VERSION_SUFFIX.sub("", s).strip()
+            if nxt == s:
+                break
+            s = nxt
+        return cls._WS_RE.sub(" ", s).casefold()
 
     # 自动生成段落的围栏。有了它，「更新公告」才能只替换机器写的部分，
     # 把人工在公告里补的说明原样留下（以前是整篇覆盖，人工编辑一发布就没了）。
     _AUTO_BEGIN = "<!-- ptz:auto:begin（本段由 Paratranz Agent 自动生成，手改会被下次发布覆盖） -->"
     _AUTO_END = "<!-- ptz:auto:end -->"
+    # 兼容历史/手改围栏（允许注释里说明文字有微调）
+    _AUTO_BEGIN_RE = re.compile(r"<!--\s*ptz:auto:begin\b[^>]*-->")
+    _AUTO_END_RE = re.compile(r"<!--\s*ptz:auto:end\s*-->")
+    _AUTO_BLOCK_RE = re.compile(r"<!--\s*ptz:auto:begin\b[^>]*-->.*?<!--\s*ptz:auto:end\s*-->", re.DOTALL)
 
     @classmethod
     def _wrap_auto(cls, md: str) -> str:
@@ -292,10 +371,13 @@ class StyleGuidePipeline:
     def _merge_content(cls, old: str, md: str, *, replace_all: bool = False) -> tuple[str, str]:
         """把新生成的正文合进已有公告。返回 (合并后正文, 处理说明)。
 
-        四种情况：
-        - `replace_all`（旧版带日期标题，说明这条**本来就是自动发的**）：整篇替换，
+        五种情况：
+        - `replace_all`（旧版带日期/自动后缀标题，说明这条**本来就是自动发的**）：整篇替换，
           否则每次发版都会把旧生成的正文越堆越长；
-        - 已有正文带围栏：只替换围栏内那段，围栏外（人工补充）原样保留；
+        - 已有正文带单个或多个成对围栏：在首块位置替换为新自动段，其余重复自动块一并清理
+          （防止手工复制或历史异常导致多块围栏越积越多），围栏外人工正文原样保留；
+        - 已有正文只有残缺围栏（仅 begin 无 end，或仅 end 无 begin）：
+          清理孤立标记并在合适位置修复成完整围栏，绝不因找不到配对而把新块反复追加到底部；
         - 已有正文没有围栏但有内容：那是人工写的 —— **默认不覆盖**，追加到末尾；
         - 已有正文为空：直接用新的。
         """
@@ -304,12 +386,43 @@ class StyleGuidePipeline:
             return cls._wrap_auto(md), "empty"
         if replace_all:
             return cls._wrap_auto(md), "replaced_legacy"
-        start = old.find(cls._AUTO_BEGIN)
-        end = old.find(cls._AUTO_END)
-        if start != -1 and end > start:
-            merged = old[:start] + cls._wrap_auto(md) + old[end + len(cls._AUTO_END) :]
-            return merged, "replaced_block"
-        return f"{old.rstrip()}\n\n{cls._wrap_auto(md)}", "appended"
+
+        wrapped = cls._wrap_auto(md)
+        blocks = list(cls._AUTO_BLOCK_RE.finditer(old))
+        if blocks:
+            # 替换第一块，移除后续重复块，同时清理块外残留的孤立 begin/end 标记
+            pieces: list[str] = []
+            cursor = 0
+            for idx, m in enumerate(blocks):
+                outside = old[cursor : m.start()]
+                outside = cls._AUTO_BEGIN_RE.sub("", outside)
+                outside = cls._AUTO_END_RE.sub("", outside)
+                pieces.append(outside)
+                if idx == 0:
+                    pieces.append(wrapped)
+                cursor = m.end()
+            tail = old[cursor:]
+            tail = cls._AUTO_BEGIN_RE.sub("", tail)
+            tail = cls._AUTO_END_RE.sub("", tail)
+            pieces.append(tail)
+            merged = re.sub(r"\n{3,}", "\n\n", "".join(pieces)).strip()
+            how = "replaced_dedup" if len(blocks) > 1 else "replaced_block"
+            return merged, how
+
+        beg = cls._AUTO_BEGIN_RE.search(old)
+        end = cls._AUTO_END_RE.search(old)
+        if beg or end:
+            # 不成对围栏：若有 begin，认为 begin 之后都是未闭合的旧自动段，保留 begin 之前人工内容；
+            # 若仅有孤立 end，去掉孤立标记并把自动段追加到末尾（保住人工内容）。
+            if beg is not None:
+                before = cls._AUTO_END_RE.sub("", old[: beg.start()]).rstrip()
+                merged = f"{before}\n\n{wrapped}" if before else wrapped
+            else:
+                cleaned = cls._AUTO_END_RE.sub("", old).rstrip()
+                merged = f"{cleaned}\n\n{wrapped}" if cleaned else wrapped
+            return merged, "repaired_fence"
+
+        return f"{old.rstrip()}\n\n{wrapped}", "appended"
 
     def publish(
         self,
@@ -317,8 +430,9 @@ class StyleGuidePipeline:
         *,
         dry_run: bool = False,
         with_llm: bool = True,
+        on_items: Callable[[list[dict]], None] | None = None,
     ) -> dict:
-        md = markdown or self.build(with_llm=with_llm)
+        md = markdown or self.build(with_llm=with_llm, on_items=on_items)
         cfg = self.cfg.styleguide
         title = self._style_title()
         identity = self._title_identity(title)
@@ -329,6 +443,7 @@ class StyleGuidePipeline:
         #
         # 列取失败**必须报错**：把「列不出来」当成「没有」就会重复发一条同名
         # 公告。公告是给全组人看的，重复比失败难收拾得多（审计报告5 3.1 的根因）。
+        self._emit_step(on_items, "publish", f"检查并发布公告「{title}」", "running")
         existing = None
         try:
             for ann in self.client.iter_announcements(page_size=50):
@@ -336,6 +451,10 @@ class StyleGuidePipeline:
                     existing = ann
                     break
         except Exception as exc:  # noqa: BLE001 - 转成明确的失败信息
+            self._emit_step(
+                on_items, "publish", f"检查并发布公告「{title}」", "failed",
+                reason=f"{type(exc).__name__}: {exc}",
+            )
             raise RuntimeError(
                 "无法列出项目现有公告（"
                 + f"{type(exc).__name__}: {exc}"
@@ -347,12 +466,16 @@ class StyleGuidePipeline:
         merged, how = self._wrap_auto(md), "empty"
         if existing is not None:
             old_content = getattr(existing, "content", "") or ""
-            # 标题自带 ` vYYYY-MM-DD` 尾巴 = 旧版自动发布器发的，整篇替换；
-            # 标题已经与固定标题一致又没围栏，才可能有人工内容，只追加不覆盖。
-            legacy_auto = existing.title.strip() != identity
+            # 标题自带日期或「自动生成」后缀 = 旧版自动发布器发的，整篇替换；
+            # 标题本身已与固定标题一致（仅大小写/空白微调）又没围栏，才可能有人工内容，只追加不覆盖。
+            legacy_auto = bool(self._TITLE_VERSION_SUFFIX.search((existing.title or "").strip()))
             merged, how = self._merge_content(old_content, md, replace_all=legacy_auto)
 
         if dry_run:
+            self._emit_step(
+                on_items, "publish", f"检查并发布公告「{title}」", "ok",
+                detail=f"演练：将{'更新' if existing else '新建'}（{how}，{len(merged)} 字）",
+            )
             return {"title": title, "action": "update" if existing else "create", "dry_run": True,
                     "length": len(merged), "merge": how,
                     "samples_error": getattr(self, "_samples_error", "")}
@@ -379,10 +502,16 @@ class StyleGuidePipeline:
             )
             action, ann_id = "create", ann.id
         self.store.ledger_commit()
+        self._emit_step(
+            on_items, "publish", f"检查并发布公告「{title}」", "written",
+            detail=f"{'已更新' if action == 'update' else '已新建'} #{ann_id}（{how}）",
+        )
+        if self.log is not None:
+            self.log(f"规范公告已{'更新' if action == 'update' else '新建'} #{ann_id}（{how}，{len(merged)} 字）")
         return {
             "title": title, "action": action, "id": ann_id, "dry_run": False,
             "length": len(merged),
-            # merge 说明本次怎么处理了旧正文：empty / replaced_block / appended
+            # merge 说明本次怎么处理了旧正文：empty / replaced_block / replaced_dedup / repaired_fence / appended
             "merge": how,
             # 非空表示「风格样例没取到」，规范正文里那一段会是空的
             "samples_error": getattr(self, "_samples_error", ""),

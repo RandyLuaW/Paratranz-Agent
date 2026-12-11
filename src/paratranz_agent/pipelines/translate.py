@@ -673,8 +673,10 @@ class TranslatePipeline:
                 origin="mt",
             )
             for i in ids:
+                fid = (by_id[i].file_id or 0) if i in by_id else 0
                 self.store.ledger_mark(
-                    self.name, str(i), "write", "mt", project=self.client.project_id
+                    self.name, str(i), "write", "mt",
+                    project=self.client.project_id, file_id=fid,
                 )
             self.store.ledger_commit()
             try:
@@ -790,9 +792,10 @@ class TranslatePipeline:
                 if not confirmed and done.reported >= len(part):
                     confirmed = [int(w["id"]) for w in part]
                 for i in confirmed:
+                    fid = (by_id[i].file_id or 0) if i in by_id else 0
                     self.store.ledger_mark(
                         self.name, str(i), "dispute", "blocked_dispute",
-                        replace=True, project=self.client.project_id,
+                        replace=True, project=self.client.project_id, file_id=fid,
                     )
                 self.store.ledger_commit()
                 disputed_now += len(confirmed)

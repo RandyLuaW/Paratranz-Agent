@@ -30,7 +30,9 @@ const state = {
      所以只有阶段/文件两个服务端条件 + 本地过滤，不假装能全库搜。
      `loadedKey` 记录"当前这批数据是哪个查询条件拉回来的"——用它判断要不要发请求，
      而不是拿 `items.length===0` 当"没加载过"：后者在"查无结果"时会无限重拉（自激）。 */
-  str: { file: '', stage: '0', page: 1, size: 50, q: '', items: [], total: 0, pages: 0,
+  str: { file: '', stage: '0', page: 1, size: 50, q: '', serverQ: '',
+         scanned: 0, truncated: false, searchMode: '',
+         items: [], total: 0, pages: 0,
          sel: null, detail: null, loading: false, loadedKey: '',
          // 非空 = 任务下钻模式：items 来自 /api/jobs/{id}/strings 或 /api/ledger/strings，
          // 不再按页向服务端取数（筛查只看这 N 条）
@@ -442,8 +444,14 @@ function renderOverview(main) {
   }
 
   const g = p.progress;
-  const pending = Math.max(0, g.total - g.translated);
-  const dirs = state.dirs || [];
+  // 与目录表使用同一份 /api/project 快照（FileItem.pending 已扣除 hidden），杜绝跨时间戳口径打架
+  const dirs = Array.isArray(p.dirs) ? p.dirs : (state.dirs || []);
+  const pending = g.pending != null
+    ? Number(g.pending)
+    : Math.max(0, Number(g.total || 0) - Number(g.translated || 0) - Number(g.hidden || 0));
+  const dirPendingSum = dirs.reduce((acc, d) => acc + Number(d.pending || 0), 0);
+  const snapTs = p.snapshot_at ? Number(p.snapshot_at) : (state.projectAt ? state.projectAt / 1000 : 0);
+  const pendingMismatch = dirs.length > 0 && dirPendingSum !== pending;
   // 任务口径：平台把任务长期挂在 status=0（未结项），其中可能已经没有任何待翻译。
   // 只报"进行中"会让用户以为有这么多任务正在被处理（实测 8 个里 1 个是 0 条待翻译）。
   const ts = p.task_summary || { open: (p.tasks || []).filter((t) => t.status === 0).length,
@@ -464,7 +472,8 @@ function renderOverview(main) {
        · ${p.tasks_error
           ? '<b style="color:var(--err)" title="' + esc(p.tasks_error) + '">平台任务读取失败</b>'
           : `平台任务 ${esc(taskText)}`}${
-          state.projectAt ? ` · 数据更新于 ${fmtTime(state.projectAt / 1000)}` : ''}`,
+          snapTs ? ` · 数据更新于 ${fmtTime(snapTs)}` : ''}${
+          pendingMismatch ? ` · <b style="color:var(--warn)">目录汇总待翻译（${dirPendingSum}）与总览（${pending}）存在差异，请点刷新</b>` : ''}`,
       '<button class="btn" id="refreshProj">刷新</button>'
     )}
 
@@ -787,9 +796,11 @@ async function hydrateLive(jobId) {
     if (state.live.size || !job || !Array.isArray(job.items)) return;
     state.liveJob = job.id;
     job.items.forEach((it) => {
-      const id = Number(it && it.id);
-      if (!Number.isFinite(id) || state.live.has(id)) return;
-      state.live.set(id, { ...it, id, ts: Number(it.ts) || 0 });
+      if (!it || it.id == null) return;
+      const isStr = !it.kind && Number.isFinite(Number(it.id));
+      const key = isStr ? Number(it.id) : String(it.id);
+      if (state.live.has(key)) return;
+      state.live.set(key, { ...it, id: key, _isStr: isStr, ts: Number(it.ts) || 0 });
     });
     paintLive();
   } catch { /* 拿不到就不显示，不挡其他功能 */ }
@@ -1177,28 +1188,32 @@ function livePanel() {
   const running = all.filter((x) => x.status === 'running').slice(-10);
   const rest = all.filter((x) => x.status !== 'running').slice(-10).reverse();
   const rows = running.concat(rest);
+  const hasNonStr = all.some((x) => x.kind || x._isStr === false);
   return `<div class="card tight" id="liveStrip">
     <div style="display:flex;gap:10px;align-items:center;padding:8px 10px;flex-wrap:wrap">
-      <b>AI 正在处理的词条</b>
+      <b>${hasNonStr ? 'AI 实时进度' : 'AI 正在处理的词条'}</b>
       <span class="muted" style="font-size:11.5px">${
-        ['running', 'ok', 'tm', 'blocked', 'failed', 'written', 'ended']
+        ['running', 'ok', 'tm', 'pass', 'dispute', 'blocked', 'skip', 'failed', 'written', 'ended']
           .filter((k) => cnt[k])
-          .map((k) => `${STR_LIVE_NAME[k]} ${cnt[k]}`).join(' · ') || '等待模型返回…'}</span>
+          .map((k) => `${STR_LIVE_NAME[k] || k} ${cnt[k]}`).join(' · ') || '等待模型返回…'}</span>
       <div class="spacer"></div>
       <span class="dim mono" style="font-size:11px">${esc(state.liveJob || '')}</span>
     </div>
     <table>
-      <thead><tr><th style="width:16%">状态</th><th>原文</th><th>模型产出 / 原因</th></tr></thead>
-      <tbody>${rows.map((r) => `<tr data-sid="${esc(r.id)}" style="cursor:pointer">
-        <td style="white-space:nowrap"><span class="tag ${r.status === 'failed' || r.status === 'blocked'
-          ? 'w' : (r.status === 'written' || r.status === 'ok' ? 'ok' : '')}"
+      <thead><tr><th style="width:16%">状态</th><th>${hasNonStr ? '项目 / 步骤' : '原文'}</th><th>产出 / 原因</th></tr></thead>
+      <tbody>${rows.map((r) => {
+        const clickable = !r.kind && r._isStr !== false && Number.isFinite(Number(r.id));
+        return `<tr${clickable ? ` data-sid="${esc(r.id)}" style="cursor:pointer"` : ''}>
+        <td style="white-space:nowrap"><span class="tag ${r.status === 'failed' || r.status === 'blocked' || r.status === 'dispute'
+          ? 'w' : (r.status === 'written' || r.status === 'ok' || r.status === 'pass' ? 'ok' : '')}"
           >${esc(STR_LIVE_NAME[r.status] || r.status)}${r.dry_run ? '（演练）' : ''}</span></td>
         <td style="font-size:12px"><span data-no-i18n>${esc(clip(r.original, 90))}</span></td>
         <td style="font-size:12px">${r.translation
           ? `<span data-no-i18n>${esc(clip(r.translation, 90))}</span>`
           : `<span class="dim">${esc(clip(r.reason || '—', 60))}</span>`}${
           r.translation && r.reason ? ` <span class="dim">（${esc(clip(r.reason, 40))}）</span>` : ''}</td>
-      </tr>`).join('')}</tbody>
+      </tr>`;
+      }).join('')}</tbody>
     </table>
   </div>`;
 }
@@ -1212,18 +1227,21 @@ function pushItems(jobId, items, ts) {
     state.live.clear();
     state.liveJob = jobId;
   }
+  const strRows = [];
   items.forEach((it) => {
-    const id = Number(it && it.id);
-    if (!Number.isFinite(id)) return;   // 畸形 id 不进 Map，避免 NaN 行与重复行
-    const prev = state.live.get(id) || {};
-    state.live.set(id, { ...prev, ...it, id, ts: ts || Date.now() / 1000 });
+    if (!it || it.id == null) return;
+    const isStr = !it.kind && Number.isFinite(Number(it.id));
+    const key = isStr ? Number(it.id) : String(it.id);
+    const prev = state.live.get(key) || {};
+    state.live.set(key, { ...prev, ...it, id: key, _isStr: isStr, ts: ts || Date.now() / 1000 });
+    if (isStr) strRows.push(it);
   });
   // 面板只显示最近一段，超出的老条目清掉，避免长任务把内存与渲染拖垮
   if (state.live.size > 400) {
     const ordered = [...state.live.entries()].sort((a, b) => (a[1].ts || 0) - (b[1].ts || 0));
     ordered.slice(0, state.live.size - 400).forEach(([k]) => state.live.delete(k));
   }
-  applyLiveItems(items);   // 词条列表/文件视图就地刷新
+  if (strRows.length) applyLiveItems(strRows);   // 词条列表/文件视图就地刷新
   schedulePaintLive();
 }
 
@@ -1339,10 +1357,16 @@ async function renderStrings(main) {
     if (ep !== renderEpoch) return;
   }
   const files = state.files || [];
-  const q = s.q.trim().toLowerCase();
-  const shown = q
-    ? s.items.filter((r) => (r.original + '\u0000' + r.translation).toLowerCase().includes(q))
+  // 如果当前已是跨页搜索结果（s.serverQ === s.q.trim()），后端已按原文/译文/key/上下文过滤，不再二次过滤以免误杀 key/上下文命中
+  const localQ = s.serverQ && s.serverQ.toLowerCase() === s.q.trim().toLowerCase() ? '' : s.q.trim().toLowerCase();
+  const shown = localQ
+    ? s.items.filter((r) => (r.original + '\u0000' + r.translation).toLowerCase().includes(localQ))
     : s.items;
+  const searchNote = s.serverQ
+    ? (s.searchMode === 'file'
+        ? `整文件检索「${s.serverQ}」：扫描 ${s.scanned} 条，命中 ${s.total} 条`
+        : `跨页扫描「${s.serverQ}」：已扫 ${s.scanned} 条${s.truncated ? '（已达扫描上限，选定文件可整文件检索）' : ''}，命中 ${s.total} 条`)
+    : '';
 
   main.innerHTML = `
     ${pageHead('词条',
@@ -1362,7 +1386,7 @@ async function renderStrings(main) {
           ${['0', '1', '2', '3', '5', '9', ''].map((v) => `<option value="${v}"${
             s.stage === v ? ' selected' : ''}>${v === '' ? '全部阶段' : STR_STAGE_NAME[v]}</option>`).join('')}
         </select>
-        <select class="field" id="stFile" style="width:300px">
+        <select class="field" id="stFile" style="width:280px">
           <option value="">全部文件</option>
           ${files.map((f) => `<option value="${f.id}"${
             String(s.file) === String(f.id) ? ' selected' : ''}>${esc(f.name)}（待翻 ${f.pending}）</option>`).join('')}
@@ -1371,9 +1395,11 @@ async function renderStrings(main) {
           ${[25, 50, 100, 200].map((n) => `<option value="${n}"${
             s.size === n ? ' selected' : ''}>${n} 条/页</option>`).join('')}
         </select>
-        <input class="field" id="stQ" placeholder="在本页内过滤原文/译文" style="width:200px"
+        <input class="field" id="stQ" placeholder="过滤本页，回车跨页扫描" style="width:200px"
           value="${esc(s.q)}">
-        <span class="dim" id="stFilterInfo" style="font-size:11.5px"></span>
+        <button class="btn sm" id="stSearchBtn" title="后端扫描原文/译文/Key/上下文（选定文件时整文件检索，全项目最多扫 5000 条）">跨页搜索</button>
+        ${s.serverQ ? '<button class="btn sm" id="stClearSearch">清除</button>' : ''}
+        <span class="dim" id="stFilterInfo" style="font-size:11.5px">${esc(searchNote)}</span>
         <div class="spacer"></div>
         <button class="btn" id="stPrev"${s.page <= 1 ? ' disabled' : ''}>上一页</button>
         <button class="btn" id="stNext"${s.page >= (s.pages || 1) ? ' disabled' : ''}>下一页</button>
@@ -1401,14 +1427,18 @@ async function renderStrings(main) {
       </table>`
       : `<div class="empty">${
           s.loading ? '读取中…'
-          : (q ? '本页没有匹配的条目（平台不支持全库搜索，只能在这里过滤当前页）'
-               : '这个条件下没有词条。换阶段或文件再看')}</div>`}
+          : (s.serverQ ? '扫描范围内没有匹配的词条（可换关键词或指定具体文件后重搜）'
+             : (localQ ? '本页没有匹配条目，点「跨页搜索」或按回车扫描更多页'
+                  : '这个条件下没有词条。换阶段或文件再看'))}</div>`}
     </div>`;
 
   const exitJob = $('#stExitJob');
   if (exitJob) {
     exitJob.onclick = () => {
-      Object.assign(state.str, { jobId: '', items: [], loadedKey: '', page: 1, q: '', stage: '' });
+      Object.assign(state.str, {
+        jobId: '', items: [], loadedKey: '', page: 1, q: '', serverQ: '',
+        scanned: 0, truncated: false, searchMode: '', stage: '',
+      });
       closeDetail();
       render();
       loadStrings();
@@ -1435,7 +1465,24 @@ async function renderStrings(main) {
       s.q = qBox.value;
       filterStringsRows(s.q);
     };
-    if (s.q) filterStringsRows(s.q);
+    qBox.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        reload({ q: qBox.value, serverQ: qBox.value.trim(), page: 1 });
+      }
+    };
+    if (localQ) filterStringsRows(s.q);
+  }
+  const searchBtn = $('#stSearchBtn');
+  if (searchBtn) {
+    searchBtn.onclick = () => {
+      const val = qBox ? qBox.value : s.q;
+      reload({ q: val, serverQ: val.trim(), page: 1 });
+    };
+  }
+  const clearSearch = $('#stClearSearch');
+  if (clearSearch) {
+    clearSearch.onclick = () => reload({ q: '', serverQ: '', scanned: 0, truncated: false, searchMode: '', page: 1 });
   }
   $('#stPrev').onclick = () => reload({ page: Math.max(1, s.page - 1) });
   $('#stNext').onclick = () => reload({ page: s.page + 1 });
@@ -1716,7 +1763,7 @@ function bindDetail(main) {
 /* 当前查询条件的指纹：用于判断"手上这批数据是不是这个条件下的" */
 function strQueryKey() {
   const s = state.str;
-  return `${s.page}|${s.size}|${s.stage}|${s.file}`;
+  return `${s.page}|${s.size}|${s.stage}|${s.file}|${s.serverQ || ''}`;
 }
 
 async function loadStrings() {
@@ -1727,17 +1774,24 @@ async function loadStrings() {
     const params = new URLSearchParams({ page: String(s.page), page_size: String(s.size) });
     if (s.stage !== '') params.set('stage', s.stage);
     if (s.file) params.set('file', String(s.file));
+    if (s.serverQ) params.set('q', s.serverQ);
     const d = await api('GET', '/api/strings?' + params.toString());
     s.items = d.items || [];
     s.total = d.total || 0;
     s.pages = d.pages || 0;
     s.page = d.page || s.page;
+    s.scanned = Number(d.scanned || 0);
+    s.truncated = !!d.truncated;
+    s.searchMode = d.search_mode || '';
   } catch (e) {
     // 失败也要记 loadedKey：否则 renderStrings 会认为"没加载过"而立刻再拉一次，
     // 401/断网时就是无限请求 + 无限弹窗
     s.items = [];
     s.total = 0;
     s.pages = 0;
+    s.scanned = 0;
+    s.truncated = false;
+    s.searchMode = '';
     s.err = e.message;
     toast(e.message, true);
   } finally {
@@ -2134,7 +2188,7 @@ async function saveSettings() {
 function resetStringsState() {
   Object.assign(state.str, {
     page: 1, items: [], total: 0, pages: 0, sel: null, detail: null,
-    loading: false, loadedKey: '', q: '',
+    loading: false, loadedKey: '', q: '', serverQ: '', scanned: 0, truncated: false, searchMode: '',
   });
   Object.assign(state.fileView, {
     page: 1, items: [], total: 0, pages: 0, loadedKey: '', q: '', loading: false,
@@ -2177,6 +2231,9 @@ async function testSettings() {
     setConn(true, '已连接');
     // 只更新数据、不触发 render：重绘会把 #testResult 和用户未保存的表单一起清掉
     state.project = await api('GET', '/api/project');
+    if (state.project && Array.isArray(state.project.dirs)) state.dirs = state.project.dirs;
+    state.projectAt = state.project && state.project.snapshot_at
+      ? state.project.snapshot_at * 1000 : Date.now();
   } catch (e) {
     out.innerHTML = `<span style="color:var(--err)">✗ ${esc(e.message)}</span>`;
     setConn(false, '连接失败');
@@ -2207,7 +2264,11 @@ function scheduleProjectRefresh() {
 async function loadProject(rerender = false) {
   try {
     state.project = await api('GET', '/api/project');
-    state.projectAt = Date.now();
+    if (state.project && Array.isArray(state.project.dirs)) {
+      state.dirs = state.project.dirs;
+    }
+    state.projectAt = state.project && state.project.snapshot_at
+      ? state.project.snapshot_at * 1000 : Date.now();
     setConn(true, '已连接');
     // 项目名由 pageHead 渲染，顶栏只保留面包屑
     if (rerender || state.view === 'overview') render();

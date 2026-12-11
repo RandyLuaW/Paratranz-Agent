@@ -795,4 +795,14 @@ Object.assign(window.I18N.en, {
   "Agent 已修正": "Agent fixed",
   "Agent 留待人工": "Held for manual",
   "Agent 复核意见：": "Agent review note: ",
+  "AI 实时进度": "Live AI progress",
+  "项目 / 步骤": "Item / Step",
+  "产出 / 原因": "Output / Reason",
+  "过滤本页，回车跨页扫描": "Filter page, Enter to scan across pages",
+  "跨页搜索": "Cross-page search",
+  "清除": "Clear",
+  "扫描范围内没有匹配的词条（可换关键词或指定具体文件后重搜）":
+    "No matching strings in scanned range (try another keyword or select a file)",
+  "本页没有匹配条目，点「跨页搜索」或按回车扫描更多页":
+    "No matches on this page — click Cross-page search or press Enter to scan more pages",
 });

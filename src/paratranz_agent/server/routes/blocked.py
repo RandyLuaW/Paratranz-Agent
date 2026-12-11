@@ -113,6 +113,7 @@ def register(app: FastAPI, d: Deps) -> None:
             to_write.append(
                 {
                     "_row_id": int(r["id"]),
+                    "_file_id": int(r.get("file_id") or 0),
                     "id": int(r["string_id"]),
                     "original": orig,
                     "translation": tr,
@@ -176,6 +177,7 @@ def register(app: FastAPI, d: Deps) -> None:
                         "blocked_approve_force" if force_pass else "blocked_approve",
                         replace=True,
                         project=ctx.client.project_id,
+                        file_id=int(w.get("_file_id") or 0),
                     )
         except Exception:  # noqa: BLE001 - 记账失败不影响已落库结果
             pass

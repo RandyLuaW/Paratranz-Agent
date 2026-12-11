@@ -104,7 +104,12 @@
 <td><img src="docs/screenshots/models-dark.png" alt="模型"><br/><sub><b>模型</b>：源 → 模型 → 任务路由，三层结构</sub></td>
 </tr>
 <tr>
-<td colspan="2"><img src="docs/screenshots/prefs-light.png" alt="设置"><br/><sub><b>设置</b>（English · 浅色主题）：外观三态、界面语言与关于信息</sub></td>
+<td><img src="docs/screenshots/strings-dark.png" alt="词条工作台"><br/><sub><b>词条</b>：跨页/整文件检索、阶段筛选、批量操作与详情回读</sub></td>
+<td><img src="docs/screenshots/blocked-dark.png" alt="待复核工作台"><br/><sub><b>待复核</b>：被拦译文就地编辑、实时占位符校验与独立路由 Agent 复核</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/extensions-dark.png" alt="插件与技能"><br/><sub><b>插件与技能</b>：本机技能自动探测、零拷贝动态链接与批量管理</sub></td>
+<td><img src="docs/screenshots/prefs-light.png" alt="设置"><br/><sub><b>设置</b>（English · 浅色主题）：外观三态、界面语言与关于信息</sub></td>
 </tr>
 </table>
 
@@ -199,6 +204,7 @@ ptz watch                        # 常驻守护：有任务即执行，无任务
 | [WebUI 说明](WebUI说明.md) | 各页面使用方法、两个安全开关、API 一览 |
 | [English README](README.en.md) | 英文版说明 |
 | [CHANGELOG](CHANGELOG.md) | 各版本改动 |
+| [CONTRIBUTING](CONTRIBUTING.md) | 贡献指南、产品红线与 CI 同源本地验证四件套 |
 | [config/agent.example.yaml](config/agent.example.yaml) | 配置文件模板（亦可在界面中完成配置） |
 | `ptz --help` / 各子命令 `--help` | 命令行用法（写操作默认 dry-run，需 `--yes`） |
 
@@ -245,12 +251,12 @@ CI 在 ubuntu 与 windows 上分别执行 Python 3.11 / 3.13 两版。仓库另�
 
 本项目采用[自定义源码许可](LICENSE)（源码公开，非 OSI 认证的开源许可），完整条款以 `LICENSE` 中的英文正文为准。
 
-可自由使用、修改与免费分发；分发须署名原作者并附官方仓库链接；作为网络服务提供时禁止任何形式收费。
+可自由使用、修改与免费分发；分发须署名原作者并附官方仓库链接；作为网络服务提供时禁止任何形式收费，修改后对外提供网络服务须向使用者免费提供完整对应源码。
 
 具体地：
 
 - **允许**：以任何目的使用；研究与修改源代码；发布新的分叉与衍生作品；以源码或二进制形式**免费**分发。
-- **分发时必须**：标注原作者（RandyLuaW）；包含官方仓库原始链接 <https://github.com/RandyLuaW/Paratranz-Agent>；说明这是修改版（若确有修改）；保留 `LICENSE`、版权声明与 `NOTICE.txt`。
+- **分发与网络部署时必须**：标注原作者（RandyLuaW）；包含官方仓库原始链接 <https://github.com/RandyLuaW/Paratranz-Agent>；说明这是修改版（若确有修改）；保留 `LICENSE`、版权声明与 `NOTICE.txt`；若将修改版本作为网络服务对外提供，须以显著方式向网络交互使用者免费提供修改后的完整对应源码。
 - **禁止**：就本软件或其修改版本收费（含销售、付费分发）；将其作为网络服务对外提供时收取任何形式的费用（订阅、一次性付费、积分制、「付费后访问」等）；以不同条款再许可。
 - **保留**：上述未明确授予的一切权利由作者保留。
 - **商业授权**：如确需以本许可不允许的方式使用（例如就网络服务收费、或闭源集成），可向作者申请单独的书面授权；取得授权前，全部限制照常适用。许可另含贡献者的专利授权，以及违约后 30 日内的改正补救期。

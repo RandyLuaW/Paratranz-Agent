@@ -118,12 +118,14 @@ def test_license_keeps_key_clauses():
         "署名要求": "ATTRIBUTION",
         "官方仓库链接要求": "https://github.com/RandyLuaW/Paratranz-Agent",
         "禁止付费网络服务": "NO PAID NETWORK SERVICE",
+        "网络服务源码披露": "NETWORK SERVICE SOURCE DISCLOSURE",
+        "网络服务源码披露中文": "网络服务源码披露",
         "保留权利": "not expressly granted",
         "专利授权": "PATENT LICENSE",
         "违约补救期": "30 days after receiving written notice",
         "商业授权渠道": "COMMERCIAL AND ALTERNATIVE LICENSING",
         "中文对照存在": "商业与替代授权",
-        "版本号": "版本 1.1",
+        "版本号": "版本 1.2",
     }
     missing = [label for label, kw in musts.items() if kw not in text]
     assert not missing, f"LICENSE 缺少条款：{missing}"

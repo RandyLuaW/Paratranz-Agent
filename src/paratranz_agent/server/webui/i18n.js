@@ -119,12 +119,22 @@ const LANG_RULES = [
   [/^数据更新于 (.+)$/, 'Updated $1'],
   [/^已提交 (\d+) 条，平台确认 (\d+) 条$/, 'Submitted $1, platform confirmed $2'],
   // 实时面板的计数行：`处理中 3 · 已产出 40 · 已写入 40`
-  [/^((?:处理中|已产出|记忆命中|被拦|失败|已写入|未回结果) \d+(?: · (?:处理中|已产出|记忆命中|被拦|失败|已写入|未回结果) \d+)*)$/,
+  [/^((?:处理中|已产出|记忆命中|校对通过|打回|被拦|未判定|失败|已写入|未回结果) \d+(?: · (?:处理中|已产出|记忆命中|校对通过|打回|被拦|未判定|失败|已写入|未回结果) \d+)*)$/,
     (m) => m[1]
       .replace(/处理中/g, 'in flight').replace(/已产出/g, 'produced')
-      .replace(/记忆命中/g, 'TM hit').replace(/被拦/g, 'blocked')
-      .replace(/失败/g, 'failed').replace(/已写入/g, 'written')
-      .replace(/未回结果/g, 'no result')],
+      .replace(/记忆命中/g, 'TM hit').replace(/校对通过/g, 'passed')
+      .replace(/打回/g, 'disputed').replace(/被拦/g, 'blocked')
+      .replace(/未判定/g, 'skipped').replace(/失败/g, 'failed')
+      .replace(/已写入/g, 'written').replace(/未回结果/g, 'no result')],
+  // 词条跨页检索状态提示与概览一致性提示
+  [/^整文件检索「(.+)」：扫描 (\d+) 条，命中 (\d+) 条$/,
+    'Full-file search "$1": scanned $2, matched $3'],
+  [/^跨页扫描「(.+)」：已扫 (\d+) 条（已达扫描上限，选定文件可整文件检索），命中 (\d+) 条$/,
+    'Cross-page scan "$1": scanned $2 (limit reached; pick a file for full scan), matched $3'],
+  [/^跨页扫描「(.+)」：已扫 (\d+) 条，命中 (\d+) 条$/,
+    'Cross-page scan "$1": scanned $2, matched $3'],
+  [/^目录汇总待翻译（(\d+)）与总览（(\d+)）存在差异，请点刷新$/,
+    'Directory pending sum ($1) differs from overview ($2) — click Refresh'],
 ];
 
 /* 不参与翻译的容器：代码、脚本、输入框、以及显式标记的区域 */

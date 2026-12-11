@@ -1,0 +1,55 @@
+name: Bug Report / 缺陷反馈
+description: 反馈软件故障、界面数据与平台不符或意外报错 / Report a bug or discrepancy
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**不要粘贴真实的 ParaTranz Token 或模型 API Key**。
+        Please make sure **no real ParaTranz tokens or LLM API keys** are included.
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与运行方式 / Version & Setup
+      description: 例如 v0.3.8 免安装包 / 源码安装（Python 3.13 / Windows 11）
+      placeholder: "v0.3.8 Windows portable / source (Python 3.13)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块 / Area
+      options:
+        - 翻译 / Translate
+        - 校对 / Review
+        - 待复核队列与 Agent 复核 / Blocked Review
+        - 术语与规范 / Glossary & Styleguide
+        - 提取器与目录镜像 / Extraction
+        - 回写 / Writeback
+        - WebUI / 词条工作台
+        - CLI / 配置与模型路由
+        - 其他 / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: 发生了什么（做了什么 / 期望结果 / 实际结果）
+      description: 简述操作步骤、期望看到的结果以及实际现象。
+      placeholder: |
+        1. 操作：...
+        2. 期望：...
+        3. 实际：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或任务 JSON 结果（可选） / Redacted Logs (Optional)
+      description: 可从 WebUI「日志」页或「任务」页复制相关片段（系统已自动脱敏，粘贴前请再核对一次）。
+      render: text

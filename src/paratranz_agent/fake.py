@@ -155,8 +155,8 @@ class FakeParaTranz:
             "checked": sum(1 for s in rows if s["stage"] >= 3),
             "reviewed": sum(1 for s in rows if s["stage"] >= 5),
             "disputed": sum(1 for s in rows if s["stage"] == 2),
-            "hidden": 0,
-            "locked": 0,
+            "hidden": sum(1 for s in rows if s["stage"] == -1),
+            "locked": sum(1 for s in rows if s["stage"] == 9),
             "words": sum(len(s["original"].split()) for s in rows),
         }
 

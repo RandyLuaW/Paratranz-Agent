@@ -102,10 +102,14 @@ def register(app: FastAPI, d: Deps) -> None:
     def list_strings(
         file: int | None = None,
         stage: str | None = None,
+        q: str = "",
+        max_scan: int = Query(5000, ge=50, le=20000),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=MAX_PAGE),
     ) -> dict:
-        """按文件/阶段分页读词条。阶段留空或 `all` = 不筛。"""
+        """按文件/阶段分页读词条；给 `q` 时执行跨页检索（平台无服务端搜索，由后端扫描）。"""
+        import math
+
         st: int | None = None
         if stage not in (None, "", "all"):
             value = as_int(stage, name="stage")
@@ -113,18 +117,82 @@ def register(app: FastAPI, d: Deps) -> None:
                 st = int(Stage(value))
             except ValueError as exc:
                 raise HTTPException(400, f"stage 取值非法：{value}") from exc
-        try:
-            rows, meta = _client().page_strings(
-                page=page, page_size=page_size, file=[file] if file else None, stage=st
+
+        kw = (q or "").strip().casefold()
+        if not kw:
+            try:
+                rows, meta = _client().page_strings(
+                    page=page, page_size=page_size, file=[file] if file else None, stage=st
+                )
+            except ParaTranzError as exc:
+                raise HTTPException(exc.status or 502, str(exc)) from exc
+            return {
+                "items": [_case(r) for r in rows],
+                "page": meta.get("page", page),
+                "page_size": meta.get("pageSize", page_size),
+                "total": meta.get("rowCount", 0),
+                "pages": meta.get("pageCount", 0),
+            }
+
+        # 跨页搜索：指定单文件时用 get_file_strings 一次拉全文件；否则分页扫描至 max_scan 上限
+        def _hit(s: StringItem) -> bool:
+            return (
+                kw in (s.original or "").casefold()
+                or kw in (s.translation or "").casefold()
+                or kw in (s.key or "").casefold()
+                or kw in (s.context or "").casefold()
             )
+
+        client = _client()
+        matched: list[dict[str, Any]] = []
+        scanned = 0
+        truncated = False
+        search_mode = "file" if file else "scan"
+        try:
+            if file:
+                all_rows = client.get_file_strings(int(file))
+                fname = ""
+                try:
+                    for f in client.list_files():
+                        if f.id == int(file):
+                            fname = f.name
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+                for s in all_rows:
+                    if st is not None and int(s.stage) != st:
+                        continue
+                    scanned += 1
+                    if _hit(s):
+                        row = _case(s)
+                        if fname and (not row["file_name"] or row["file_name"].startswith("#")):
+                            row["file_name"] = fname
+                        matched.append(row)
+            else:
+                for s in client.iter_strings(page_size=500, stage=st, max_items=max_scan + 1):
+                    if scanned >= max_scan:
+                        truncated = True
+                        break
+                    scanned += 1
+                    if _hit(s):
+                        matched.append(_case(s))
         except ParaTranzError as exc:
             raise HTTPException(exc.status or 502, str(exc)) from exc
+
+        total = len(matched)
+        pages = math.ceil(total / page_size) if total else 0
+        start = (page - 1) * page_size
         return {
-            "items": [_case(r) for r in rows],
-            "page": meta.get("page", page),
-            "page_size": meta.get("pageSize", page_size),
-            "total": meta.get("rowCount", 0),
-            "pages": meta.get("pageCount", 0),
+            "items": matched[start : start + page_size],
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "pages": pages,
+            "q": q.strip(),
+            "scanned": scanned,
+            "truncated": truncated,
+            "max_scan": max_scan,
+            "search_mode": search_mode,
         }
 
     @app.get("/api/strings/{string_id}")
@@ -203,24 +271,34 @@ def register(app: FastAPI, d: Deps) -> None:
                 502,
                 f"平台没有确认写入（报告更新 {done.reported} 条），这一条可能未生效，请刷新核对",
             )
+        # 回读失败**不能**把一次已成功的写入变成 500：前端会因此丢弃用户输入、
+        # 界面与平台不一致（审计实测：429 时 500，而平台值确已变）。
+        fresh = None
+        read_err: Exception | None = None
+        try:
+            fresh = client.get_string(string_id)
+        except Exception as exc:  # noqa: BLE001 - 写成功了，只是读不回来
+            read_err = exc
         # 人工修改也进本地账本：平台 history 不记 API 写回，不记的话
         # 「本机处理记录」里会只有机器动作，看不出人改过什么。
         try:
             what = "改译文" if has_tr else "改阶段"
             # replace=True：人工改同一条可能有很多次，覆盖式记账才看得到最近一次
             ctx.store.ledger_mark(
-                "manual", str(string_id), "edit", f"{what}（WebUI 人工）", replace=True
+                "manual",
+                str(string_id),
+                "edit",
+                f"{what}（WebUI 人工）",
+                replace=True,
+                project=ctx.settings.project_id,
+                file_id=(fresh.file_id or 0) if fresh is not None else 0,
             )
         except Exception:  # noqa: BLE001 - 记账失败不该让写回报错
             pass
-        # 回读失败**不能**把一次已成功的写入变成 500：前端会因此丢弃用户输入、
-        # 界面与平台不一致（审计实测：429 时 500，而平台值确已变）。
-        try:
-            fresh = client.get_string(string_id)
-        except Exception as exc:  # noqa: BLE001 - 写成功了，只是读不回来
+        if fresh is None:
             return {
                 "ok": True, "dry_run": False, "item": None,
-                "note": f"已写入平台，但回读失败（{type(exc).__name__}: {exc}），请刷新核对",
+                "note": f"已写入平台，但回读失败（{type(read_err).__name__}: {read_err}），请刷新核对",
             }
         return {"ok": True, "dry_run": False, "item": _case(fresh)}
 
