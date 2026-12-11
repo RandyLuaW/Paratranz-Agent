@@ -61,6 +61,16 @@ class ProjectInfo(_Base):
     def terms_mode(self) -> int:
         return int(self.extra.get("termsMode", 0) or 0)
 
+    @property
+    def game_version(self) -> str:
+        """平台项目设置里的「兼容的游戏版本」（extra.compatible）。"""
+        return str(self.extra.get("compatible") or "")
+
+    @property
+    def project_version(self) -> str:
+        """平台项目设置里的「当前版本号」（extra.version）。"""
+        return str(self.extra.get("version") or "")
+
 
 class FileItem(_Base):
     id: int

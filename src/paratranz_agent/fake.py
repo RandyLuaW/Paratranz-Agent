@@ -24,6 +24,7 @@ client 代码路径（限流、分页、错误处理、multipart 解析），而
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -96,7 +97,14 @@ def _seed() -> dict[str, Any]:
             "name": "Sample Game",
             "source": "en",
             "dest": "zh-CN",
-            "extra": {"task": True, "reviewMode": 1, "disableApiEdit": False, "termsMode": 1},
+            "extra": {
+                "task": True,
+                "reviewMode": 1,
+                "disableApiEdit": False,
+                "termsMode": 1,
+                "compatible": "",
+                "version": "",
+            },
         },
         "files": files,
         "strings": strings,
@@ -207,6 +215,16 @@ class FakeParaTranz:
         if method == "GET" and re.fullmatch(rf"/api/projects/{pid}", path):
             return self._json(self.state["project"])
 
+        if method == "PUT" and re.fullmatch(rf"/api/projects/{pid}", path):
+            body = json.loads(request.content or b"{}")
+            proj = self.state["project"]
+            for k, v in body.items():
+                if k == "extra" and isinstance(v, dict):
+                    proj["extra"] = dict(v)
+                elif k in ("name", "desc", "source", "dest", "game", "privacy", "logo"):
+                    proj[k] = v
+            return self._json(proj)
+
         if method == "GET" and re.fullmatch(rf"/api/projects/{pid}/files", path):
             return self._json(self._files_payload())
 
@@ -299,6 +317,123 @@ class FakeParaTranz:
             return self._json({"file": {"id": fid, "name": full_name, "project": 6896, "total": created_n}})
 
         m = re.fullmatch(rf"/api/projects/{pid}/files/(\d+)", path)
+        if m and method == "GET":
+            fid = int(m.group(1))
+            fobj = next((f for f in self.state["files"] if f["id"] == fid), None)
+            if fobj is None:
+                return self._json({"message": "Not Found"}, 404)
+            return self._json({**fobj, **self._file_stats(fid)})
+
+        if m and method == "POST":
+            fid = int(m.group(1))
+            fobj = next((f for f in self.state["files"] if f["id"] == fid), None)
+            if fobj is None:
+                return self._json({"message": "Not Found"}, 404)
+            raw = request.content.decode("utf-8", errors="replace")
+            file_body = ""
+            incremental = False
+            skip = False
+            ct = request.headers.get("content-type", "")
+            bm = re.search(r"boundary=([^\s;]+)", ct)
+            if bm:
+                delim = "--" + bm.group(1).strip('"')
+                for part in raw.split(delim):
+                    if "\r\n\r\n" not in part:
+                        continue
+                    head, body_part = part.split("\r\n\r\n", 1)
+                    body_part = body_part.rstrip("\r\n")
+                    if body_part.endswith("--"):
+                        body_part = body_part[:-2].rstrip("\r\n")
+                    nm = re.search(r'name="([^"]+)"', head)
+                    field = nm.group(1) if nm else ""
+                    if field == "file":
+                        file_body = body_part
+                    elif field == "incremental":
+                        incremental = body_part.strip().lower() in ("true", "1", "yes")
+                    elif field == "skip":
+                        skip = body_part.strip().lower() in ("true", "1", "yes")
+            else:
+                body_start = raw.find("\r\n\r\n")
+                if body_start != -1:
+                    file_body = raw[body_start + 4 :].split("\r\n--")[0]
+
+            md5_hex = hashlib.md5(file_body.encode("utf-8")).hexdigest()  # noqa: S324
+            if not skip and fobj.get("hash") == md5_hex:
+                return self._json({"status": "hashMatched"})
+            fobj["hash"] = md5_hex
+
+            incoming: list[dict[str, Any]] = []
+            if file_body:
+                try:
+                    parsed = json.loads(file_body)
+                except ValueError:
+                    parsed = []
+                if isinstance(parsed, dict):
+                    incoming = [{"key": str(k), "original": str(v), "context": None} for k, v in parsed.items()]
+                elif isinstance(parsed, list):
+                    for it in parsed:
+                        if isinstance(it, dict) and it.get("key"):
+                            incoming.append({
+                                "key": str(it["key"]),
+                                "original": str(it.get("original") or ""),
+                                "context": (str(it["context"]) if it.get("context") else None),
+                            })
+
+            by_key = {s["key"]: s for s in self.state["strings"] if s["fileId"] == fid}
+            seen_keys: set[str] = set()
+            inserted = updated = removed = 0
+            self._next_id.setdefault("string", 90000)
+            for it in incoming:
+                k = it["key"]
+                seen_keys.add(k)
+                cur = by_key.get(k)
+                if cur is None:
+                    self._next_id["string"] += 1
+                    self.state["strings"].append({
+                        "id": self._next_id["string"],
+                        "key": k,
+                        "original": it["original"],
+                        "translation": "",
+                        "stage": 0,
+                        "fileId": fid,
+                        "file": {"id": fid, "name": fobj["name"], "project": 6896},
+                        "context": it["context"],
+                    })
+                    inserted += 1
+                else:
+                    changed = False
+                    if cur.get("original") != it["original"]:
+                        # 对齐真实平台行为：原文变化时保留旧译文并将 stage 重置为 0
+                        cur["original"] = it["original"]
+                        cur["stage"] = 0
+                        changed = True
+                    if it["context"] is not None and cur.get("context") != it["context"]:
+                        cur["context"] = it["context"]
+                        changed = True
+                    if changed:
+                        updated += 1
+            if not incremental:
+                keep: list[dict] = []
+                for s in self.state["strings"]:
+                    if s["fileId"] == fid and s["key"] not in seen_keys:
+                        removed += 1
+                    else:
+                        keep.append(s)
+                self.state["strings"] = keep
+
+            return self._json({
+                "file": {**fobj, **self._file_stats(fid)},
+                "revision": {
+                    "type": "update",
+                    "file": fid,
+                    "insert": inserted,
+                    "update": updated,
+                    "remove": removed,
+                    "hash": md5_hex,
+                    "incremental": incremental,
+                },
+            })
+
         if m and method == "DELETE":
             fid = int(m.group(1))
             self.state["files"] = [f for f in self.state["files"] if f["id"] != fid]
@@ -327,6 +462,10 @@ class FakeParaTranz:
 
         if method == "PUT" and re.fullmatch(rf"/api/projects/{pid}/strings", path):
             body = json.loads(request.content or b"{}")
+            if body.get("op") == "delete":
+                del_ids = {int(i) for i in (body.get("id") or [])}
+                self.state["strings"] = [s for s in self.state["strings"] if s["id"] not in del_ids]
+                return self._json("OK")
             items = body.get("items", [])
             updated = []
             by_id = {s["id"]: s for s in self.state["strings"]}
@@ -336,6 +475,10 @@ class FakeParaTranz:
                 if not s:
                     continue
                 before = s.get("translation", "")
+                if "original" in it:
+                    s["original"] = it["original"]
+                if "context" in it:
+                    s["context"] = it["context"]
                 if "translation" in it:
                     s["translation"] = it["translation"]
                     if "stage" not in it:

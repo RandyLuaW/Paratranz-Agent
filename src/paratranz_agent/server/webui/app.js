@@ -467,6 +467,8 @@ function renderOverview(main) {
     ${pageHead(
       p.project.name || ('项目 ' + p.project.id),
       `${esc(p.project.source)} → ${esc(p.project.dest)}
+       ${p.project.game_version ? ` · 游戏 ${esc(p.project.game_version)}` : ''}
+       ${p.project.project_version ? ` · 汉化 ${esc(p.project.project_version)}` : ''}
        · 任务功能${p.project.task_enabled ? '已开启' : '<b style="color:var(--warn)">未开启</b>'}
        · 校对等级 ${p.project.review_mode}
        · ${p.tasks_error
@@ -474,7 +476,7 @@ function renderOverview(main) {
           : `平台任务 ${esc(taskText)}`}${
           snapTs ? ` · 数据更新于 ${fmtTime(snapTs)}` : ''}${
           pendingMismatch ? ` · <b style="color:var(--warn)">目录汇总待翻译（${dirPendingSum}）与总览（${pending}）存在差异，请点刷新</b>` : ''}`,
-      '<button class="btn" id="refreshProj">刷新</button>'
+      '<button class="btn" id="editProjVer">版本号</button> <button class="btn" id="refreshProj">刷新</button>'
     )}
 
     ${state.llmReady ? '' : `
@@ -533,6 +535,8 @@ function renderOverview(main) {
           <div class="kv"><span class="k">模型 API</span>
             <span class="v" style="color:${state.llmReady ? 'var(--ok)' : 'var(--err)'}">
               ${state.llmReady ? '已配置' : '未配置'}</span></div>
+          <div class="kv"><span class="k">游戏版本</span><span class="v">${esc(p.project.game_version || '未设置')}</span></div>
+          <div class="kv"><span class="k">项目版本</span><span class="v">${esc(p.project.project_version || '未设置')}</span></div>
           <div class="kv"><span class="k">平台任务</span><span class="v">${esc(taskText)}</span></div>
           <div class="kv"><span class="k">本地 TM</span><span class="v">${p.local_tm} 条</span></div>
           <div class="kv"><span class="k">术语</span><span class="v">${p.terms} 条</span></div>
@@ -543,6 +547,8 @@ function renderOverview(main) {
   `;
 
   $('#refreshProj').onclick = () => refreshAll();
+  const verBtn = $('#editProjVer');
+  if (verBtn) verBtn.onclick = () => openProjectVersionDialog(p.project);
   $('#agentSend').onclick = sendAgent;
   main.querySelectorAll('[data-goto]').forEach((a) => {
     a.onclick = (e) => { e.preventDefault(); switchView(a.dataset.goto); };
@@ -4443,6 +4449,8 @@ async function showExtractionDetail(main, jid) {
             <button class="btn sm" id="x_import">导入平台</button>
             <button class="btn sm" id="x_upload"
                     title="把这份提取结果上传为平台上的新文件（支持单文件或按原目录 1:1 镜像）">上传为新文件</button>
+            <button class="btn sm primary" id="x_sync"
+                    title="游戏版本更新或提取器重构后，与平台增/减量对齐、无损迁移译文并可选更新项目版本号">版本同步</button>
             <button class="btn sm" id="x_writeback"
                     title="把平台上已达门槛的译文按这些 key 写回游戏文件">回写译文</button>
           </div>
@@ -4487,6 +4495,9 @@ async function showExtractionDetail(main, jid) {
 
     const wbBtn = $('#x_writeback');
     if (wbBtn) wbBtn.onclick = () => openWritebackDialog(jid);
+
+    const syncBtn = $('#x_sync');
+    if (syncBtn) syncBtn.onclick = () => openVersionSyncDialog(jid, files);
 
     const emBtn = $('#x_export_mirror');
     if (emBtn) {
@@ -4748,6 +4759,298 @@ async function showExtractionDetail(main, jid) {
   } catch (e) {
     out.innerHTML = `<div style="color:var(--err);margin-top:12px">${esc(e.message)}</div>`;
   }
+}
+
+/* ---- 项目版本号维护 & 游戏版本更新增/减量同步 ---- */
+function openProjectVersionDialog(proj) {
+  const el = document.createElement('div');
+  el.className = 'modal';
+  el.innerHTML = `
+    <div class="modal-box" style="width:min(480px,92vw)">
+      <div class="modal-head"><b>${t('维护平台项目版本号')}</b></div>
+      <div class="modal-body">
+        <div class="formrow"><label class="lbl">${t('兼容的游戏版本（extra.compatible）')}</label>
+          <input class="field" id="pv_game" value="${esc(proj.game_version || '')}" placeholder="${t('例如 v1.4.2')}"></div>
+        <div class="formrow"><label class="lbl">${t('当前项目版本号（extra.version）')}</label>
+          <input class="field" id="pv_proj" value="${esc(proj.project_version || '')}" placeholder="${t('例如 zh-1.4.2-r1')}"></div>
+        <div class="dim" style="font-size:11.5px;margin-top:6px">
+          ${t('直接同步写入 ParaTranz 项目概览设置，其他项目配置保持不变。')}
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="dim" id="pv_msg" style="font-size:11.5px"></span>
+        <div class="spacer"></div>
+        <button class="btn" id="pv_cancel">${t('取消')}</button>
+        <button class="btn primary" id="pv_save">${t('保存版本')}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  el.onclick = (ev) => { if (ev.target === el) el.remove(); };
+  $('#pv_cancel', el).onclick = () => el.remove();
+  $('#pv_save', el).onclick = async (ev) => {
+    const btn = ev.currentTarget;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    $('#pv_msg', el).textContent = t('保存中…');
+    try {
+      const r = await api('PUT', '/api/project/version', {
+        game_version: $('#pv_game', el).value.trim(),
+        project_version: $('#pv_proj', el).value.trim(),
+      });
+      el.remove();
+      toast(r.dry_run ? t('演练模式：已预览版本号更新，未写入平台') : t('已更新平台项目版本号'));
+      if (!r.dry_run) refreshAll();
+    } catch (e) {
+      btn.disabled = false;
+      $('#pv_msg', el).innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+    }
+  };
+}
+
+function confirmSyncRisk(summaryText) {
+  return new Promise((resolve) => {
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.innerHTML = `
+      <div class="modal-box" style="width:min(540px,92vw)">
+        <div class="modal-head" style="color:var(--err)">
+          <b>${t('⚠ 减量同步将不可逆删除平台词条或文件')}</b>
+        </div>
+        <div class="modal-body">
+          <div class="notice warn" style="margin-bottom:10px;font-size:12.5px;line-height:1.7">
+            <div>${esc(summaryText)}</div>
+            <div>${t('执行前系统会自动将受影响词条的既有译文备份到本地 TM，但平台上的删除操作本身不可撤销。')}</div>
+          </div>
+          <label class="switch" style="margin-top:10px">
+            <input type="checkbox" id="sr_ok">
+            <span>${t('我已阅读并了解上述风险，确认执行')}</span>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <div class="spacer"></div>
+          <button class="btn" id="sr_cancel">${t('取消')}</button>
+          <button class="btn danger" id="sr_go" disabled>${countdownText(5)}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(el);
+    const go = $('#sr_go', el);
+    const chk = $('#sr_ok', el);
+    let left = 5;
+    const timer = setInterval(() => {
+      left -= 1;
+      if (left > 0) {
+        go.textContent = countdownText(left);
+        return;
+      }
+      clearInterval(timer);
+      go.textContent = t('确认执行');
+      go.disabled = !chk.checked;
+    }, 1000);
+    chk.onchange = () => { if (left <= 0) go.disabled = !chk.checked; };
+    const close = (val) => { clearInterval(timer); el.remove(); resolve(val); };
+    el.onclick = (ev) => { if (ev.target === el) close(false); };
+    $('#sr_cancel', el).onclick = () => close(false);
+    go.onclick = () => close(true);
+  });
+}
+
+function openVersionSyncDialog(jid, files) {
+  const curProj = (state.project && state.project.project) || {};
+  const fileOpts = (files || []).map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join('');
+  const el = document.createElement('div');
+  el.className = 'modal';
+  el.innerHTML = `
+    <div class="modal-box" style="width:min(720px,95vw)">
+      <div class="modal-head">
+        <b>${t('游戏版本更新同步')}</b>
+        <span class="mono dim">${esc(jid)}</span>
+      </div>
+      <div class="modal-body" style="max-height:72vh;overflow:auto">
+        <div class="row" style="gap:10px;flex-wrap:wrap">
+          <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('同步模式')}</label>
+            <select class="field" id="vs_mode">
+              <option value="incremental">${t('增量同步（仅新增/更新，不删旧词条）')}</option>
+              <option value="sync">${t('全量同步（新增/更新 + 删除消失词条）')}</option>
+            </select></div>
+          <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('文件布局')}</label>
+            <select class="field" id="vs_layout">
+              <option value="mirror">${t('按原目录 1:1 镜像（推荐）')}</option>
+              <option value="single">${t('单文件对齐（指定平台文件）')}</option>
+            </select></div>
+        </div>
+        <div class="formrow" id="vs_path_row"><label class="lbl">${t('平台目录前缀（可选，限定同步范围）')}</label>
+          <input class="field" id="vs_path" placeholder="${t('留空 = 整个项目根目录')}"></div>
+        <div class="formrow" id="vs_file_row" style="display:none"><label class="lbl">${t('目标平台文件')}</label>
+          <select class="field" id="vs_file">${fileOpts || '<option value="">（无文件，请先刷新文件列表）</option>'}</select></div>
+
+        <div class="row" style="gap:10px;flex-wrap:wrap">
+          <div class="formrow" style="flex:1;min-width:200px"><label class="lbl">${t('跨 Key 无损译文迁移（重构提取器防丢）')}</label>
+            <select class="field" id="vs_mig">
+              <option value="cross_file">${t('跨文件精确原文迁移（推荐）')}</option>
+              <option value="same_file">${t('仅同文件精确原文迁移')}</option>
+              <option value="off">${t('关闭译文迁移')}</option>
+            </select></div>
+          <div class="formrow" style="flex:1;min-width:160px"><label class="lbl">${t('迁移后词条状态')}</label>
+            <select class="field" id="vs_mstage">
+              <option value="preserve">${t('保留原阶段（最高已审核）')}</option>
+              <option value="translated">${t('统一降为已翻译待校对')}</option>
+            </select></div>
+          <div class="formrow" style="flex:1;min-width:200px"><label class="lbl">${t('同 Key 原文变更处理')}</label>
+            <select class="field" id="vs_opolicy">
+              <option value="keep_disputed">${t('保留旧译文并标有疑问（推荐）')}</option>
+              <option value="reset_untranslated">${t('清空旧译文重置为未翻译')}</option>
+              <option value="keep_untranslated">${t('保留旧译文但重置为未翻译')}</option>
+            </select></div>
+        </div>
+
+        <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:4px">
+          <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('同步后更新游戏版本（可选）')}</label>
+            <input class="field" id="vs_gver" value="${esc(curProj.game_version || '')}" placeholder="${t('留空 = 不修改 compatible')}"></div>
+          <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('同步后更新项目版本（可选）')}</label>
+            <input class="field" id="vs_pver" value="${esc(curProj.project_version || '')}" placeholder="${t('留空 = 不修改 version')}"></div>
+        </div>
+        <div class="dim" id="vs_ver_hint" style="font-size:11px;margin-bottom:6px"></div>
+
+        <div class="row" style="gap:16px;flex-wrap:wrap;margin-top:4px">
+          <label class="switch" id="vs_del_wrap"><input type="checkbox" id="vs_del_files">
+            <span style="color:var(--warn)">${t('同时删除新版中已移除的平台文件（危险）')}</span></label>
+          <label class="switch"><input type="checkbox" id="vs_force">
+            <span>${t('强制同步（跳过提取校验错误）')}</span></label>
+        </div>
+
+        <div class="notice" style="font-size:11.5px;margin-top:8px">
+          ${t('建议先点「分析差异（仅预览）」核对增删与迁移数量。所有被删减或变更的旧译文在落盘前都会自动沉淀到本地 TM，且仅当全部文件同步成功时才更新项目版本号。')}
+        </div>
+        <div id="vs_preview"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="dim" id="vs_msg" style="font-size:11.5px"></span>
+        <div class="spacer"></div>
+        <button class="btn" id="vs_cancel">${t('取消')}</button>
+        <button class="btn" id="vs_preview_btn">${t('分析差异（仅预览）')}</button>
+        <button class="btn primary" id="vs_do">${t('开始同步')}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  el.onclick = (ev) => { if (ev.target === el) el.remove(); };
+  $('#vs_cancel', el).onclick = () => el.remove();
+
+  const syncLayout = () => {
+    const isSingle = $('#vs_layout', el).value === 'single';
+    $('#vs_path_row', el).style.display = isSingle ? 'none' : '';
+    $('#vs_file_row', el).style.display = isSingle ? '' : 'none';
+    $('#vs_del_wrap', el).style.display = isSingle ? 'none' : '';
+  };
+  $('#vs_layout', el).onchange = syncLayout;
+  syncLayout();
+
+  // 冷启动兜底：用户未先访问「文件」页时，按需拉取平台文件列表供单文件模式选择
+  if (!(files && files.length)) {
+    api('GET', '/api/files').then((r) => {
+      const list = (r && r.files) || [];
+      if (list.length) state.files = list;
+      const sel = $('#vs_file', el);
+      if (sel && el.isConnected && list.length) {
+        sel.innerHTML = list.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join('');
+      }
+    }).catch(() => {});
+  }
+
+  const payload = () => {
+    const isSingle = $('#vs_layout', el).value === 'single';
+    return {
+      mode: $('#vs_mode', el).value || 'incremental',
+      layout: $('#vs_layout', el).value || 'mirror',
+      path: isSingle ? '' : $('#vs_path', el).value.trim(),
+      file_id: isSingle ? (Number($('#vs_file', el).value) || null) : null,
+      migrate_translations: $('#vs_mig', el).value || 'cross_file',
+      migrated_stage: $('#vs_mstage', el).value || 'preserve',
+      original_change_policy: $('#vs_opolicy', el).value || 'keep_disputed',
+      delete_removed_files: isSingle ? false : $('#vs_del_files', el).checked,
+      game_version: $('#vs_gver', el).value.trim() || null,
+      project_version: $('#vs_pver', el).value.trim() || null,
+      force: $('#vs_force', el).checked,
+    };
+  };
+
+  $('#vs_preview_btn', el).onclick = async () => {
+    const box = $('#vs_preview', el);
+    box.innerHTML = `<div class="dim" style="font-size:11.5px;margin-top:8px">${t('正在拉取平台现状并计算差异…')}</div>`;
+    try {
+      const r = await api('POST', `/api/extractions/${jid}/sync`, { ...payload(), dry_run: true });
+      const dv = r.detected_version || {};
+      if (dv.version) {
+        const gInp = $('#vs_gver', el);
+        if (gInp && !gInp.value.trim()) gInp.value = dv.version;
+        $('#vs_ver_hint', el).textContent = `${t('从游戏目录探测到版本号：')}${dv.version}（${dv.source || ''}）`;
+      }
+      const tot = r.totals || {};
+      const flist = (r.files || []).slice(0, 40).map((f) => {
+        const act = ({ create: '[新建]', update: '[更新]', remove: '[已移除]', unchanged: '[无变化]' })[f.action] || f.action;
+        return `${act} ${f.full_name}  (+${f.added} / 改${f.changed_original} / 失${f.removed} / 迁${f.migrated}${f.ambiguous ? ' / 歧义' + f.ambiguous : ''})`;
+      }).join('\n');
+      const smp = r.samples || {};
+      const migList = (smp.migrated || []).slice(0, 15).map((m) =>
+        `${m.file} :: ${m.key}  [${m.source}]  ${m.original}  =>  ${m.translation}`
+      ).join('\n');
+      const chgList = (smp.changed_originals || []).slice(0, 15).map((c) =>
+        `${c.file} :: ${c.key}\n  旧: ${c.old_original}\n  新: ${c.new_original}`
+      ).join('\n');
+      const ambList = (smp.ambiguous || []).slice(0, 15).map((a) =>
+        `${a.file} :: ${a.key}  (${a.original})`
+      ).join('\n');
+
+      box.innerHTML = `
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+          <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px">
+            <b style="font-size:12.5px">${t('差异分析结果')}</b>
+            <span class="tag ok">${t('新建文件')} ${tot.files_create || 0}</span>
+            <span class="tag">${t('更新文件')} ${tot.files_update || 0}</span>
+            <span class="tag ${tot.files_removed ? 'w' : ''}">${t('已移除文件')} ${tot.files_removed || 0}</span>
+            <span class="tag ok">${t('新增词条')} ${tot.strings_added || 0}</span>
+            <span class="tag ${tot.strings_changed_original ? 'w' : ''}">${t('原文变更')} ${tot.strings_changed_original || 0}</span>
+            <span class="tag ${tot.strings_removed ? 'w' : ''}">${t('消失词条')} ${tot.strings_removed || 0}</span>
+            <span class="tag ok">${t('无损迁移')} ${tot.strings_migrated || 0}</span>
+            ${tot.strings_ambiguous ? `<span class="tag w">${t('歧义跳过')} ${tot.strings_ambiguous}</span>` : ''}
+            ${tot.tm_backup_candidates ? `<span class="tag">${t('将入 TM 备份')} ${tot.tm_backup_candidates}</span>` : ''}
+          </div>
+          <pre class="result" style="max-height:170px;overflow:auto">${esc(flist || t('没有任何变化'))}</pre>
+          ${migList ? `<details style="margin-top:6px"><summary style="font-size:11.5px;cursor:pointer;color:var(--ok)">${t('无损译文迁移样例')} (${(smp.migrated || []).length})</summary><pre class="result" style="max-height:130px;overflow:auto">${esc(migList)}</pre></details>` : ''}
+          ${chgList ? `<details style="margin-top:6px"><summary style="font-size:11.5px;cursor:pointer;color:var(--warn)">${t('原文变更样例')} (${(smp.changed_originals || []).length})</summary><pre class="result" style="max-height:130px;overflow:auto">${esc(chgList)}</pre></details>` : ''}
+          ${ambList ? `<details style="margin-top:6px"><summary style="font-size:11.5px;cursor:pointer;color:var(--warn)">${t('一原文多译文歧义样例（不自动迁移）')} (${(smp.ambiguous || []).length})</summary><pre class="result" style="max-height:120px;overflow:auto">${esc(ambList)}</pre></details>` : ''}
+        </div>`;
+    } catch (e) {
+      box.innerHTML = `<div style="color:var(--err);font-size:11.5px;margin-top:8px">${esc(e.message)}</div>`;
+    }
+  };
+
+  $('#vs_do', el).onclick = async (ev) => {
+    const btn = ev.currentTarget;
+    if (btn.disabled) return;
+    const p = payload();
+    const isDryGlobal = !!(state.settings && state.settings.dry_run);
+    let acceptRisk = false;
+    if (!isDryGlobal && (p.mode === 'sync' || p.delete_removed_files)) {
+      const parts = [];
+      if (p.mode === 'sync') parts.push(t('全量同步模式会删除新版中不存在的平台词条'));
+      if (p.delete_removed_files) parts.push(t('已勾选删除新版中已移除的平台文件'));
+      const ok = await confirmSyncRisk(parts.join('；'));
+      if (!ok) return;
+      acceptRisk = true;
+    }
+    btn.disabled = true;
+    $('#vs_msg', el).textContent = t('提交同步任务中…');
+    try {
+      const r = await api('POST', `/api/extractions/${jid}/sync`, { ...p, accept_risk: acceptRisk });
+      el.remove();
+      toast(t('已提交版本同步任务') + ` ${r.job ? r.job.id : ''}`
+        + t('，跑完自动加载结果…')
+        + (isDryGlobal ? t('（演练模式：只算不写）') : ''));
+    } catch (e) {
+      btn.disabled = false;
+      $('#vs_msg', el).innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+    }
+  };
 }
 
 /* ---- 回写：把平台上已达门槛的译文写回游戏文件 ---- */

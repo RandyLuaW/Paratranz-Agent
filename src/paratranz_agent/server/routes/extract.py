@@ -463,6 +463,120 @@ def register(app: FastAPI, d: Deps) -> None:
                        "an upload really changes platform data, so confirm the content first.",
         }
 
+    @app.post("/api/extractions/{jid}/sync")
+    def sync_extraction_api(jid: str, body: dict) -> dict:
+        """游戏版本更新同步（增/减量文件与词条对齐 + 跨 Key 译文迁移 + 可选更新项目版本号）。
+
+        - `dry_run=True`：就地只读计算差异与迁移计划并直接返回；
+        - `dry_run=False`：校验权限与风险确认后提交后台 `extraction_sync` 任务，
+          不重复计算。
+        """
+        from ...client import ParaTranzError
+        from ..extraction import ExtractionError, get_job, plan_version_sync, validate_sync_options
+
+        body = body or {}
+        mode = str(body.get("mode") or "incremental").strip().lower()
+        layout = str(body.get("layout") or "mirror").strip().lower()
+        target_path = str(body.get("path") or "").strip()
+        raw_fid = body.get("file_id")
+        file_id_int = as_int(raw_fid, name="file_id") if raw_fid not in (None, "", 0, "0") else None
+        migrate = str(body.get("migrate_translations") or "cross_file").strip().lower()
+        mig_stage = str(body.get("migrated_stage") or "preserve").strip().lower()
+        orig_policy = str(body.get("original_change_policy") or "keep_disputed").strip().lower()
+        del_removed = as_bool(body.get("delete_removed_files"), name="delete_removed_files")
+        force = as_bool(body.get("force"), name="force")
+        accept_risk = as_bool(body.get("accept_risk"), name="accept_risk")
+        dry_run = as_bool(body.get("dry_run"), name="dry_run")
+        gv = body.get("game_version")
+        pv = body.get("project_version")
+
+        # 无论预览还是提交，先做统一入参与记录存在性校验，避免非法请求回 200 才在后台失败
+        try:
+            opts = validate_sync_options(
+                mode=mode,
+                layout=layout,
+                path=target_path,
+                file_id=file_id_int,
+                migrate_translations=migrate,
+                migrated_stage=mig_stage,
+                original_change_policy=orig_policy,
+                game_version=gv,
+                project_version=pv,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        try:
+            get_job(ctx.state_dir, jid)
+        except ExtractionError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+        if not dry_run:
+            ctx.guard()
+            effective_dry = ctx.settings.dry_run
+            if not effective_dry and (opts["mode"] == "sync" or del_removed) and not accept_risk:
+                raise HTTPException(
+                    400,
+                    "全量减量同步（mode=sync）或删除平台移除文件会不可逆删除平台词条/文件，"
+                    "请先确认风险（accept_risk=true）",
+                )
+            job = runner.submit(
+                "extraction_sync",
+                {
+                    "extraction_id": jid,
+                    "mode": opts["mode"],
+                    "layout": opts["layout"],
+                    "path": opts["path_prefix"],
+                    "file_id": opts["file_id"],
+                    "migrate_translations": opts["migrate_translations"],
+                    "migrated_stage": opts["migrated_stage"],
+                    "original_change_policy": opts["original_change_policy"],
+                    "delete_removed_files": del_removed,
+                    "game_version": opts["game_version"],
+                    "project_version": opts["project_version"],
+                    "force": force,
+                    "accept_risk": accept_risk,
+                    "dry_run": None,
+                },
+            )
+            ctx.logs.add(
+                f"提交版本更新同步（{opts['mode']}/{opts['layout']}，提取记录 {jid}，job {job.id}）",
+                level="warn" if (opts["mode"] == "sync" or del_removed) else "info",
+                source="extract",
+            )
+            return {"ok": True, "job": job.as_dict(), "mode": opts["mode"], "layout": opts["layout"]}
+
+        try:
+            ctx.guard()
+            plan = plan_version_sync(
+                ctx.client,
+                ctx.state_dir,
+                jid,
+                mode=mode,
+                layout=layout,
+                path=target_path,
+                file_id=file_id_int,
+                migrate_translations=migrate,
+                migrated_stage=mig_stage,
+                original_change_policy=orig_policy,
+                delete_removed_files=del_removed,
+                force=force,
+            )
+        except ExtractionError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ParaTranzError as exc:
+            raise HTTPException(exc.status or 502, f"读取平台现状失败，无法给出准确同步预览：{exc}") from exc
+        out = plan.as_preview()
+        out["planned_version_update"] = {
+            "game_version": str(gv).strip() if isinstance(gv, str) and gv.strip() else None,
+            "project_version": str(pv).strip() if isinstance(pv, str) and pv.strip() else None,
+        }
+        return out
+
     @app.post("/api/extract/analyze")
     def analyze_dir(body: dict) -> dict:
         from ..extraction import ExtractionError, analyze_game_dir

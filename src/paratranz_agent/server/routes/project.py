@@ -1,4 +1,4 @@
-"""平台数据查询：项目概览、文件列表、任务列表。只读。"""
+"""平台数据查询与版本维护：项目概览、项目版本号、文件列表、任务列表。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from fastapi import FastAPI, HTTPException
 
 from ...client import ParaTranzError
 from ..deps import Deps
+from ..params import as_bool
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -19,6 +20,27 @@ def register(app: FastAPI, d: Deps) -> None:
     def project() -> dict:
         try:
             return registry["status"]()
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ParaTranzError as exc:
+            raise HTTPException(exc.status or 502, str(exc)) from exc
+
+    @app.put("/api/project/version")
+    def update_project_version_api(body: dict) -> dict:
+        """读取/更新 ParaTranz 项目设置中的游戏版本（extra.compatible）与项目版本（extra.version）。"""
+        body = body or {}
+        gv = body.get("game_version") if "game_version" in body else None
+        pv = body.get("project_version") if "project_version" in body else None
+        dry_raw = body.get("dry_run")
+        dry = None if dry_raw is None else as_bool(dry_raw, name="dry_run")
+        try:
+            return registry["project_version"](
+                game_version=gv,
+                project_version=pv,
+                dry_run=dry,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(400, str(exc)) from exc
         except ParaTranzError as exc:

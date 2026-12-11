@@ -68,6 +68,14 @@ from .registry import (
     remove_extractor,
 )
 from .runner import ExtractionResult, run_extractor
+from .sync import (
+    FileSyncPlan,
+    SyncPlan,
+    detect_game_version,
+    execute_version_sync,
+    plan_version_sync,
+    validate_sync_options,
+)
 from .transform import (
     MAX_ENTRIES_WARN,
     MAX_ORIGINAL_LEN,
@@ -98,7 +106,9 @@ __all__ = [
     "ExtractionError",
     "ExtractionResult",
     "ExtractorMeta",
+    "FileSyncPlan",
     "RuleEngine",
+    "SyncPlan",
     # 私有路径/加载助手：extractor_agent 与测试直接用它们定位状态目录与读 meta
     "_extractor_root",
     "_job_root",
@@ -108,6 +118,8 @@ __all__ = [
     "check_game_dir",
     "check_id",
     "compile_pattern",
+    "detect_game_version",
+    "execute_version_sync",
     "export_mirrored_dir",
     "export_paratranz",
     "export_paratranz_array",
@@ -127,9 +139,11 @@ __all__ = [
     "mirrored_target_rel",
     "normalize",
     "normalize_pattern",
+    "plan_version_sync",
     "read_jsonl",
     "remove_extractor",
     "run_extractor",
     "sample_files",
     "validate",
+    "validate_sync_options",
 ]

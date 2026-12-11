@@ -453,6 +453,8 @@ def tool_status(ctx: AppContext, *, job=None, runner=None, **_: Any) -> dict:
             "name": info.name,
             "source": info.source,
             "dest": info.dest,
+            "game_version": getattr(info, "game_version", str((info.extra or {}).get("compatible") or "")),
+            "project_version": getattr(info, "project_version", str((info.extra or {}).get("version") or "")),
             "task_enabled": bool(info.extra.get("task")),
             "review_mode": info.review_mode,
         },
@@ -1319,6 +1321,140 @@ def tool_extraction_upload(
     return out
 
 
+def tool_project_version(
+    ctx: AppContext,
+    *,
+    game_version: str | None = None,
+    project_version: str | None = None,
+    dry_run: Any = None,
+    job=None,
+    runner=None,
+    **_: Any,
+) -> dict:
+    """读取或更新 ParaTranz 项目设置中的游戏兼容版本（extra.compatible）与项目版本（extra.version）。"""
+    _guard(ctx)
+    info = ctx.client.get_project()
+    before = {
+        "game_version": info.game_version,
+        "project_version": info.project_version,
+    }
+    if game_version is None and project_version is None:
+        return {"ok": True, "updated": False, "dry_run": False, "before": before, "after": before}
+
+    gv = None if game_version is None else str(game_version).strip()
+    pv = None if project_version is None else str(project_version).strip()
+    if gv is not None and len(gv) > 128:
+        raise ValueError("游戏版本号过长（上限 128 字符）")
+    if pv is not None and len(pv) > 128:
+        raise ValueError("项目版本号过长（上限 128 字符）")
+
+    planned = {
+        "game_version": gv if gv is not None else before["game_version"],
+        "project_version": pv if pv is not None else before["project_version"],
+    }
+    dry = _dry_of(ctx, {"dry_run": dry_run})
+    if dry:
+        if job and runner:
+            runner.log(
+                job,
+                f"演练模式：将更新项目版本 游戏={planned['game_version'] or '（空）'}，"
+                f"项目={planned['project_version'] or '（空）'}",
+                level="warn",
+            )
+        return {"ok": True, "updated": False, "dry_run": True, "before": before, "after": planned}
+
+    updated = ctx.client.update_project_version(game_version=gv, project_version=pv)
+    after = {
+        "game_version": updated.game_version,
+        "project_version": updated.project_version,
+    }
+    msg = (
+        f"已更新平台项目版本：游戏版本「{before['game_version'] or '空'} → {after['game_version'] or '空'}」，"
+        f"项目版本「{before['project_version'] or '空'} → {after['project_version'] or '空'}」"
+    )
+    ctx.logs.add(msg, source="project")
+    if job and runner:
+        runner.log(job, msg)
+    return {"ok": True, "updated": True, "dry_run": False, "before": before, "after": after}
+
+
+def tool_extraction_sync(
+    ctx: AppContext,
+    *,
+    extraction_id: str = "",
+    mode: str = "incremental",
+    layout: str = "mirror",
+    path: str = "",
+    file_id: int | None = None,
+    migrate_translations: str = "cross_file",
+    migrated_stage: str = "preserve",
+    original_change_policy: str = "keep_disputed",
+    delete_removed_files: Any = False,
+    game_version: str | None = None,
+    project_version: str | None = None,
+    force: Any = False,
+    accept_risk: Any = False,
+    dry_run: Any = None,
+    job=None,
+    runner=None,
+    **_: Any,
+) -> dict:
+    """游戏版本更新增/减量同步（工具层唯一执行入口，带破坏性操作硬闸门）。"""
+    from .extraction import execute_version_sync
+
+    _guard(ctx)
+    dry = _dry_of(ctx, {"dry_run": dry_run})
+    if not extraction_id:
+        raise ValueError("缺少 extraction_id")
+    mode_clean = str(mode or "incremental").strip().lower()
+    del_removed = as_bool(delete_removed_files, name="delete_removed_files")
+    force_flag = as_bool(force, name="force")
+    fid = as_int(file_id, name="file_id") if file_id not in (None, "", 0, "0") else None
+
+    # 工具层硬闸门：任何会真实删除平台词条或文件的同步，必须显式确认风险，
+    # 堵死绕过专用路由直接调 POST /api/jobs 或 /api/agent 的路径。
+    if not dry and (mode_clean == "sync" or del_removed) and not as_bool(accept_risk, name="accept_risk"):
+        raise PermissionError(
+            "全量减量同步（mode=sync）或删除平台移除文件会不可逆删除平台词条/文件，"
+            "必须显式确认风险（accept_risk=true）"
+        )
+
+    def log(msg: str, level: str = "info") -> None:
+        if job and runner:
+            runner.log(job, msg, level=level)
+
+    cancel_cb = (lambda: runner.is_cancelled(job.id)) if (job and runner) else None
+    with ctx.write_lock:
+        res = execute_version_sync(
+            ctx.client,
+            ctx.state_dir,
+            extraction_id,
+            store=ctx.store,
+            mode=mode_clean,
+            layout=str(layout or "mirror").strip().lower(),
+            path=str(path or ""),
+            file_id=fid,
+            migrate_translations=str(migrate_translations or "cross_file").strip().lower(),
+            migrated_stage=str(migrated_stage or "preserve").strip().lower(),
+            original_change_policy=str(original_change_policy or "keep_disputed").strip().lower(),
+            delete_removed_files=del_removed,
+            game_version=game_version,
+            project_version=project_version,
+            force=force_flag,
+            dry_run=dry,
+            cancel_check=cancel_cb,
+            log=log,
+        )
+
+    if not dry and res.get("failed_count", 0) > 0:
+        first_err = (res.get("failed_files") or [{}])[0].get("error", "")
+        raise ToolFailed(
+            f"版本同步有 {res['failed_count']} 项失败（首错：{str(first_err)[:140]}）",
+            res,
+        )
+    return res
+
+
 def tool_extractor_generate(
     ctx: AppContext,
     *,
@@ -1555,6 +1691,8 @@ def build_registry(ctx: AppContext) -> dict[str, Callable[..., dict]]:
         "extractor_improve": bind("extractor_improve", tool_extractor_improve),
         "extraction_import": bind("extraction_import", tool_extraction_import),
         "extraction_upload": bind("extraction_upload", tool_extraction_upload),
+        "extraction_sync": bind("extraction_sync", tool_extraction_sync),
+        "project_version": bind("project_version", tool_project_version),
         "writeback": bind("writeback", tool_writeback),
     }
 
@@ -1737,6 +1875,46 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "writes": True,
         "agent": "confirm",   # /api/agent 能否直接执行（缺标记=拦）
         "endpoint": "POST /projects/{id}/files",
+    },
+    {
+        "name": "extraction_sync",
+        "label": "版本更新同步",
+        "label_en": "Version update sync",
+        "description": "游戏版本更新或提取器重构后，将新提取结果与平台增/减量对齐、无损迁移精确匹配译文并可选同步更新项目版本号",
+        "description_en": "Sync a new extraction with the platform (incremental or full), migrate exact-match translations across keys/files, and optionally update project versions",
+        "params": {
+            "extraction_id": "新版提取记录 id",
+            "mode": "incremental 仅增改（安全默认）/ sync 全量增删对齐（需确认）",
+            "layout": "mirror 按原目录 1:1 镜像 / single 单文件对齐",
+            "path": "镜像模式的平台目录前缀（可选）",
+            "file_id": "单文件模式的目标文件 id",
+            "migrate_translations": "译文迁移：cross_file 跨文件 / same_file 同文件 / off 关闭",
+            "migrated_stage": "迁移后状态：preserve 保留原阶段 / translated 降为已翻译",
+            "original_change_policy": "原文变更策略：keep_disputed 保留旧译文并标有疑问 / reset_untranslated 清空重翻 / keep_untranslated 保留旧译文待重翻",
+            "delete_removed_files": "是否删除新版中已移除的平台文件（默认 false，危险需确认）",
+            "game_version": "同步成功后自动写入的兼容游戏版本（extra.compatible，可选）",
+            "project_version": "同步成功后自动写入的项目版本号（extra.version，可选）",
+            "accept_risk": "减量删除模式（mode=sync 或删移除文件）必填风险确认",
+            "dry_run": "仅计算差异与迁移预演，不改平台",
+        },
+        "writes": True,
+        "agent": "confirm",
+        "endpoint": "POST /projects/{id}/files/{fid} + PUT /projects/{id}",
+    },
+    {
+        "name": "project_version",
+        "label": "项目版本号",
+        "label_en": "Project version",
+        "description": "读取或更新 ParaTranz 项目设置中的兼容游戏版本（compatible）与当前版本号（version）",
+        "description_en": "Read or update the compatible game version and project version in ParaTranz project settings",
+        "params": {
+            "game_version": "兼容的目标游戏版本（extra.compatible）",
+            "project_version": "汉化/项目当前版本号（extra.version）",
+            "dry_run": "仅预览不写入",
+        },
+        "writes": True,
+        "agent": "confirm",
+        "endpoint": "PUT /projects/{id}",
     },
     {
         "name": "writeback",

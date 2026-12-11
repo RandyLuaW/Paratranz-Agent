@@ -167,18 +167,29 @@ def write_extras(stage: Path) -> None:
 
 
 def smoke(stage: Path) -> None:
-    """打完包先自检：CLI 能跑、依赖能 import。"""
+    """打完包先自检：CLI 能跑、依赖能 import（-B 禁止写入含本机构建路径的 __pycache__）。"""
     py = stage / "python" / "python.exe"
     for args, label in (
-        (["-c", "import paratranz_agent, fastapi, uvicorn, httpx, pydantic, typer, rich, yaml"],
+        (["-B", "-c", "import paratranz_agent, fastapi, uvicorn, httpx, pydantic, typer, rich, yaml"],
          "import 依赖"),
-        (["-m", "paratranz_agent.cli", "version"], "CLI version"),
+        (["-B", "-m", "paratranz_agent.cli", "version"], "CLI version"),
     ):
         r = subprocess.run([str(py), *args], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", cwd=str(stage))
         if r.returncode != 0:
             raise SystemExit(f"自检失败（{label}）：\n{r.stdout}\n{r.stderr}")
         print(f"  ✓ {label}: {(r.stdout or '').strip().splitlines()[-1] if r.stdout.strip() else 'ok'}")
+
+
+def strip_pycache(root: Path) -> None:
+    """清除打包产物里的全部 __pycache__ / *.pyc，防止嵌入本机绝对构建路径。"""
+    for d in sorted(root.rglob("__pycache__"), reverse=True):
+        if d.is_dir():
+            force_rmtree(d)
+    for f in root.rglob("*.pyc"):
+        if f.is_file():
+            f.chmod(0o666)
+            f.unlink()
 
 
 def main() -> int:
@@ -210,6 +221,7 @@ def main() -> int:
     clear_readonly(stage)          # 从附件/压缩包复制来的图可能带只读位
     print("  自检 …")
     smoke(stage)
+    strip_pycache(stage)
 
     out = DIST / f"{name}.zip"
     out.unlink(missing_ok=True)

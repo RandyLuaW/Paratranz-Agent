@@ -408,6 +408,26 @@ class ParaTranzClient:
     def update_project(self, payload: dict) -> ProjectInfo:
         return ProjectInfo.model_validate(self.request("PUT", "/projects/{projectId}", json_body=payload))
 
+    def update_project_version(
+        self,
+        *,
+        game_version: str | None = None,
+        project_version: str | None = None,
+    ) -> ProjectInfo:
+        """安全更新项目设置中的游戏兼容版本（`extra.compatible`）与项目版本号（`extra.version`）。
+
+        先读取完整 `extra` 深拷贝再合并写回，绝不覆盖或清空其它既有项目设置项
+        （实测确认 `PUT /projects/{id}` 仅传 `{"extra": ...}` 会保留
+        `name`/`source`/`dest` 等所有项目字段并精准落盘 `extra`）。
+        """
+        info = self.get_project()
+        extra = dict(info.extra or {})
+        if game_version is not None:
+            extra["compatible"] = str(game_version).strip()
+        if project_version is not None:
+            extra["version"] = str(project_version).strip()
+        return self.update_project({"extra": extra})
+
     # ------------------------------------------------- 连接失败时的自诊（只读）
     def _get_anonymous(self, path: str) -> httpx.Response:
         """不带 Token 的只读 GET（用同一个 base_url 与 transport，不污染主连接）。"""
@@ -562,16 +582,60 @@ class ParaTranzClient:
         )
         return FileItem.model_validate(_unwrap_file(res))
 
-    def update_file(self, file_id: int, filename: str, content: bytes) -> FileItem:
-        """用新内容替换文件（multipart 上传同一个 `file` 字段）。"""
+    def update_file_raw(
+        self,
+        file_id: int,
+        filename: str,
+        content: bytes,
+        *,
+        incremental: bool = False,
+        skip_hash: bool = False,
+    ) -> dict[str, Any]:
+        """用新内容更新已有文件的原文与词条集合（`POST /files/{fileId}`）。
+
+        平台真实语义（已实测确认）：
+        - 仅更新原文/上下文/增删 key，不覆盖未变原文的已有译文与 stage；
+        - 原文变化时，平台保留旧译文并将 stage 重置为 0；
+        - `incremental=True` 保留新文件中缺失的旧 key；`incremental=False` 同步删除缺失 key；
+        - 文件字节与上次一致且 `skip_hash=False` 时短路返回 `{"status": "hashMatched"}`（无 file/revision）。
+        """
         files = {"file": (filename, content, "application/octet-stream")}
+        data: dict[str, str] = {"incremental": "true" if incremental else "false"}
+        if skip_hash:
+            data["skip"] = "true"
         res = self.request(
             "POST",
             f"/projects/{{projectId}}/files/{file_id}",
             files=files,
+            data=data,
             idempotent=False,
         )
-        return FileItem.model_validate(_unwrap_file(res))
+        if isinstance(res, dict) and res.get("status") == "hashMatched":
+            return {"status": "hashMatched", "file": None, "revision": None}
+        file_obj = FileItem.model_validate(_unwrap_file(res))
+        rev = res.get("revision") if isinstance(res, dict) and isinstance(res.get("revision"), dict) else None
+        return {"status": "updated", "file": file_obj, "revision": rev}
+
+    def update_file(
+        self,
+        file_id: int,
+        filename: str,
+        content: bytes,
+        *,
+        incremental: bool = False,
+        skip_hash: bool = False,
+    ) -> FileItem:
+        """用新内容替换文件（兼容返回 `FileItem`，命中 `hashMatched` 时回读当前文件信息）。"""
+        res = self.update_file_raw(
+            file_id,
+            filename,
+            content,
+            incremental=incremental,
+            skip_hash=skip_hash,
+        )
+        if res["file"] is not None:
+            return res["file"]
+        return self.get_file(file_id)
 
     def delete_file(self, file_id: int) -> None:
         """删除文件（连同它下面的词条）。不可逆，调用方必须先确认。"""
@@ -740,6 +804,27 @@ class ParaTranzClient:
             ids.extend(part_ids)
             reported += part_reported
         return BatchWrite(ids, reported=reported)
+
+    def batch_delete_strings(self, string_ids: Sequence[int], *, chunk: int = BATCH_LIMIT) -> int:
+        """批量删除词条（`PUT /strings` `op="delete"`，仅管理员可用）。
+
+        平台实测：成功返回纯文本/JSON `"OK"`，无逐条 id 列表。
+        返回实际提交删除的去重 id 数量。
+        """
+        uniq = list(dict.fromkeys(int(i) for i in string_ids))
+        if not uniq:
+            return 0
+        deleted = 0
+        for i in range(0, len(uniq), chunk):
+            part = uniq[i : i + chunk]
+            self.request(
+                "PUT",
+                "/projects/{projectId}/strings",
+                json_body={"op": "delete", "id": part},
+                idempotent=False,
+            )
+            deleted += len(part)
+        return deleted
 
     def create_strings(
         self,

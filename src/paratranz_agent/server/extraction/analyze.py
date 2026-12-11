@@ -237,6 +237,8 @@ def analyze_game_dir(
         }
     )
 
+    from .sync import detect_game_version
+
     return {
         "game_dir": str(g),
         "files": total,
@@ -244,6 +246,7 @@ def analyze_game_dir(
         "by_ext": dict(sorted(ext_count.items(), key=lambda kv: -kv[1])[:15]),
         "markers": markers,
         "engine_guess": guess,
+        "detected_version": detect_game_version(g),
         "sample": sample,
         "json_schema": json_schema,
     }

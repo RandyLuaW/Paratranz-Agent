@@ -854,6 +854,130 @@ def watch(
     ctx.close()
 
 
+@app.command("project-version")
+def project_version_cmd(
+    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    game: Optional[str] = typer.Option(None, "--game", help="兼容的目标游戏版本（extra.compatible）"),
+    project: Optional[str] = typer.Option(None, "--project", help="汉化/项目当前版本号（extra.version）"),
+    dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认只预览；加 --yes 才真正写入平台"),
+    mock: bool = typer.Option(False, "--mock"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """读取或更新 ParaTranz 项目设置中的游戏版本与项目版本号。"""
+    ctx = _ctx(config, mock)
+    info = ctx.client.get_project()
+    before = {"game_version": info.game_version, "project_version": info.project_version}
+    if game is None and project is None:
+        out = {"ok": True, "updated": False, "before": before, "after": before}
+        if as_json:
+            _emit(out, True)
+        else:
+            console.print(
+                f"项目 [bold]{info.name}[/bold]（#{info.id}）："
+                f"游戏版本 = [cyan]{before['game_version'] or '（未设置）'}[/cyan]，"
+                f"项目版本 = [cyan]{before['project_version'] or '（未设置）'}[/cyan]"
+            )
+        ctx.close()
+        return
+
+    planned = {
+        "game_version": game.strip() if game is not None else before["game_version"],
+        "project_version": project.strip() if project is not None else before["project_version"],
+    }
+    if dry_run:
+        out = {"ok": True, "updated": False, "dry_run": True, "before": before, "after": planned}
+        if as_json:
+            _emit(out, True)
+        else:
+            console.print(
+                f"[yellow]dry-run[/yellow] 将更新版本："
+                f"游戏版本 {before['game_version'] or '(空)'} → {planned['game_version'] or '(空)'}，"
+                f"项目版本 {before['project_version'] or '(空)'} → {planned['project_version'] or '(空)'}（加 --yes 生效）"
+            )
+        ctx.close()
+        return
+
+    updated = ctx.client.update_project_version(game_version=game, project_version=project)
+    after = {"game_version": updated.game_version, "project_version": updated.project_version}
+    out = {"ok": True, "updated": True, "dry_run": False, "before": before, "after": after}
+    if as_json:
+        _emit(out, True)
+    else:
+        console.print(
+            f"[green]已更新[/green] 游戏版本={after['game_version'] or '(空)'}，"
+            f"项目版本={after['project_version'] or '(空)'}"
+        )
+    ctx.close()
+
+
+@app.command("sync-extraction")
+def sync_extraction_cmd(
+    extraction_id: str = typer.Argument(..., help="新版提取记录 ID"),
+    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    mode: str = typer.Option("incremental", "--mode", help="incremental 仅增改 / sync 全量增删对齐"),
+    layout: str = typer.Option("mirror", "--layout", help="mirror 1:1 镜像 / single 单文件对齐"),
+    path: str = typer.Option("", "--path", help="镜像模式的平台目录前缀"),
+    file_id: Optional[int] = typer.Option(None, "--file-id", help="单文件模式目标文件 ID"),
+    migrate: str = typer.Option("cross_file", "--migrate", help="译文迁移：cross_file / same_file / off"),
+    migrated_stage: str = typer.Option("preserve", "--migrated-stage", help="迁移阶段：preserve / translated"),
+    orig_policy: str = typer.Option("keep_disputed", "--orig-policy", help="原文变更：keep_disputed / reset_untranslated / keep_untranslated"),
+    delete_removed_files: bool = typer.Option(False, "--delete-removed-files", help="删除新版已移除的平台文件（危险）"),
+    game_version: Optional[str] = typer.Option(None, "--game-version", help="同步成功后写入的游戏版本号"),
+    project_version: Optional[str] = typer.Option(None, "--project-version", help="同步成功后写入的项目版本号"),
+    force: bool = typer.Option(False, "--force", help="忽略提取校验错误"),
+    dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认只预览；加 --yes 才真正写入平台"),
+    mock: bool = typer.Option(False, "--mock"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """将新版游戏提取结果与平台增/减量同步、无损迁移译文并可选更新版本号。"""
+    from .server.extraction import execute_version_sync
+
+    ctx = _ctx(config, mock)
+    try:
+        res = execute_version_sync(
+            ctx.client,
+            ctx.cfg.state_path,
+            extraction_id,
+            store=ctx.store,
+            mode=mode,
+            layout=layout,
+            path=path,
+            file_id=file_id,
+            migrate_translations=migrate,
+            migrated_stage=migrated_stage,
+            original_change_policy=orig_policy,
+            delete_removed_files=delete_removed_files,
+            game_version=game_version,
+            project_version=project_version,
+            force=force,
+            dry_run=dry_run,
+            log=(None if as_json else lambda m, lv: err_console.print(f"[{lv}] {m}")),
+        )
+    except Exception as exc:  # noqa: BLE001
+        ctx.close()
+        console.print(f"[red]同步失败：{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        _emit(res, True)
+    else:
+        t = res.get("totals") or {}
+        console.print(
+            f"{'[yellow]预览[/yellow]' if dry_run else '[green]同步完成[/green]'}："
+            f"新建文件 {t.get('files_create', 0)} · 更新文件 {t.get('files_update', 0)} · "
+            f"已移除文件 {t.get('files_removed', 0)} · 新增词条 {t.get('strings_added', 0)} · "
+            f"原文变更 {t.get('strings_changed_original', 0)} · 消失词条 {t.get('strings_removed', 0)} · "
+            f"无损迁移 {t.get('strings_migrated', 0)}"
+        )
+        if dry_run:
+            console.print("[yellow]dry-run 未改动平台，确认无误后加 --yes 执行[/yellow]")
+        elif not res.get("ok", True):
+            console.print(f"[red]同步存在 {res.get('failed_count', 0)} 项失败，请检查上述日志[/red]")
+    ctx.close()
+    if not dry_run and not res.get("ok", True):
+        raise typer.Exit(1)
+
+
 def main() -> None:  # pragma: no cover
     app()
 
