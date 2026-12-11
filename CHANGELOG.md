@@ -2,6 +2,27 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.4.0
+
+> 2026-12-12。相对 v0.3.9：新增目标游戏版本更新的增/减量同步引擎、重构提取器后的跨 Key 无损译文迁移机制，以及 ParaTranz 项目版本号（游戏兼容版本与汉化版本）自动维护能力。
+
+**新增：目标游戏版本更新增/减量同步引擎（`extraction_sync`）**
+
+- **双模式 × 双布局同步**：支持 `incremental`（仅增改，安全默认，保留旧词条）与 `sync`（全量增删对齐，清理新版中已消失的词条）；支持 `mirror`（按原游戏目录 1:1 镜像，可通过目录前缀 `path` 隔离同步范围）与 `single`（单文件对齐指定 `file_id`）。
+- **重构提取器跨 Key 无损译文迁移**：当游戏结构调整或重构提取器导致 Key 漂移（点号路径改 RFC 6901、脚本行号移动、数组下标位移或拆/合文件）时，支持同文件与跨文件确定性精确原文匹配迁移（保留原审核阶段或统一降为已翻译待校对）；自动排除 `stage=2` 打回条目，遇到「同一原文对应多份不同译文」的歧义情况绝不猜测并显式列入报告。
+- **同 Key 原文变更三档策略与删前 TM 保底**：支持 `keep_disputed`（默认，保留旧译文并标 `stage=2` 有疑问便于对照修订）、`reset_untranslated`（清空旧译文重置未翻译）与 `keep_untranslated`（保留旧译文待重翻）；所有受删减或变更影响的既有译文在落盘前强制沉淀至本地 SQLite 翻译记忆（TM），杜绝裸删丢失。
+- **防误删风险闸门与同口径归一**：默认不删除新版中已移除的平台文件，需显式开启 `delete_removed_files`；凡涉及真实删词条或删文件的同步，在路由层与工具层均设 `accept_risk` 硬闸门（WebUI 配 5 秒倒计时确认弹窗），并归入 `("project", "strings")` 资源互斥域；原文比对与迁移索引统一做 CRLF 与首尾空白归一，避免换行符差异触发误判。
+
+**新增：ParaTranz 项目版本号维护与游戏版本自动嗅探（`project_version`）**
+
+- **平台版本号安全读写**：`ProjectInfo` 与项目概览透出 `game_version`（`extra.compatible`）与 `project_version`（`extra.version`）；新增 `client.update_project_version()`，先读取完整 `extra` 深拷贝合并再写回，绝不清空或覆盖既有项目设置；支持 `PUT /api/project/version` 独立快捷维护与版本同步成功后自动联动更新（任一文件同步失败或任务取消时自动跳过版本改写，防止版本错标）。
+- **五级只读版本嗅探**：目录画像（`analyze_game_dir`）与版本同步预览自动探测 `package.json`、Ren'Py `options.rpy`、RPG Maker `System.json`、`version.txt`/`VERSION` 及目录名中的版本号作为建议预填值。
+
+**底座、CLI 与 WebUI 完善**
+
+- **平台接口与离线假平台补齐**：`client.py` 新增 `update_file_raw()`（支持 `incremental`/`skip_hash` 与 `hashMatched` 短路处理）与 `batch_delete_strings()`（`PUT /strings` `op="delete"`）；`FakeParaTranz` 1:1 补齐对应端点与语义。
+- **WebUI 与 CLI 全链路接入**：概览页顶部与状态卡展示当前游戏版本与项目版本并提供「版本号」维护弹窗；提取详情页新增「版本同步」完整工作台（含差异分析预览、迁移/原文变更/歧义抽样折叠、单文件模式冷启动自动拉取文件列表）并补齐全部英文 i18n 词条；CLI 新增 `ptz project-version` 与 `ptz sync-extraction`（默认 `--dry-run`，`--yes` 生效，失败返回非零退出码）。
+
 ## v0.3.9
 
 > 2026-12-12。相对 v0.3.8：升级源码许可至 v1.2（补齐网络服务修改版源码披露条款），清零 9 项架构与体验待办——规范标题归一与围栏修复、任务/SSE/HTTP 异常全链路脱敏、预算月度索引聚合、提取器 OS 级资源护栏、术语与规范实时进度、词条跨页/整文件检索、概览同快照口径一致、账本 v7 按文件批量下钻，以及开源协作模板与最新界面截图。
