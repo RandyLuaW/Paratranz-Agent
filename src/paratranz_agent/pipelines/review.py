@@ -424,6 +424,9 @@ class ReviewPipeline:
 
         # 术语表只取一次：QA 与每批 prompt 的 glossary 共用同一份快照
         terms = self.store.term_all()
+        # 待复核队列已放行的译文快照：与 `BlockedReviewPipeline` 口径对齐，
+        # 避免把经 Agent/人工确认放行的无害重复代词省略重新打回 stage=2
+        approved_blocked = self.store.blocked_approved_translations(project=self.client.project_id)
         block_on = Severity.parse(cfg.block_on)
 
         dispute_ids: list[int] = []
@@ -466,6 +469,7 @@ class ReviewPipeline:
                 block_on=block_on,
                 length_ratio_limit=cfg.length_ratio_limit,
                 ascii_ratio_limit=cfg.ascii_ratio_limit,
+                safe_placeholders=(approved_blocked.get(s.id) == s.translation),
             )
             if not rep.ok:
                 dispute_ids.append(s.id)

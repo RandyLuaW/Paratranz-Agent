@@ -60,23 +60,27 @@ WB_MODES = {"mirror": "整包镜像（完整可跑）", "patch": "仅改动文�
 MAX_DETAILS = 50
 MAX_FULL_ISSUES = 2000
 VALID_PLACEHOLDER_MODES = ("strict", "safe", "off")
+# 默认与待复核安全硬护栏（qa.check_blocked_review_safety）对齐：
+# 允许中文自然省略重复纯双花括号数据插值（如 {{girl.pronouns.subject}}），
+# 仍严格拦截大小写错、多余占位符、控制流/格式标签丢失与空译文。
+DEFAULT_PLACEHOLDER_MODE = "safe"
 
 
 def normalize_placeholder_mode(raw: Any) -> str:
-    """将 `check_placeholders` 入参归一为 `strict` / `safe` / `off`（向后兼容 bool）。"""
+    """将 `check_placeholders` 入参归一为 `safe` / `strict` / `off`（向后兼容 bool）。"""
     if raw is None or raw is True:
-        return "strict"
+        return DEFAULT_PLACEHOLDER_MODE
     if raw is False:
         return "off"
     if isinstance(raw, str):
         v = raw.strip().lower()
-        if v in ("", "1", "true", "yes", "on", "strict"):
-            return "strict"
-        if v in ("safe", "semantic", "relaxed"):
+        if v in ("", "1", "true", "yes", "on", "safe", "semantic", "relaxed"):
             return "safe"
+        if v == "strict":
+            return "strict"
         if v in ("0", "false", "no", "off"):
             return "off"
-    raise ValueError(f"非法的占位符校验模式：{raw!r}（可选 strict / safe / off）")
+    raise ValueError(f"非法的占位符校验模式：{raw!r}（可选 safe / strict / off）")
 
 # 每复制多少个文件报一次进度（整包镜像可能是几万个文件）
 COPY_LOG_EVERY = 500
@@ -271,7 +275,7 @@ def run_writeback(
     platform_file: int | None = None,
     only_files: Sequence[str] | None = None,
     special_dir: str | Path = "",
-    check_placeholders: bool | str = True,
+    check_placeholders: bool | str = DEFAULT_PLACEHOLDER_MODE,
     syntax_check: bool = True,
     log: Callable[[str], None] | None = None,
 ) -> WritebackReport:
@@ -280,7 +284,9 @@ def run_writeback(
     `mode`：`mirror`=目标目录是完整可跑的游戏（未改动文件直接复制）；
     `patch`=只放被改动的文件。
     `special_dir`：可选静态特例目录（如中文字体、汉化贴图），校验无路径穿越后在回写末叠加复制。
-    `check_placeholders`：默认开启，复用 `qa.check_placeholders` 拦截占位符被改坏的译文。
+    `check_placeholders`：默认 `safe`（与待复核安全护栏 `qa.check_blocked_review_safety` 口径对齐，
+    放行零多余/大小写正确的纯双花括号重复代词省略，仍严拦控制流/格式标签丢失与大小写错）；
+    可显式设为 `strict` 或 `off`。
     `syntax_check`：默认开启，对 JSON/Python/JS/Lua 在落盘前做无副作用语法校验（带原文件基线比对）。
     """
     say = log or (lambda _m: None)

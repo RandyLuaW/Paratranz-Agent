@@ -948,6 +948,25 @@ ON CONFLICT(project, string_id) DO UPDATE SET
             self.db.commit()
             return int(cur.rowcount or 0)
 
+    def blocked_approved_translations(self, *, project: int | None = None) -> dict[int, str]:
+        """返回当前项目中已由待复核放行（`status='approved'`）的 `{string_id: translation}`。
+
+        供校对流水线对齐口径：仅当平台上当前译文与待复核放行译文精确一致时，
+        才对纯双花括号重复代词省略免于回打 `stage=2`；若后续被改坏仍硬拦。
+        """
+        proj = int(project) if project is not None else None
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT string_id, translation FROM blocked_queue"
+                " WHERE status = 'approved' AND (? IS NULL OR project IN (0, ?))",
+                (proj, proj),
+            ).fetchall()
+        return {
+            int(r["string_id"]): str(r["translation"] or "")
+            for r in rows
+            if str(r["translation"] or "").strip()
+        }
+
     def blocked_pending_string_ids(self, *, project: int | None = None) -> set[int]:
         """返回当前项目中处于 `pending` 状态的待复核词条 `string_id` 集合。
 

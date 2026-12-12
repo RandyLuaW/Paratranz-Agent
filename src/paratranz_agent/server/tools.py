@@ -32,7 +32,7 @@ from .jobs import ToolFailed, current_job
 from .logs import LogStore
 from .params import as_bool, as_int
 from .redact import make_redactor
-from .settings import RuntimeSettings, SettingsStore, join_ref
+from .settings import RuntimeSettings, SettingsStore, join_ref, normalize_reasoning_effort
 from .usage import BudgetConfig, UsageStore
 
 # --------------------------------------------------------------- 危险动作闸门
@@ -87,6 +87,12 @@ class AppContext:
         self._llm_fps: dict[str, tuple] = {}
         self._cfg_cache: tuple[RuntimeSettings, str, AgentConfig] | None = None
         self._fingerprint: tuple | None = None
+        self._closers: list[Callable[[], None]] = []
+
+    def register_closer(self, fn: Callable[[], None]) -> None:
+        """登记随 AppContext.close() 一起释放的资源回调（如 HubEngine SQLite 句柄）。"""
+        with self._lock:
+            self._closers.append(fn)
 
     @property
     def settings(self) -> RuntimeSettings:
@@ -215,8 +221,14 @@ class AppContext:
             return UnavailableLLM(f"源 {p.id} 没有填写 API Key，无法测试连接。")
         return self._build_llm(p, m)
 
-    def llm_for(self, task: str = "") -> BaseLLM:
-        """按任务取模型实例。
+    def llm_for(
+        self,
+        task: str = "",
+        *,
+        model_ref: str = "",
+        reasoning_effort: str | None = None,
+    ) -> BaseLLM:
+        """按任务（及可选会话级覆盖）取模型实例。
 
         解析不出可用模型时返回带**具体原因**的 `UnavailableLLM`
         （路由指向的模型被停用 / 源停用 / 目标不存在 / 没填 Key），而不是
@@ -226,10 +238,28 @@ class AppContext:
         主模型**运行时**失败才切下一个，每次切换写一条 warn 日志
         （随任务日志一起落盘，不然就是「悄悄换了模型」）。
         """
-        chain = self.settings.chain_for(task)
-        if not chain:
-            return UnavailableLLM(self.settings.routing_problem(task))
-        items = [(join_ref(p.id, m.id), self._build_llm(p, m)) for p, m in chain]
+        s = self.settings
+        if model_ref:
+            chain = s.chain_for_ref(model_ref)
+            if not chain:
+                return UnavailableLLM(s.ref_problem(model_ref))
+        else:
+            chain = s.chain_for(task)
+            if not chain:
+                return UnavailableLLM(s.routing_problem(task))
+
+        if reasoning_effort is not None and reasoning_effort != "":
+            eff = normalize_reasoning_effort(reasoning_effort)
+        else:
+            eff = s.effort_for(task)
+
+        items = [
+            (
+                join_ref(p.id, m.id),
+                self._build_llm(p, m, reasoning_effort=eff) if eff else self._build_llm(p, m),
+            )
+            for p, m in chain
+        ]
         if len(items) == 1:
             return items[0][1]
         return FallbackLLM(items, on_switch=self._on_llm_switch)
@@ -241,22 +271,24 @@ class AppContext:
             source="model",
         )
 
-    def _build_llm(self, p, m) -> BaseLLM:
+    def _build_llm(self, p, m, *, reasoning_effort: str = "") -> BaseLLM:
         # 并发调用（多个 worker 同时首批）时，`_llms` 的读写必须加锁：
         # 无锁时可能建出两份实例，用量记账与 json 协商结果会分裂
         with self._lock:
-            return self._build_llm_locked(p, m)
+            return self._build_llm_locked(p, m, reasoning_effort=reasoning_effort)
 
-    def _build_llm_locked(self, p, m) -> BaseLLM:
+    def _build_llm_locked(self, p, m, *, reasoning_effort: str = "") -> BaseLLM:
         ref = join_ref(p.id, m.id)
+        eff = (reasoning_effort or "").strip().lower()
+        cache_key = f"{ref}@@{eff}" if eff else ref
         fp = (
             p.base_url, p.api_key, m.id, m.temperature, m.max_tokens,
-            p.timeout, p.max_retries, p.concurrency, p.proxy,
+            p.timeout, p.max_retries, p.concurrency, p.proxy, eff,
             tuple(sorted((m.extra_params or {}).items())),
             tuple(sorted((p.headers or {}).items())),
         )
-        cached = self._llms.get(ref)
-        if cached is not None and self._llm_fps.get(ref) == fp:
+        cached = self._llms.get(cache_key)
+        if cached is not None and self._llm_fps.get(cache_key) == fp:
             return cached
         llm = build_llm(
             LLMCfg(
@@ -268,14 +300,15 @@ class AppContext:
                 timeout=p.timeout,
                 max_retries=p.max_retries,
                 concurrency=p.concurrency,
+                reasoning_effort=eff,
                 extra_params=dict(m.extra_params or {}),
                 headers=dict(p.headers or {}),
                 proxy=p.proxy or "",
             )
         )
         llm.on_usage = self._on_usage
-        self._llms[ref] = llm
-        self._llm_fps[ref] = fp
+        self._llms[cache_key] = llm
+        self._llm_fps[cache_key] = fp
         return llm
 
     @property
@@ -311,6 +344,14 @@ class AppContext:
         _guard(self)
 
     def close(self) -> None:
+        with self._lock:
+            closers = list(self._closers)
+            self._closers.clear()
+        for fn in closers:
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
         with self._lock:
             if self._client:
                 self._client.close()
@@ -1552,7 +1593,7 @@ def tool_writeback(
     dry_run: Any = None,
     platform_file: int = 0,
     special_dir: str = "",
-    check_placeholders: Any = True,
+    check_placeholders: Any = None,
     syntax_check: Any = True,
     job=None,
     runner=None,
@@ -1577,7 +1618,12 @@ def tool_writeback(
     # 这样 `POST /api/jobs` 直投也不会绕过它。
     dry = _dry_of(ctx, {"dry_run": dry_run})
     in_place_flag = as_bool(in_place, name="in_place")
-    ph_mode = normalize_placeholder_mode(True if check_placeholders is None else check_placeholders)
+    raw_ph = (
+        getattr(s, "writeback_placeholder_mode", "safe")
+        if check_placeholders is None
+        else check_placeholders
+    )
+    ph_mode = normalize_placeholder_mode(raw_ph)
     syntax_flag = as_bool(
         True if syntax_check is None else syntax_check,
         name="syntax_check",
@@ -2049,7 +2095,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                    "out_dir": "输出目录（空=游戏目录旁的 <游戏目录>_cn）",
                    "mode": "mirror 整包镜像 / patch 仅改动文件",
                    "special_dir": "静态特例目录（字体/图片，可选）",
-                   "check_placeholders": "占位符校验模式：strict 严格 / safe 放行无害重复代词省略 / off 关闭",
+                   "check_placeholders": "占位符校验模式：safe 安全放行（默认，与待复核口径对齐）/ strict 严格一致 / off 关闭",
                    "syntax_check": "回写后做语法校验（默认 true）",
                    "in_place": "原地修改游戏文件（危险，需 accept_risk）",
                    "dry_run": "仅预览，不落盘"},

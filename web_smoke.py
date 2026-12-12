@@ -845,7 +845,7 @@ def main() -> int:
         check("有 provider（自动迁移）", len(d["providers"]) >= 1,
               str([p["id"] for p in d["providers"]]))
         check("每个源带 models 数组", all("models" in p for p in d["providers"]))
-        check("任务清单 7 项", len(d["tasks"]) == 7, str([t["id"] for t in d["tasks"]]))
+        check("任务清单 8 项（含 agent_sub）", len(d["tasks"]) == 8 and any(t["id"] == "agent_sub" for t in d["tasks"]), str([t["id"] for t in d["tasks"]]))
         check("凭据只回尾号",
               all(("api_key" not in p) and ("masked_key" in p) for p in d["providers"]))
 
@@ -917,7 +917,7 @@ def main() -> int:
 
         print("\n== 提示词 ==")
         d = c.get("/api/prompts").json()
-        check("7 个环节", len(d["tasks"]) == 7, str([t["id"] for t in d["tasks"]]))
+        check("8 个环节（含 agent_sub）", len(d["tasks"]) == 8 and any(t["id"] == "agent_sub" for t in d["tasks"]), str([t["id"] for t in d["tasks"]]))
         check("默认值非空", all(d["defaults"].get(t["id"]) for t in d["tasks"]))
         check("初始未自定义", not any(d["prompts"][t["id"]] for t in d["tasks"]))
 
@@ -1682,6 +1682,44 @@ def main() -> int:
         check("批量空 ids 被拒（400）",
               c.post("/api/strings/batch", json={"ids": [], "action": "stage",
                                                  "stage": 3}).status_code == 400, "")
+
+        print("\n== Agent 中台（Phase 1~3）==")
+        hinfo = c.get("/api/hub/info")
+        hinfo_j = hinfo.json()
+        check("中台信息端点可用", hinfo.status_code == 200 and hinfo_j.get("ok") is True)
+        check("中台返回可选模型列表与思考档位",
+              isinstance(hinfo_j.get("available_models"), list)
+              and len(hinfo_j.get("reasoning_efforts") or []) >= 6)
+        htools = {t["name"] for t in (hinfo_j.get("tools") or [])}
+        check(
+            "中台挂载全三阶段工具",
+            {"get_project_overview", "run_software_tool", "delegate_subagent", "update_task_plan",
+             "read_tool_artifact", "game_tree", "run_local_command", "set_custom_qa_rules", "software_patch"} <= htools,
+            f"共 {len(htools)} 个工具",
+        )
+        check("中台静态脚本 hub.js 可达", c.get("/static/hub.js").status_code == 200)
+        hs = c.post("/api/hub/sessions", json={"title": "冒烟会话"})
+        check("中台新建会话", hs.status_code == 200 and bool(hs.json().get("session", {}).get("id")))
+        hsid = hs.json()["session"]["id"]
+        hdet = c.get(f"/api/hub/sessions/{hsid}")
+        check("中台会话详情含上下文遥测与生效模型",
+              hdet.status_code == 200
+              and isinstance(hdet.json().get("context"), dict)
+              and isinstance(hdet.json().get("effective_llm"), dict))
+        hpatch = c.patch(f"/api/hub/sessions/{hsid}", json={"reasoning_effort": "high"})
+        check("中台会话快速切换思考档位",
+              hpatch.status_code == 200
+              and hpatch.json().get("effective_llm", {}).get("effort") == "high")
+        check("中台非法思考档位返回 400",
+              c.patch(f"/api/hub/sessions/{hsid}", json={"reasoning_effort": "bogus"}).status_code == 400)
+        check("中台上下文查询与压缩端点可用",
+              c.get(f"/api/hub/sessions/{hsid}/context").status_code == 200
+              and c.post(f"/api/hub/sessions/{hsid}/compact").status_code == 200)
+        check("中台项目记忆读写", c.put("/api/hub/memory", json={"content": "# 冒烟记忆"}).status_code == 200
+              and "冒烟记忆" in c.get("/api/hub/memory").json().get("content", ""))
+        check("Layer 1 定制快照可读", c.get("/api/hub/customizations").status_code == 200)
+        check("Layer 2 自修改默认关闭", c.get("/api/hub/self-patches").json().get("enabled") is False)
+        check("中台删除会话", c.delete(f"/api/hub/sessions/{hsid}").status_code == 200)
 
         print("\n== 最终状态 ==")
         p2 = c.get("/api/project").json()["progress"]

@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import IntEnum
 from functools import lru_cache
+from typing import Any
 
 
 class Severity(IntEnum):
@@ -141,15 +143,110 @@ def _token_multiset(pattern: re.Pattern[str], text: str, *, norm=None) -> dict[s
     return out
 
 
+# ---------------------------------------------------------------- Layer 1 热插拔定制规则
+_CUSTOM_LOCK = threading.RLock()
+_CUSTOM_EXTRA_PLACEHOLDERS: list[tuple[str, re.Pattern[str]]] = []
+_CUSTOM_IGNORE_TOKENS: set[str] = set()
+_CUSTOM_IGNORE_PATTERNS: list[re.Pattern[str]] = []
+_CUSTOM_FORBIDDEN: list[tuple[re.Pattern[str], Severity, str, str]] = []
+
+
+def set_custom_qa_rules(rules: dict[str, Any] | None) -> None:
+    """加载或清空 Layer 1 热插拔自定义 QA 规则（由定制层唯一入口调用）。
+
+    支持三类声明式规则：
+    - `extra_placeholders`: 额外占位符正则列表（如 `["@\\\\[[^\\\\]]+\\\\]"]`），要求原译文重数一致；
+    - `ignore_placeholders`: 免检占位符精确值或 `re:<正则>` 列表（用于排除特定游戏误报）；
+    - `forbidden_patterns`: 译文禁用模式列表 `[{pattern, message, severity?, hint?}]`。
+    """
+    extra: list[tuple[str, re.Pattern[str]]] = []
+    ign_exact: set[str] = set()
+    ign_re: list[re.Pattern[str]] = []
+    forbid: list[tuple[re.Pattern[str], Severity, str, str]] = []
+
+    if isinstance(rules, dict):
+        for idx, raw_pat in enumerate(rules.get("extra_placeholders") or [], 1):
+            s = str(raw_pat or "").strip()
+            if not s:
+                continue
+            try:
+                extra.append((f"custom{idx}", re.compile(s)))
+            except re.error:
+                continue
+        for raw_ign in rules.get("ignore_placeholders") or []:
+            s = str(raw_ign or "").strip()
+            if not s:
+                continue
+            if s.startswith("re:"):
+                try:
+                    ign_re.append(re.compile(s[3:]))
+                except re.error:
+                    continue
+            else:
+                ign_exact.add(s)
+        for item in rules.get("forbidden_patterns") or []:
+            if not isinstance(item, dict):
+                continue
+            pat_s = str(item.get("pattern") or "").strip()
+            if not pat_s:
+                continue
+            try:
+                rx = re.compile(pat_s)
+            except re.error:
+                continue
+            sev = Severity.parse(str(item.get("severity") or "warn"))
+            msg = str(item.get("message") or f"译文命中自定义禁用模式: {pat_s}")
+            hint = str(item.get("hint") or "来自项目 Layer 1 自定义 QA 规则")
+            forbid.append((rx, sev, msg, hint))
+
+    with _CUSTOM_LOCK:
+        _CUSTOM_EXTRA_PLACEHOLDERS.clear()
+        _CUSTOM_EXTRA_PLACEHOLDERS.extend(extra)
+        _CUSTOM_IGNORE_TOKENS.clear()
+        _CUSTOM_IGNORE_TOKENS.update(ign_exact)
+        _CUSTOM_IGNORE_PATTERNS.clear()
+        _CUSTOM_IGNORE_PATTERNS.extend(ign_re)
+        _CUSTOM_FORBIDDEN.clear()
+        _CUSTOM_FORBIDDEN.extend(forbid)
+
+
+def _is_ignored_placeholder(tok: str) -> bool:
+    if tok in _CUSTOM_IGNORE_TOKENS:
+        return True
+    return any(rx.search(tok) for rx in _CUSTOM_IGNORE_PATTERNS)
+
+
+def check_custom_rules(src: str, dst: str) -> list[Issue]:
+    """执行 Layer 1 自定义禁用模式规则（异常隔离，不影响内置规则）。"""
+    with _CUSTOM_LOCK:
+        forbid = list(_CUSTOM_FORBIDDEN)
+    if not forbid or not dst:
+        return []
+    issues: list[Issue] = []
+    for rx, sev, msg, hint in forbid:
+        if rx.search(dst):
+            issues.append(Issue("custom_forbidden", sev, msg, hint))
+    return issues
+
+
 def check_placeholders(src: str, dst: str) -> list[Issue]:
     issues: list[Issue] = []
-    for name, pat, norm in (
+    with _CUSTOM_LOCK:
+        extra_pats = list(_CUSTOM_EXTRA_PLACEHOLDERS)
+        has_ignores = bool(_CUSTOM_IGNORE_TOKENS or _CUSTOM_IGNORE_PATTERNS)
+    checks: list[tuple[str, re.Pattern[str], Any]] = [
         ("rm", RM_TOKENS, None),
         ("generic", GENERIC_TOKENS, _norm_token),
         ("twee", TWEE_VAR, None),
-    ):
+        *((name, pat, None) for name, pat in extra_pats),
+    ]
+    for name, pat, norm in checks:
         a = _token_multiset(pat, src, norm=norm)
         b = _token_multiset(pat, dst, norm=norm)
+        if has_ignores:
+            with _CUSTOM_LOCK:
+                a = {k: v for k, v in a.items() if not _is_ignored_placeholder(k)}
+                b = {k: v for k, v in b.items() if not _is_ignored_placeholder(k)}
         missing = {k: v for k, v in a.items() if b.get(k, 0) < v}
         extra = {k: v for k, v in b.items() if a.get(k, 0) < v}
         if missing:
@@ -194,13 +291,22 @@ def check_blocked_review_safety(src: str, dst: str) -> list[str]:
     reasons: list[str] = []
     if not (dst or "").strip():
         return ["译文为空"]
-    for name, pat, norm in (
+    with _CUSTOM_LOCK:
+        extra_pats = list(_CUSTOM_EXTRA_PLACEHOLDERS)
+        has_ignores = bool(_CUSTOM_IGNORE_TOKENS or _CUSTOM_IGNORE_PATTERNS)
+    checks: list[tuple[str, re.Pattern[str], Any]] = [
         ("rm", RM_TOKENS, None),
         ("generic", GENERIC_TOKENS, _norm_token),
         ("twee", TWEE_VAR, None),
-    ):
+        *((name, pat, None) for name, pat in extra_pats),
+    ]
+    for name, pat, norm in checks:
         a = _token_multiset(pat, src, norm=norm)
         b = _token_multiset(pat, dst, norm=norm)
+        if has_ignores:
+            with _CUSTOM_LOCK:
+                a = {k: v for k, v in a.items() if not _is_ignored_placeholder(k)}
+                b = {k: v for k, v in b.items() if not _is_ignored_placeholder(k)}
         missing = sorted(k for k, v in a.items() if b.get(k, 0) < v)
         extra = sorted(k for k, v in b.items() if a.get(k, 0) < v)
         if extra:
@@ -402,10 +508,16 @@ def run_qa(
     block_on: Severity = Severity.ERROR,
     length_ratio_limit: float = 3.5,
     ascii_ratio_limit: float = 0.55,
+    safe_placeholders: bool = False,
 ) -> QAReport:
     rep = QAReport()
+    ph_issues = check_placeholders(src, dst)
+    if safe_placeholders and ph_issues and not check_blocked_review_safety(src, dst):
+        # 已经待复核放行且通过安全硬护栏（零 extra、大小写一致、无控制/格式标签丢失）：
+        # 不再因纯双花括号重复代词的自然省略重新打回 stage=2
+        ph_issues = [i for i in ph_issues if i.rule != "placeholder_missing_generic"]
     for issue in (
-        *check_placeholders(src, dst),
+        *ph_issues,
         *check_whitespace(src, dst),
         *check_numbers(src, dst),
         *check_untranslated(src, dst, ascii_ratio_limit=ascii_ratio_limit),
@@ -413,6 +525,7 @@ def run_qa(
         *check_terms(src, dst, terms or {}),
         *check_punctuation(dst),
         *check_control_balance(src, dst),
+        *check_custom_rules(src, dst),
     ):
         rep.add(issue)
     return rep.finalize(block_on)

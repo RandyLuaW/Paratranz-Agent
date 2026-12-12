@@ -160,6 +160,7 @@ function wireBrowseButtons(scope) {
 /* ------------------------------------------------------------------ 视图元信息 */
 const VIEWS = {
   overview:   { group: '工作台', name: '概览' },
+  hub:        { group: '工作台', name: 'Agent 中台' },
   jobs:       { group: '工作台', name: '任务' },
   strings:    { group: '工作台', name: '词条' },
   blocked:    { group: '工作台', name: '待复核' },
@@ -371,6 +372,8 @@ function connectSSE() {
     } else if (data.type === 'settings') {
       state.settings = data.settings;
       $('#dryRun').checked = !!data.settings.dry_run;
+    } else if (data.type && String(data.type).startsWith('hub_')) {
+      if (typeof handleHubSSE === 'function') handleHubSSE(data);
     }
   };
 }
@@ -395,6 +398,7 @@ function render() {
   const main = $('#main');
   const v = state.view;
   if (v === 'overview') renderOverview(main);
+  else if (v === 'hub') { if (typeof renderHub === 'function') renderHub(main); }
   else if (v === 'jobs') renderJobs(main);
   else if (v === 'strings') renderStrings(main);
   else if (v === 'blocked') renderBlocked(main);
@@ -508,7 +512,10 @@ function renderOverview(main) {
       </div>
 
       <div>
-        <h3>给 Agent 下指令</h3>
+        <div class="row" style="align-items:center;justify-content:space-between;margin-top:16px;margin-bottom:8px">
+          <h3 style="margin:0">给 Agent 下指令</h3>
+          <button class="btn sm" id="goAgentHub">打开 Agent 中台 →</button>
+        </div>
         <div class="card">
           <div class="agent-box">
             <textarea class="field" id="agentText"
@@ -551,6 +558,14 @@ function renderOverview(main) {
   if (spBtn) spBtn.onclick = () => triggerSyncProgress(spBtn);
   const verBtn = $('#editProjVer');
   if (verBtn) verBtn.onclick = () => openProjectVersionDialog(p.project);
+  const goHubBtn = $('#goAgentHub');
+  if (goHubBtn) {
+    goHubBtn.onclick = () => {
+      const txt = ($('#agentText') && $('#agentText').value) || '';
+      if (typeof openHubWithPrompt === 'function') openHubWithPrompt(txt);
+      else switchView('hub');
+    };
+  }
   $('#agentSend').onclick = sendAgent;
   main.querySelectorAll('[data-goto]').forEach((a) => {
     a.onclick = (e) => { e.preventDefault(); switchView(a.dataset.goto); };
@@ -2140,6 +2155,11 @@ function renderSettings(main) {
           </div></div>
         <div class="formrow"><label class="lbl">译文门槛</label>
           <select class="field" id="s_wbstage">${wbStageOptions(s.writeback_min_stage)}</select></div>
+        <div class="formrow"><label class="lbl">默认占位符校验模式</label>
+          <select class="field" id="s_wbph">${wbPhModeOptions(s.writeback_placeholder_mode || WB_DEFAULT_PH_MODE)}</select>
+          <div class="muted" style="font-size:11.5px;margin-top:4px">
+            安全放行与「待复核」口径对齐：放行无害重复代词省略，仍严拦大小写错、多余占位符与控制标签丢失。
+          </div></div>
       </div>
     </div>
 
@@ -2169,10 +2189,11 @@ async function saveSettings() {
     review_pass_stage: Number($('#s_pass').value),
     review_block_on: $('#s_block').value,
     max_strings_per_task: Number($('#s_maxstr').value) || 800,
-    // 回写默认值：弹窗会拿这三项预填，单次回写仍可覆盖
+    // 回写默认值：弹窗会拿这几项预填，单次回写仍可覆盖
     writeback_out_dir: $('#s_wbout').value.trim(),
     writeback_mode: $('#s_wbmode').value,
     writeback_min_stage: Number($('#s_wbstage').value) || 3,
+    writeback_placeholder_mode: ($('#s_wbph') && $('#s_wbph').value) || WB_DEFAULT_PH_MODE,
   };
   const tok = $('#s_token').value.trim();
   if (tok) body.token = tok;
@@ -3332,40 +3353,68 @@ function routingView(d) {
       ${esc(x.label)}${x.disabled ? '（不可用）' : ''}
     </option>`).join('');
 
+  const efforts = (d.reasoning_efforts || []).filter((e) => e.id);
+  const effOpts = (cur) => efforts.map((e) => `
+    <option value="${esc(e.id)}" ${cur === e.id ? 'selected' : ''}>
+      ${esc(L(e, 'label'))}
+    </option>`).join('');
+  const effLabelMap = {};
+  (d.reasoning_efforts || []).forEach((e) => { effLabelMap[e.id] = L(e, 'label'); });
+  const effByTool = d.routing.effort_by_tool || {};
+  const effEffective = d.effective_effort || {};
+
   return `
   <div class="card">
-    <h3 style="margin-top:0">按任务分配模型</h3>
+    <h3 style="margin-top:0">按任务分配模型与思考档位</h3>
     <p class="muted" style="margin-top:-4px;font-size:12px">
-      不同任务对模型要求不同：翻译/校对要语言质量，Agent 意图解析用便宜模型就够。
-      留空表示跟随默认。
+      不同任务可分别指定模型与思考档位（reasoning_effort）：复杂排查/中台编排可用高思考，批量翻译/校对可用低思考或关闭以降低延迟与成本。留空表示跟随默认。
     </p>
     <table>
-      <thead><tr><th style="width:190px">任务</th><th>使用模型</th>
+      <thead><tr><th style="width:175px">任务</th><th>使用模型</th>
+        <th style="width:165px">思考档位</th>
         <th style="width:210px">当前生效</th></tr></thead>
       <tbody>
-        ${d.tasks.map((t) => `<tr>
+        ${d.tasks.map((t) => {
+          const effVal = effEffective[t.id] || '';
+          const effTag = effVal
+            ? `<div class="dim" style="font-size:10.5px;margin-top:2px">思考：${esc(effLabelMap[effVal] || effVal)}</div>`
+            : '';
+          return `<tr>
           <td><b>${esc(L(t, 'label'))}</b>
             <div class="dim mono" style="font-size:10.5px">${esc(t.id)}</div></td>
           <td><select class="field r_sel" data-task="${esc(t.id)}">
             <option value="">（跟随默认）</option>
             ${opts(d.routing.by_tool[t.id] || '')}
           </select></td>
+          <td><select class="field r_eff" data-task="${esc(t.id)}">
+            <option value="">（跟随默认）</option>
+            ${effOpts(effByTool[t.id] || '')}
+          </select></td>
           <td class="mono ${d.effective[t.id] ? '' : 'dim'}" style="font-size:11px">
             ${esc(d.effective[t.id] || '未配置')}
+            ${effTag}
             ${(() => { const n = routeNote(d, t.id);
               return n ? `<div style="font-size:10.5px;color:${n.color};margin-top:2px">${esc(n.text)}</div>` : ''; })()}
           </td>
-        </tr>`).join('')}
+        </tr>`;
+        }).join('')}
       </tbody>
     </table>
   </div>
 
   <div class="card" style="margin-top:12px">
-    <div class="grid c2">
+    <div class="grid c3">
       <div>
         <label class="lbl">默认模型（任务未指定时用）</label>
         <select class="field" id="r_default">
           <option value="">（未设置）</option>${opts(d.routing.default)}
+        </select>
+      </div>
+      <div>
+        <label class="lbl">默认思考档位（任务未指定时用）</label>
+        <select class="field" id="r_default_effort">
+          <option value="">（模型默认 / 不传）</option>
+          ${effOpts(d.routing.default_effort || '')}
         </select>
       </div>
       <div>
@@ -3389,11 +3438,20 @@ function bindRouting(main, d) {
     main.querySelectorAll('.r_sel').forEach((sel) => {
       if (sel.value) byTool[sel.dataset.task] = sel.value;
     });
+    const effortByTool = {};
+    main.querySelectorAll('.r_eff').forEach((sel) => {
+      if (sel.value) effortByTool[sel.dataset.task] = sel.value;
+    });
     const fallback = ($('#r_fallback').value || '')
       .split(',').map((x) => x.trim()).filter(Boolean);
+    const defaultEffort = ($('#r_default_effort') ? $('#r_default_effort').value : '') || '';
     try {
       await api('PUT', '/api/routing', {
-        default: $('#r_default').value, fallback, by_tool: byTool,
+        default: $('#r_default').value,
+        fallback,
+        by_tool: byTool,
+        default_effort: defaultEffort,
+        effort_by_tool: effortByTool,
       });
       toast('路由已保存');
       renderModels(main);
@@ -5112,8 +5170,14 @@ const WB_MODES = [
   { v: 'mirror', label: '整包镜像（完整可跑）' },
   { v: 'patch', label: '仅改动文件' },
 ];
+const WB_PH_MODES = [
+  { v: 'safe', label: '安全放行（默认：与待复核口径对齐，允许无害重复代词省略）' },
+  { v: 'strict', label: '严格一致（任何增删/大小写错均拦截）' },
+  { v: 'off', label: '关闭占位符拦截' },
+];
 const WB_DEFAULT_STAGE = 3;
 const WB_DEFAULT_MODE = 'mirror';
+const WB_DEFAULT_PH_MODE = 'safe';
 const WB_COUNTDOWN_SEC = 5;
 
 function wbStageOptions(cur) {
@@ -5127,19 +5191,27 @@ function wbModeOptions(cur) {
     m.v === cur ? ' selected' : ''}>${esc(m.label)}</option>`).join('');
 }
 
+function wbPhModeOptions(cur) {
+  const val = WB_PH_MODES.some((m) => m.v === cur) ? cur : WB_DEFAULT_PH_MODE;
+  return WB_PH_MODES.map((m) => `<option value="${esc(m.v)}"${
+    m.v === val ? ' selected' : ''}>${esc(m.label)}</option>`).join('');
+}
+
 function wbModeLabel(mode) {
   const hit = WB_MODES.find((m) => m.v === mode);
   return (hit || WB_MODES[0]).label;
 }
 
-/* 设置页的三个回写默认值（拿不到就用兜底） */
+/* 设置页的回写默认值（拿不到就用兜底） */
 function wbDefaults() {
   const s = state.settings || {};
   const mode = WB_MODES.some((m) => m.v === s.writeback_mode)
     ? String(s.writeback_mode) : WB_DEFAULT_MODE;
   const stage = WB_STAGES.some((x) => x.v === Number(s.writeback_min_stage))
     ? Number(s.writeback_min_stage) : WB_DEFAULT_STAGE;
-  return { out: String(s.writeback_out_dir || '').trim(), mode, stage };
+  const ph = WB_PH_MODES.some((m) => m.v === s.writeback_placeholder_mode)
+    ? String(s.writeback_placeholder_mode) : WB_DEFAULT_PH_MODE;
+  return { out: String(s.writeback_out_dir || '').trim(), mode, stage, ph };
 }
 
 function wbReportHtml(r) {
@@ -5280,9 +5352,7 @@ function wbParamsHtml() {
       <div class="formrow" style="margin:0">
         <label class="lbl">占位符校验模式</label>
         <select class="field" id="wb_ph_mode">
-          <option value="strict" selected>严格一致（默认，任何增删/大小写错均拦截）</option>
-          <option value="safe">安全放行（允许无害重复代词省略，仍严拦大小写错/控制标签丢失）</option>
-          <option value="off">关闭占位符拦截</option>
+          ${wbPhModeOptions(def.ph)}
         </select>
       </div>
       <div class="formrow" style="margin:0;padding-bottom:6px">
@@ -5728,9 +5798,10 @@ function wbWire(scope, opts) {
       const spDir = spEl ? (spEl.value || '').trim() : '';
       if (spDir) wbBody.special_dir = spDir;
       const phSel = inEl('#wb_ph_mode');
-      const phVal = phSel ? String(phSel.value || 'strict') : 'strict';
-      if (phVal === 'off') wbBody.check_placeholders = false;
-      else if (phVal !== 'strict') wbBody.check_placeholders = phVal;
+      const phVal = phSel ? String(phSel.value || def.ph) : def.ph;
+      if (phVal !== def.ph) {
+        wbBody.check_placeholders = phVal === 'off' ? false : phVal;
+      }
       const synEl = inEl('#wb_syntax');
       if (synEl && !synEl.checked) wbBody.syntax_check = false;
 
@@ -6861,6 +6932,7 @@ async function boot() {
     refreshBlockedBadge();
     render();
   }
+  if (typeof refreshHubBadge === 'function') refreshHubBadge();
 
   // 定时刷新：任务每 8 秒一次；项目统计另按 15 秒节流（一次要打 4 个平台接口）。
   // 以前只刷任务，于是「已翻译 / 待翻译」从打开页面那一刻起就不再变了。

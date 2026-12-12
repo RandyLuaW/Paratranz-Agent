@@ -54,6 +54,9 @@ class LLMCfg(_Strict):
     max_tokens: int = 0
     # 单次请求最多带多少条词条
     batch_size: int = 40
+    # 思考档位（OpenAI 兼容 reasoning_effort）：空串 = 跟随模型默认（不传）；
+    # 可选 none / minimal / low / medium / high / xhigh
+    reasoning_effort: str = ""
     # 模型级附加请求体参数（top_p / reasoning_effort 等），合并进请求体
     extra_params: dict[str, Any] = Field(default_factory=dict)
     # 源级自定义请求头（中转站/网关常要 `HTTP-Referer`、`X-Title`、自定义鉴权头）。

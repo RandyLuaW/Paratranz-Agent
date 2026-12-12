@@ -29,12 +29,13 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 
 MODEL_TASKS: tuple[str, ...] = (
-    "agent", "translate", "review", "blocked_review", "glossary", "styleguide", "extractor",
+    "agent", "agent_sub", "translate", "review", "blocked_review", "glossary", "styleguide", "extractor",
 )
 # 环节 id → 界面文案。「模型页的任务路由」与「提示词页的环节名」是同一批环节，
 # 所以只存这一份表；英文界面用下面的 `_EN`，缺项回落中文。
 TASK_LABELS = {
-    "agent": "Agent 意图解析",
+    "agent": "Agent 中台",
+    "agent_sub": "子 Agent",
     "translate": "翻译",
     "review": "校对",
     "blocked_review": "拦截复核",
@@ -43,7 +44,8 @@ TASK_LABELS = {
     "extractor": "提取脚本生成",
 }
 TASK_LABELS_EN = {
-    "agent": "Agent intent parsing",
+    "agent": "Agent Hub",
+    "agent_sub": "Sub-Agent",
     "translate": "Translation",
     "review": "Review",
     "blocked_review": "Blocked review",
@@ -55,6 +57,49 @@ TASK_LABELS_EN = {
 CAPABILITIES = ("text", "image", "audio", "tool")
 CAP_LABELS = {"text": "文本", "image": "图像", "audio": "音频", "tool": "工具使用"}
 CAP_LABELS_EN = {"text": "Text", "image": "Image", "audio": "Audio", "tool": "Tool use"}
+
+# 思考档位（OpenAI 兼容 reasoning_effort，统一单一事实来源，供模型路由与 Agent 中台共用）
+REASONING_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
+REASONING_EFFORT_LABELS: dict[str, str] = {
+    "": "模型默认",
+    "none": "关闭思考 (none)",
+    "minimal": "极低 (minimal)",
+    "low": "低 (low)",
+    "medium": "中 (medium)",
+    "high": "高 (high)",
+    "xhigh": "极高 (xhigh)",
+}
+REASONING_EFFORT_LABELS_EN: dict[str, str] = {
+    "": "Model default",
+    "none": "Off (none)",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra high (xhigh)",
+}
+
+
+def normalize_reasoning_effort(raw: Any, *, allow_empty: bool = True) -> str:
+    """校验并规范化思考档位值；非法值直接抛 ValueError（拒绝静默吞掉拼错的配置）。"""
+    if raw is None:
+        return "" if allow_empty else _raise_bad_effort(raw)
+    if not isinstance(raw, str):
+        raise ValueError(f"思考档位必须是字符串，可选：{', '.join(REASONING_EFFORTS)} 或留空")
+    val = raw.strip().lower()
+    if val in ("", "default", "auto"):
+        if allow_empty:
+            return ""
+        raise ValueError(f"思考档位不能为空，可选：{', '.join(REASONING_EFFORTS)}")
+    if val == "off":
+        return "none"
+    if val not in REASONING_EFFORTS:
+        raise ValueError(f"不支持的思考档位：{raw!r}，可选：{', '.join(REASONING_EFFORTS)} 或留空")
+    return val
+
+
+def _raise_bad_effort(raw: Any) -> str:
+    raise ValueError(f"不支持的思考档位：{raw!r}，可选：{', '.join(REASONING_EFFORTS)}")
 
 SEP = "::"  # provider::model 的分隔符
 
@@ -135,17 +180,21 @@ class ProviderCfg(BaseModel):
 
 
 class RoutingCfg(BaseModel):
-    """任务 → `provider::model` 的映射。"""
+    """任务 → `provider::model` 及思考档位（reasoning_effort）的映射。"""
 
     default: str = ""
     fallback: list[str] = Field(default_factory=list)
     by_tool: dict[str, str] = Field(default_factory=dict)
+    default_effort: str = ""
+    effort_by_tool: dict[str, str] = Field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "default": self.default,
             "fallback": list(self.fallback),
             "by_tool": dict(self.by_tool),
+            "default_effort": self.default_effort,
+            "effort_by_tool": dict(self.effort_by_tool),
         }
 
 
@@ -163,11 +212,12 @@ class PromptCfg(BaseModel):
     glossary: str = ""
     styleguide: str = ""
     agent: str = ""
+    agent_sub: str = ""
     extractor: str = ""
 
 
 PROMPT_TASKS: tuple[str, ...] = (
-    "translate", "review", "blocked_review", "glossary", "styleguide", "agent", "extractor"
+    "translate", "review", "blocked_review", "glossary", "styleguide", "agent", "agent_sub", "extractor"
 )
 # 提示词环节清单。展示用文案统一走 `TASK_LABELS`（与「模型 → 任务路由」
 # 是同一批环节，各存一份表必然漂移，所以只留一份）。
@@ -232,10 +282,21 @@ class RuntimeSettings(BaseModel):
     writeback_mode: str = "mirror"
     # 只回写达到该 stage 的译文：1 已翻译 / 3 已检查 / 5 已审核
     writeback_min_stage: int = 3
+    # 回写占位符校验默认模式：safe（与待复核安全护栏对齐）/ strict（严格一致）/ off（关闭）
+    writeback_placeholder_mode: str = "safe"
 
     # ---- 行为 ----
     dry_run: bool = True
     per_run_limit: int = 200
+
+    # ---- Agent 中台 ----
+    # strict（谨慎：L1/L2/L3 均需审批）| balanced（标准：L0/L1 自动，L2/L3 审批）
+    # | autonomous（自主：L0/L1/L2 自动，仅 L3 强制审批）
+    hub_permission_mode: str = "balanced"
+    # 单轮最大步数：0 = 不按固定步数打断（仍受重复死循环熔断器保护），2~300 = 显式上限
+    hub_max_steps: int = 80
+    # Layer 2 软件源码自修改高危总开关（默认关闭；必须用户显式开启且仍走 L3 审批卡）
+    hub_self_patch_enabled: bool = False
 
     # ------------------------------------------------------------------ 查询
     def prompt_for(self, task: str) -> str:
@@ -272,30 +333,35 @@ class RuntimeSettings(BaseModel):
                     return p, ms[0]
         return None
 
-    def resolve_reason(
-        self, task: str = ""
+    def _ref_for_task(self, task: str) -> str:
+        """取某环节的目标模型 ref（`agent_sub` 留空时自动继承 `agent` 路由，再回落 default）。"""
+        direct = self.routing.by_tool.get(task)
+        if direct:
+            return direct
+        if task == "agent_sub":
+            inherited = self.routing.by_tool.get("agent")
+            if inherited:
+                return inherited
+        return self.routing.default
+
+    def effort_for(self, task: str = "") -> str:
+        """取某环节生效的思考档位（`agent_sub` 留空继承 `agent`，再回落 `default_effort`）。"""
+        direct = (self.routing.effort_by_tool.get(task) or "").strip().lower()
+        if direct in REASONING_EFFORTS:
+            return direct
+        if task == "agent_sub":
+            inherited = (self.routing.effort_by_tool.get("agent") or "").strip().lower()
+            if inherited in REASONING_EFFORTS:
+                return inherited
+        default_eff = (self.routing.default_effort or "").strip().lower()
+        return default_eff if default_eff in REASONING_EFFORTS else ""
+
+    def resolve_ref_reason(
+        self, ref: str
     ) -> tuple[tuple[ProviderCfg, ModelCfg] | None, str]:
-        """按任务解析模型，同时回答「为什么是这个」。**唯一的解析实现**。
-
-        `resolve_for()` 只是取第一项。
-
-        只有一种情况允许自动挑：路由里一个 ref 都没配（`by_tool` 与
-        `default` 皆空）——那是「没指定」，取第一个可用源不算偷偷换模型；
-        原因码记 `auto`，界面照实写出来。
-
-        只要配了具体 ref 就必须严格照着走：目标被删、源停用、没填 Key、
-        模型停用，一律返回 `None` 并给出原因码，由调用方**明确报错**。
-        原来的实现遇到不可用的配置直接静默退回 `_first_usable()`，后果是
-        「任务路由」页显示 opus、实际跑的是 deepseek-flash、`usage.db` 记的
-        也是 flash —— 属于「看起来成功其实不是」，与产品底线冲突。
-
-        原因码：`ok` / `auto` / `none` / `missing` / `provider_off` /
-        `no_key` / `model_off`。
-        """
-        ref = self.routing.by_tool.get(task) or self.routing.default
+        """严格解析指定的 `pid::mid`（绝不做隐式回退），返回 `((provider, model) | None, 原因码)`。"""
         if not ref:
-            got = self._first_usable()
-            return got, ("auto" if got else "none")
+            return None, "none"
         pid, mid = split_ref(ref)
         p = self.provider(pid)
         if p is None:
@@ -316,6 +382,32 @@ class RuntimeSettings(BaseModel):
             return None, "model_off"
         return (p, ms[0]), "ok"
 
+    def resolve_reason(
+        self, task: str = ""
+    ) -> tuple[tuple[ProviderCfg, ModelCfg] | None, str]:
+        """按任务解析模型，同时回答「为什么是这个」。**唯一的解析实现**。
+
+        `resolve_for()` 只是取第一项。
+
+        只有一种情况允许自动挑：路由里一个 ref 都没配（`by_tool` 与
+        `default` 皆空）——那是「没指定」，取第一个可用源不算偷偷换模型；
+        原因码记 `auto`，界面照实写出来。
+
+        只要配了具体 ref 就必须严格照着走：目标被删、源停用、没填 Key、
+        模型停用，一律返回 `None` 并给出原因码，由调用方**明确报错**。
+        原来的实现遇到不可用的配置直接静默退回 `_first_usable()`，后果是
+        「任务路由」页显示 opus、实际跑的是 deepseek-flash、`usage.db` 记的
+        也是 flash —— 属于「看起来成功其实不是」，与产品底线冲突。
+
+        原因码：`ok` / `auto` / `none` / `missing` / `provider_off` /
+        `no_key` / `model_off`。
+        """
+        ref = self._ref_for_task(task)
+        if not ref:
+            got = self._first_usable()
+            return got, ("auto" if got else "none")
+        return self.resolve_ref_reason(ref)
+
     def resolve_for(self, task: str = "") -> tuple[ProviderCfg, ModelCfg] | None:
         """按任务取 (provider, model)。解析不出可用模型时返回 `None`。
 
@@ -324,37 +416,38 @@ class RuntimeSettings(BaseModel):
         """
         return self.resolve_reason(task)[0]
 
+    @staticmethod
+    def _format_ref_problem(ref: str, note: str, *, scope: str = "任务路由") -> str:
+        pid, _ = split_ref(ref)
+        if note == "none":
+            return "尚未配置模型 API。请到「模型」页添加一个源并填写 API Key。"
+        if note == "missing":
+            return f"{scope}指向的模型 {ref} 不存在（源或模型已被删除），请改选可用模型。"
+        if note == "provider_off":
+            return f"{scope}用的源 {pid} 已停用，请到「模型」页启用它或改选其它源。"
+        if note == "no_key":
+            return f"{scope}用的源 {pid} 没有填写 API Key，请到「模型」页补上。"
+        return f"{scope}指向的模型 {ref} 已停用，请到「模型」页启用它或改选其它模型。"
+
+    def ref_problem(self, ref: str, *, scope: str = "会话指定模型") -> str:
+        got, note = self.resolve_ref_reason(ref)
+        if got:
+            return ""
+        return self._format_ref_problem(ref, note, scope=scope)
+
     def routing_problem(self, task: str = "") -> str:
         """配置无效时给用户看的一句话；有效时返回空串。"""
         got, note = self.resolve_reason(task)
         if got:
             return ""
-        ref = self.routing.by_tool.get(task) or self.routing.default
-        pid, _ = split_ref(ref)
-        if note == "none":
-            return "尚未配置模型 API。请到「模型」页添加一个源并填写 API Key。"
-        if note == "missing":
-            return f"任务路由指向的模型 {ref} 不存在（源或模型已被删除），请到「模型」页改选。"
-        if note == "provider_off":
-            return f"任务路由用的源 {pid} 已停用，请到「模型」页启用它或把路由改到其它源。"
-        if note == "no_key":
-            return f"任务路由用的源 {pid} 没有填写 API Key，请到「模型」页补上。"
-        return f"任务路由指向的模型 {ref} 已停用，请到「模型」页启用它或改选其它模型。"
+        ref = self._ref_for_task(task)
+        return self._format_ref_problem(ref, note, scope="任务路由")
 
-    def chain_for(self, task: str = "") -> list[tuple[ProviderCfg, ModelCfg]]:
-        """主 + 回退链（只含启用、有 key、模型启用的）。
-
-        **主模型解析失败时返回空链**，绝不拿 fallback 顶替主模型：
-        「配了 A 却跑 B」和「A 跑挂了临时用 B」是两件事，后者才是回退链的语义。
-        回退链只解决运行时故障（超时/429/5xx），不掩盖配置错误。
-        """
-        out: list[tuple[ProviderCfg, ModelCfg]] = []
-        seen: set[str] = set()
-        primary = self.resolve_for(task)
-        if primary is None:
-            return []
-        out.append(primary)
-        seen.add(join_ref(primary[0].id, primary[1].id))
+    def _append_fallbacks(
+        self, primary: tuple[ProviderCfg, ModelCfg]
+    ) -> list[tuple[ProviderCfg, ModelCfg]]:
+        out: list[tuple[ProviderCfg, ModelCfg]] = [primary]
+        seen: set[str] = {join_ref(primary[0].id, primary[1].id)}
         for ref in self.routing.fallback:
             got = self.resolve(ref)
             if not got:
@@ -365,6 +458,25 @@ class RuntimeSettings(BaseModel):
                 out.append(got)
                 seen.add(key)
         return out
+
+    def chain_for(self, task: str = "") -> list[tuple[ProviderCfg, ModelCfg]]:
+        """主 + 回退链（只含启用、有 key、模型启用的）。
+
+        **主模型解析失败时返回空链**，绝不拿 fallback 顶替主模型：
+        「配了 A 却跑 B」和「A 跑挂了临时用 B」是两件事，后者才是回退链的语义。
+        回退链只解决运行时故障（超时/429/5xx），不掩盖配置错误。
+        """
+        primary = self.resolve_for(task)
+        if primary is None:
+            return []
+        return self._append_fallbacks(primary)
+
+    def chain_for_ref(self, ref: str) -> list[tuple[ProviderCfg, ModelCfg]]:
+        """按显式指定的 `pid::mid` 构造主 + 回退链；指定模型不可用时返回空链。"""
+        primary, _ = self.resolve_ref_reason(ref)
+        if primary is None:
+            return []
+        return self._append_fallbacks(primary)
 
     def masked(self) -> dict[str, Any]:
         """给前端的版本：凭据只回显尾号。"""
@@ -385,13 +497,23 @@ class RuntimeSettings(BaseModel):
         d["effective"] = {}
         d["effective_note"] = {}
         d["configured"] = {}
+        d["effective_effort"] = {}
         for t in MODEL_TASKS:
             got, note = self.resolve_reason(t)
             d["effective"][t] = join_ref(got[0].id, got[1].id) if got else ""
             # 原因码给界面用：`auto`（没配路由，自动挑了第一个）与其余
             # 非 `ok` 的码都要显式标出来，否则用户以为「配置生效了」。
             d["effective_note"][t] = note
-            d["configured"][t] = self.routing.by_tool.get(t) or self.routing.default or ""
+            d["configured"][t] = self._ref_for_task(t) or ""
+            d["effective_effort"][t] = self.effort_for(t)
+        d["reasoning_efforts"] = [
+            {
+                "id": e,
+                "label": REASONING_EFFORT_LABELS[e],
+                "label_en": REASONING_EFFORT_LABELS_EN[e],
+            }
+            for e in ("", *REASONING_EFFORTS)
+        ]
         return d
 
     def to_agent_config(
@@ -445,6 +567,7 @@ class RuntimeSettings(BaseModel):
                     ),
                     "timeout": p.timeout if p else self.llm_timeout,
                     "max_retries": p.max_retries if p else self.llm_max_retries,
+                    "reasoning_effort": self.effort_for(""),
                 },
                 "translate": {
                     "batch_size": self.batch_size,
@@ -561,10 +684,28 @@ class SettingsStore:
             ms = p.get("models") or []
             return join_ref(ref, ms[0]["id"]) if ms else ref
 
+        raw_def_eff = routing.get("default_effort", "")
+        try:
+            def_eff = normalize_reasoning_effort(raw_def_eff)
+        except ValueError:
+            def_eff = ""
+        eff_by_tool: dict[str, str] = {}
+        for k, v in (routing.get("effort_by_tool") or {}).items():
+            if k not in MODEL_TASKS:
+                continue
+            try:
+                nv = normalize_reasoning_effort(v)
+            except ValueError:
+                continue
+            if nv:
+                eff_by_tool[k] = nv
+
         data["routing"] = {
             "default": upgrade(routing.get("default", "")),
             "fallback": [upgrade(x) for x in (routing.get("fallback") or [])],
             "by_tool": {k: upgrade(v) for k, v in (routing.get("by_tool") or {}).items()},
+            "default_effort": def_eff,
+            "effort_by_tool": eff_by_tool,
         }
         return provs
 
@@ -774,11 +915,32 @@ class SettingsStore:
                 }
             else:
                 by_tool = dict(s.routing.by_tool)
+            if "default_effort" in payload:
+                default_effort = normalize_reasoning_effort(payload["default_effort"])
+            else:
+                default_effort = s.routing.default_effort
+            if "effort_by_tool" in payload:
+                raw_eff = payload["effort_by_tool"]
+                if raw_eff is None:
+                    raw_eff = {}
+                if not isinstance(raw_eff, dict):
+                    raise ValueError("effort_by_tool 必须是对象，例如 {\"agent\": \"high\"}")
+                effort_by_tool: dict[str, str] = {}
+                for k, v in raw_eff.items():
+                    if k not in MODEL_TASKS:
+                        continue
+                    nv = normalize_reasoning_effort(v)
+                    if nv:
+                        effort_by_tool[k] = nv
+            else:
+                effort_by_tool = dict(s.routing.effort_by_tool)
             s.routing = RoutingCfg.model_validate(
                 {
                     "default": payload.get("default", s.routing.default),
                     "fallback": fallback,
                     "by_tool": by_tool,
+                    "default_effort": default_effort,
+                    "effort_by_tool": effort_by_tool,
                 }
             )
             return self._persist(s)

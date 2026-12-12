@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
 import httpx
@@ -36,6 +36,485 @@ class _ResponseFormatRejected(LLMError):
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
         self.detail = detail
+
+
+class _ToolsUnsupported(LLMError):
+    """网关明确不支持 OpenAI 原生 tools / tool_calls 参数 —— 降级走 JSON 动作协议。"""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+class _ReasoningEffortRejected(LLMError):
+    """网关明确拒绝当前 reasoning_effort 参数或档位值 —— 可自动降档/去掉并记入告警。"""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+@dataclass
+class ToolCall:
+    """一次工具调用请求（兼容原生 tool_calls 与 JSON 降级协议）。"""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    raw_arguments: str = ""
+    parse_error: str = ""
+    extra_content: dict[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "arguments": self.arguments,
+        }
+        if self.parse_error:
+            d["parse_error"] = self.parse_error
+        if self.extra_content:
+            d["extra_content"] = self.extra_content
+        return d
+
+
+@dataclass
+class ToolTurn:
+    """一次带工具能力的模型响应。"""
+
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    protocol: str = "native"  # native | json_fallback
+    raw_message: dict[str, Any] = field(default_factory=dict)
+    reasoning_content: str = ""
+    malformed: bool = False
+    malformed_reason: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+
+
+# 匹配 DeepSeek DSML / Qwen / 聚合网关偶发泄露到正文里的内部工具控制标签
+# 实测案例：`</｜DSML｜ parameter>\n</｜DSML｜ invoke>`（兼容全角 ｜ U+FF5C 与半角 |）
+_DSML_INVOKE_BLOCK_RE = re.compile(
+    r"<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s+name\s*=\s*['\"]([^'\"]+)['\"][^>]*>([\s\S]*?)<\s*/\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>",
+    re.I,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s+name\s*=\s*['\"]([^'\"]+)['\"]([^>]*)>([\s\S]*?)<\s*/\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s*>",
+    re.I,
+)
+_DSML_STRING_TRUE_RE = re.compile(r"\bstring\s*=\s*['\"]?true['\"]?", re.I)
+_TOOL_CALL_TAG_BLOCK_RE = re.compile(
+    r"<tool_call>\s*([\s\S]*?)\s*</tool_call>",
+    re.I,
+)
+_UNCLOSED_TOOL_MARKUP_RE = re.compile(
+    r"(?:<\s*[｜|]\s*DSML\s*[｜|]\s*(?:invoke|function_calls|parameter)\b|<\s*tool_call\b|<\s*[｜|]\s*tool[▁_ ]calls?[▁_ ]begin\s*[｜|]\s*>)",
+    re.I,
+)
+_LEAKED_CONTROL_TAG_RE = re.compile(
+    r"(?:"
+    r"<\s*/?\s*[｜|]\s*DSML\s*[｜|][^>]*>"
+    r"|<\s*[｜|]\s*tool[▁_ ]calls?[▁_ ](?:begin|end|sep)\s*[｜|]\s*>"
+    r"|<\s*/?\s*(?:tool_call|function_calls|antml:invoke|antml:parameter)\b[^>]*>"
+    r"|<\s*\|(?:im_end|im_start|endoftext|eot_id)\|\s*>"
+    r")",
+    re.I,
+)
+
+
+def extract_leaked_tool_calls(content: str) -> tuple[list[ToolCall], str]:
+    """从模型正文泄露的完整 DSML / `<tool_call>` 块中尝试无损恢复工具调用。
+
+    成熟 Harness 容错策略：部分推理模型/聚合网关会把原本该进 `tool_calls` 的调用
+    泄露成 `<tool_call>{...}</tool_call>` 或 `<｜DSML｜invoke name="...">...</｜DSML｜invoke>`。
+    完整块可直接恢复为合法 `ToolCall`，并把控制块从正文中剥离。
+    """
+    text = content or ""
+    if not text:
+        return [], ""
+    recovered: list[ToolCall] = []
+    cleaned = text
+
+    def _repl_tool_call(m: re.Match[str]) -> str:
+        body = (m.group(1) or "").strip()
+        try:
+            obj = extract_json(body)
+        except LLMError:
+            return m.group(0)
+        if not isinstance(obj, dict):
+            return m.group(0)
+        name = str(obj.get("name") or "").strip()
+        if not name:
+            return m.group(0)
+        raw_args = obj.get("arguments", obj.get("parameters", {}))
+        args, err = _parse_tool_arguments(raw_args)
+        recovered.append(
+            ToolCall(
+                id=str(obj.get("id") or f"call_rec_{len(recovered) + 1}"),
+                name=name,
+                arguments=args,
+                raw_arguments=raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False),
+                parse_error=err,
+            )
+        )
+        return ""
+
+    cleaned = _TOOL_CALL_TAG_BLOCK_RE.sub(_repl_tool_call, cleaned)
+
+    def _repl_dsml(m: re.Match[str]) -> str:
+        name = (m.group(1) or "").strip()
+        inner = m.group(2) or ""
+        if not name:
+            return m.group(0)
+        args: dict[str, Any] = {}
+        for pm in _DSML_PARAM_RE.finditer(inner):
+            pname = (pm.group(1) or "").strip()
+            pattrs = pm.group(2) or ""
+            pval_raw = (pm.group(3) or "").strip()
+            if not pname:
+                continue
+            if _DSML_STRING_TRUE_RE.search(pattrs):
+                args[pname] = pval_raw
+            else:
+                try:
+                    args[pname] = json.loads(pval_raw)
+                except ValueError:
+                    args[pname] = pval_raw
+        recovered.append(
+            ToolCall(
+                id=f"call_dsml_{len(recovered) + 1}",
+                name=name,
+                arguments=args,
+                raw_arguments=json.dumps(args, ensure_ascii=False),
+            )
+        )
+        return ""
+
+    cleaned = _DSML_INVOKE_BLOCK_RE.sub(_repl_dsml, cleaned)
+    return recovered, cleaned
+
+
+def strip_leaked_protocol_markup(content: str) -> tuple[str, bool]:
+    """剥离残缺的 DSML / 工具调用控制标签，返回 `(清理后正文, 是否检测到泄露)`。"""
+    text = content or ""
+    if not text:
+        return "", False
+    cleaned, count = _LEAKED_CONTROL_TAG_RE.subn("", text)
+    if count == 0:
+        return text, False
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, True
+
+
+def _parse_tool_arguments(raw: Any) -> tuple[dict[str, Any], str]:
+    """解析工具入参（允许 dict 或 JSON 字符串），解析失败返回错误信息给模型纠错。
+
+    实测兼容：
+    - Gemini 等模型经 OpenAI 兼容网关调用无参工具时，常把 `function.arguments`
+      序列化为字符串 `"null"` / `"None"` / `""`，此时等价于空参数 `{}`，不是错误；
+    - 部分中转站会对 `arguments` 做双重 JSON 编码（如 `"\"{\\\"limit\\\": 10}\""`），
+      解包一层后再按 JSON 对象处理。
+    """
+    if raw is None or raw == "":
+        return {}, ""
+    if isinstance(raw, dict):
+        return raw, ""
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() in ("null", "none", "undefined"):
+            return {}, ""
+        try:
+            parsed = extract_json(s)
+            if parsed is None:
+                return {}, ""
+            if isinstance(parsed, str):
+                inner = parsed.strip()
+                if not inner or inner.lower() in ("null", "none", "undefined"):
+                    return {}, ""
+                parsed = extract_json(inner)
+                if parsed is None:
+                    return {}, ""
+            if isinstance(parsed, dict):
+                return parsed, ""
+            return {}, f"工具参数应为 JSON 对象，实际得到 {type(parsed).__name__}"
+        except LLMError as exc:
+            return {}, str(exc)[:240]
+    return {}, f"不支持的工具参数类型：{type(raw).__name__}"
+
+
+def _format_tools_for_json_protocol(tools: Sequence[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for t in tools:
+        fn = t.get("function") if isinstance(t, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        desc = str(fn.get("description") or "").strip()
+        params = fn.get("parameters") or {}
+        props = params.get("properties") if isinstance(params, dict) else {}
+        req = set(params.get("required") or []) if isinstance(params, dict) else set()
+        if isinstance(props, dict) and props:
+            p_desc = ", ".join(
+                f"{k}{'*' if k in req else ''}:{(v.get('type') if isinstance(v, dict) else 'any')}"
+                for k, v in props.items()
+            )
+            lines.append(f"- {name}({p_desc}): {desc}")
+        else:
+            lines.append(f"- {name}(): {desc}")
+    return "\n".join(lines)
+
+
+def _flatten_messages_for_json_protocol(messages: Sequence[dict[str, Any]]) -> list[dict[str, str]]:
+    """把含 `role=tool` / `tool_calls` 的多轮消息折叠成纯 text 对话，兼容不支持原生 tools 的网关。
+
+    合并连续同角色消息（如多条工具返回折成 `user` 时），避免严格交替角色的网关返回 400。
+    """
+    out: list[dict[str, str]] = []
+
+    def _push(role: str, content: str) -> None:
+        if out and role in ("user", "assistant") and out[-1]["role"] == role:
+            prev = out[-1]["content"]
+            out[-1]["content"] = (prev + "\n\n" + content) if (prev and content) else (prev or content)
+        else:
+            out.append({"role": role, "content": content})
+
+    for m in messages:
+        role = str(m.get("role") or "user")
+        content = str(m.get("content") or "")
+        if role == "tool":
+            tname = str(m.get("name") or "tool")
+            tid = str(m.get("tool_call_id") or "")
+            _push("user", f"[工具返回 {tname}#{tid}]\n{content}")
+        elif role == "assistant" and m.get("tool_calls"):
+            calls_summary = []
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                calls_summary.append(
+                    f"{fn.get('name', '')}({fn.get('arguments', '{}')})"
+                )
+            txt = content
+            if calls_summary:
+                txt = (txt + "\n" if txt else "") + "[调用工具] " + "; ".join(calls_summary)
+            _push("assistant", txt)
+        else:
+            _push(role if role in ("system", "user", "assistant") else "user", content)
+    return out
+
+
+_SILENT_TOOLS_DROPPED_RE = re.compile(
+    r"(?:未挂载|没有挂载|未提供|无法直接访问|无法调用|没有.{0,12}(?:直连)?工具|不支持.{0,8}工具|"
+    r"工具调用(?:额度|次数)(?:已)?耗尽|可用工具调用次数已耗尽|未下发(?:可用的)?工具声明|"
+    r"(?:单轮)?工具预算.{0,10}(?:耗尽|不足|为\s*0)|(?:工具|调用).{0,16}剩余\s*`?0`?\s*次|"
+    r"no\s+tools?\s+(?:are\s+)?(?:mounted|available|provided)|"
+    r"no\s+(?:available\s+)?tool\s+declarations?\s+(?:were\s+)?(?:provided|sent|passed)|"
+    r"tool\s+call\s+(?:quota|limit|budget)\s+(?:is\s+)?(?:exhausted|exceeded|reached|0)|"
+    r"don['’]t\s+have\s+access\s+to.{0,24}tools?|"
+    r"cannot\s+(?:call|invoke|access).{0,24}tools?)",
+    re.I,
+)
+
+# 匹配网页逆向通道（如 Gemini Web 逆向）绕过中台本机工具、触发自带云端沙箱/Workspace 扩展的特征
+_WEB_SANDBOX_LEAK_RE = re.compile(
+    r"(?:\?code_reference&code_event_index=|"
+    r"\?code_stdout&code_event_index=|"
+    r"CWD:\s*/home/bard\b|"
+    r"(?<![A-Za-z0-9_])/home/bard(?:/|\b)|"
+    r"首先[，,]\s*您需要连接至\s*Workspace|"
+    r"need\s+to\s+connect\s+to\s+(?:Google\s+)?Workspace)",
+    re.I,
+)
+
+
+def _detect_upstream_tool_anomaly(content: str) -> str:
+    """识别上游静默丢弃 tools / 触发云端沙箱或逆向宿主额度耗尽的异常纯文本回复。
+
+    返回可读原因字符串；正常回复返回空串。
+    """
+    txt = (content or "").strip()
+    if not txt:
+        return ""
+    if _WEB_SANDBOX_LEAK_RE.search(txt[:2500]):
+        return "模型触发了上游自带云端沙箱（/home/bard）或 Workspace 扩展，疑似网关静默忽略了原生 tools 参数"
+    if _SILENT_TOOLS_DROPPED_RE.search(txt[:500]):
+        return "模型声称未挂载工具或工具调用额度已耗尽，疑似网关静默忽略 tools 或混池到受限节点"
+    return ""
+
+
+def _looks_like_tools_stripped(content: str) -> bool:
+    """判断网关是否 200 OK 静默丢弃了 OpenAI 原生 `tools` 参数或混池到受限逆向节点。"""
+    return bool(_detect_upstream_tool_anomaly(content))
+
+
+def _chat_tools_via_json(
+    llm: "BaseLLM",
+    messages: Sequence[dict[str, Any]],
+    tools: Sequence[dict[str, Any]],
+    *,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> ToolTurn:
+    """结构化 JSON 降级协议：在不支持原生 OpenAI tools 或静默丢弃 tools 的网关上运行多步工具循环。"""
+    tool_catalog = _format_tools_for_json_protocol(tools)
+    protocol_note = (
+        "\n\n[工具调用协议（JSON 动作模式 · 已全部挂载可执行）]\n"
+        "注意：下列工具已经全部在用户本机后端真实挂载并可直接执行！请不要说「未挂载工具」「无法访问本地文件」或「工具调用额度耗尽」。\n"
+        "严禁调用模型自带的云端代码解释器/Linux 沙箱（如 `/home/bard`、`?code_reference`）或 Google Workspace 等内置网页扩展去读写本机路径——"
+        "目标文件只存在于用户本机，必须通过下方 JSON `tool_calls` 调用本机工具（如 `local_read_file`、`game_read`、`run_local_command`）。\n"
+        "如需调用一个或多个工具，请直接输出严格 JSON 对象（不要在 JSON 外写长篇方案）：\n"
+        '{"reply": "<给用户的简短说明或留空>", "tool_calls": [{"name": "<工具名>", "arguments": {<参数对象>}}]}\n'
+        "若已完成全部工具调用、无需再调工具，请直接输出自然语言总结，或输出 {\"reply\": \"<最终完整回答>\", \"tool_calls\": []}。\n"
+        "可用工具：\n" + tool_catalog
+    )
+    flat = _flatten_messages_for_json_protocol(messages)
+    if flat and flat[0]["role"] == "system":
+        flat[0] = {"role": "system", "content": flat[0]["content"] + protocol_note}
+    else:
+        flat.insert(0, {"role": "system", "content": protocol_note.strip()})
+
+    raw = llm.chat(flat, json_mode=False, temperature=temperature, max_tokens=max_tokens)
+    pt, ct, cached = llm.last_call_usage()
+    parsed: Any = None
+    try:
+        parsed = extract_json(raw)
+    except LLMError:
+        # 容错：模型可能在正文里夹带了一个 ```json {...} ``` 代码块
+        m = re.search(r"```(?:json|JSON)?\s*(\{[\s\S]*?\})\s*```", raw)
+        if m:
+            try:
+                parsed = extract_json(m.group(1))
+            except LLMError:
+                parsed = None
+    if not isinstance(parsed, dict):
+        rec_calls, rec_clean = extract_leaked_tool_calls(raw)
+        if rec_calls:
+            clean_txt, _ = strip_leaked_protocol_markup(rec_clean)
+            return ToolTurn(
+                content=clean_txt,
+                tool_calls=rec_calls,
+                protocol="json_fallback",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        has_unclosed_invoke = bool(_UNCLOSED_TOOL_MARKUP_RE.search(raw or ""))
+        clean_txt, leaked = strip_leaked_protocol_markup(raw)
+        if (leaked and (not clean_txt or len(clean_txt) < 40)) or has_unclosed_invoke:
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="json_fallback",
+                malformed=True,
+                malformed_reason="模型输出泄露了残缺的 DSML/工具调用控制标签",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        if not clean_txt.strip():
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="json_fallback",
+                malformed=True,
+                malformed_reason="模型返回空内容且未调用工具",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        anomaly = _detect_upstream_tool_anomaly(clean_txt)
+        if anomaly:
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="json_fallback",
+                malformed=True,
+                malformed_reason=anomaly,
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        return ToolTurn(
+            content=clean_txt,
+            tool_calls=[],
+            protocol="json_fallback",
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            cached_tokens=cached,
+        )
+    reply = str(parsed.get("reply") or parsed.get("content") or "")
+    raw_calls = parsed.get("tool_calls")
+    # 兼容单条简写 {"name": "xxx", "arguments": {...}}
+    if raw_calls is None and parsed.get("name"):
+        raw_calls = [{"name": parsed.get("name"), "arguments": parsed.get("arguments") or {}}]
+    calls: list[ToolCall] = []
+    if isinstance(raw_calls, list):
+        for idx, item in enumerate(raw_calls, 1):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            args, err = _parse_tool_arguments(item.get("arguments"))
+            calls.append(
+                ToolCall(
+                    id=str(item.get("id") or f"call_json_{idx}"),
+                    name=name,
+                    arguments=args,
+                    raw_arguments=json.dumps(item.get("arguments") or {}, ensure_ascii=False),
+                    parse_error=err,
+                )
+            )
+    if not calls and not reply.strip():
+        # 显式返回 {"reply": "", "tool_calls": []} 属于空动作响应，应触发自愈重试而非把原始 JSON 回显给用户
+        if "reply" in parsed or "content" in parsed or "tool_calls" in parsed:
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="json_fallback",
+                malformed=True,
+                malformed_reason="模型返回空回复且未调用工具",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        reply = raw
+    has_unclosed_reply = bool(_UNCLOSED_TOOL_MARKUP_RE.search(reply or ""))
+    clean_reply, leaked = strip_leaked_protocol_markup(reply)
+    if not calls and ((leaked and (not clean_reply or len(clean_reply) < 40)) or has_unclosed_reply):
+        return ToolTurn(
+            content="",
+            tool_calls=[],
+            protocol="json_fallback",
+            malformed=True,
+            malformed_reason="模型输出泄露了残缺的 DSML/工具调用控制标签",
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            cached_tokens=cached,
+        )
+    if not calls:
+        anomaly_reply = _detect_upstream_tool_anomaly(clean_reply if leaked else reply)
+        if anomaly_reply:
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="json_fallback",
+                malformed=True,
+                malformed_reason=anomaly_reply,
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+    return ToolTurn(
+        content=clean_reply if leaked else reply,
+        tool_calls=calls,
+        protocol="json_fallback",
+        prompt_tokens=pt,
+        completion_tokens=ct,
+        cached_tokens=cached,
+    )
 
 
 @dataclass
@@ -291,6 +770,19 @@ class BaseLLM:
         # 协商过程中发生的降级说明。**必须被上层消费**（写进报表/日志），
         # 否则"网关不支持 json_object"这件事就只剩一个看不见的默认值。
         self.json_warnings: list[str] = []
+        # 工具调用协议协商结果（"" 未试过 / "native" 原生 tools / "json_fallback" JSON 降级）
+        self.tools_mode: str = ""
+        # 思考档位协商结果（None 未降级 / "" 已学习网关不支持 / "high" 等已降档）
+        self.reasoning_effort_override: str | None = None
+        # 线程隔离记录最近一次请求的实测 token 用量，供上层遥测使用
+        self._tls = threading.local()
+
+    def last_call_usage(self) -> tuple[int, int, int]:
+        """返回当前线程最近一次成功调用的 `(prompt_tokens, completion_tokens, cached_tokens)`。"""
+        val = getattr(self._tls, "last_usage", None)
+        if isinstance(val, tuple) and len(val) == 3:
+            return int(val[0]), int(val[1]), int(val[2])
+        return 0, 0, 0
 
     def _emit(self, ev: UsageEvent) -> None:
         if self.on_usage is None:
@@ -319,6 +811,23 @@ class BaseLLM:
     ) -> Any:
         return extract_json(
             self.chat(messages, json_mode=True, json_schema=json_schema, **kw)
+        )
+
+    def chat_tools(
+        self,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        force_json_protocol: bool = False,
+    ) -> ToolTurn:
+        """带工具调用的对话轮次。默认走 JSON 降级协议，OpenAICompatLLM 优先走原生 tools。"""
+        if not tools:
+            txt = self.chat(messages, temperature=temperature, max_tokens=max_tokens)
+            return ToolTurn(content=txt, tool_calls=[], protocol="native")
+        return _chat_tools_via_json(
+            self, messages, tools, temperature=temperature, max_tokens=max_tokens
         )
 
     def map_concurrent(
@@ -518,7 +1027,199 @@ class OpenAICompatLLM(BaseLLM):
             }
         return None
 
+    def chat_tools(
+        self,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        force_json_protocol: bool = False,
+    ) -> ToolTurn:
+        """原生 OpenAI tools 优先；若网关拒绝或静默丢弃 tools 参数则记忆降级为 JSON 动作协议。"""
+        if not tools:
+            txt = self.chat(messages, temperature=temperature, max_tokens=max_tokens)
+            return ToolTurn(content=txt, tool_calls=[], protocol="native")
+        if force_json_protocol or self.tools_mode == "json_fallback":
+            return _chat_tools_via_json(
+                self, messages, tools, temperature=temperature, max_tokens=max_tokens
+            )
+        body: dict[str, Any] = {
+            "model": self.cfg.model,
+            "messages": list(messages),
+            "temperature": self.cfg.temperature if temperature is None else temperature,
+            "tools": list(tools),
+            "tool_choice": "auto",
+        }
+        mt = max_tokens if max_tokens is not None else (self.cfg.max_tokens or 0)
+        if mt:
+            body["max_tokens"] = mt
+        if self.cfg.extra_params:
+            for k, v in self.cfg.extra_params.items():
+                if k != "response_format":
+                    body[k] = v
+        try:
+            msg = self._post_with_effort_fallback(body, allow_tools_fallback=True)
+        except _ToolsUnsupported as exc:
+            self.tools_mode = "json_fallback"
+            note = f"网关不支持原生 tools 参数（{exc.detail[:120]}），Agent 中台已自动切为 JSON 动作协议"
+            with self._lock:
+                if note not in self.json_warnings:
+                    self.json_warnings.append(note)
+            return _chat_tools_via_json(
+                self, messages, tools, temperature=temperature, max_tokens=max_tokens
+            )
+        content = str(msg.get("content") or "")
+        reasoning_content = str(msg.get("reasoning_content") or "")
+        calls: list[ToolCall] = []
+        raw_tcs = msg.get("tool_calls") or []
+        if isinstance(raw_tcs, list):
+            for idx, tc in enumerate(raw_tcs, 1):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                name = str(fn.get("name") or "").strip()
+                if not name:
+                    continue
+                raw_args = fn.get("arguments")
+                args, err = _parse_tool_arguments(raw_args)
+                extra_c = tc.get("extra_content") if isinstance(tc.get("extra_content"), dict) else None
+                calls.append(
+                    ToolCall(
+                        id=str(tc.get("id") or f"call_{idx}"),
+                        name=name,
+                        arguments=args,
+                        raw_arguments=raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False),
+                        parse_error=err,
+                        extra_content=extra_c,
+                    )
+                )
+        if not calls and content:
+            rec_calls, rec_clean = extract_leaked_tool_calls(content)
+            if rec_calls:
+                calls = rec_calls
+                content = rec_clean
+        has_unclosed_invoke = (not calls) and bool(_UNCLOSED_TOOL_MARKUP_RE.search(content or ""))
+        cleaned_content, leaked_markup = strip_leaked_protocol_markup(content)
+        if leaked_markup:
+            content = cleaned_content
+        anomaly = _detect_upstream_tool_anomaly(content) if not calls else ""
+        if anomaly:
+            self.tools_mode = "json_fallback"
+            note = f"模型 {self.cfg.model}（{anomaly}），Agent 中台已自动切为 JSON 动作协议并重试"
+            with self._lock:
+                if note not in self.json_warnings:
+                    self.json_warnings.append(note)
+            return _chat_tools_via_json(
+                self, messages, tools, temperature=temperature, max_tokens=max_tokens
+            )
+        if not calls and ((leaked_markup and (not content.strip() or len(content.strip()) < 40)) or has_unclosed_invoke):
+            pt, ct, cached = self.last_call_usage()
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="native",
+                raw_message=msg,
+                reasoning_content=reasoning_content,
+                malformed=True,
+                malformed_reason="模型输出泄露了残缺的 DSML/工具调用控制标签",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        if not calls and not content.strip():
+            pt, ct, cached = self.last_call_usage()
+            return ToolTurn(
+                content="",
+                tool_calls=[],
+                protocol="native",
+                raw_message=msg,
+                reasoning_content=reasoning_content,
+                malformed=True,
+                malformed_reason="模型返回空内容且未调用工具",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+            )
+        if calls:
+            self.tools_mode = "native"
+        pt, ct, cached = self.last_call_usage()
+        return ToolTurn(
+            content=content,
+            tool_calls=calls,
+            protocol="native",
+            raw_message=msg,
+            reasoning_content=reasoning_content,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            cached_tokens=cached,
+        )
+
     def _post(self, body: dict[str, Any]) -> str:
+        msg = self._post_with_effort_fallback(body, allow_tools_fallback=False)
+        return str(msg.get("content") or "")
+
+    def _reasoning_effort_attempts(self) -> tuple[str, ...]:
+        """根据配置与已协商结果，给出本次尝试的 reasoning_effort 阶梯。"""
+        with self._lock:
+            learned = self.reasoning_effort_override
+        if learned is not None:
+            return ("",) if not learned else (learned, "")
+        want = (self.cfg.reasoning_effort or "").strip().lower()
+        if not want:
+            return ("",)
+        if want == "xhigh":
+            return ("xhigh", "high", "")
+        return (want, "")
+
+    def _post_with_effort_fallback(
+        self,
+        body: dict[str, Any],
+        *,
+        allow_tools_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """统一注入 reasoning_effort，并在网关明确 400/422 拒绝时显式降档/摘除并留痕告警。"""
+        want = (self.cfg.reasoning_effort or "").strip().lower()
+        if not want:
+            return self._post_message(body, allow_tools_fallback=allow_tools_fallback)
+
+        attempts = self._reasoning_effort_attempts()
+        for i, eff in enumerate(attempts):
+            req = dict(body)
+            if eff:
+                req["reasoning_effort"] = eff
+            else:
+                req.pop("reasoning_effort", None)
+            try:
+                return self._post_message(
+                    req,
+                    allow_tools_fallback=allow_tools_fallback,
+                    allow_effort_fallback=bool(eff),
+                )
+            except _ReasoningEffortRejected as rej:
+                nxt = attempts[i + 1] if i + 1 < len(attempts) else ""
+                with self._lock:
+                    self.reasoning_effort_override = nxt
+                    target_desc = f"reasoning_effort={nxt}" if nxt else "不传 reasoning_effort（跟随模型默认）"
+                    note = (
+                        f"模型 {self.cfg.model} 所在网关不接受 reasoning_effort={eff}"
+                        f"（{rej.detail[:120]}），已改为 {target_desc}"
+                    )
+                    if note not in self.json_warnings:
+                        self.json_warnings.append(note)
+                if i + 1 >= len(attempts):
+                    raise LLMError(f"网关拒绝了 reasoning_effort 参数：{rej.detail}") from None
+                continue
+        raise LLMError("模型调用失败：reasoning_effort 协商没有可用方案")
+
+    def _post_message(
+        self,
+        body: dict[str, Any],
+        *,
+        allow_tools_fallback: bool = False,
+        allow_effort_fallback: bool = False,
+    ) -> dict[str, Any]:
+        self._tls.last_usage = (0, 0, 0)
         last: Exception | None = None
         t0 = time.monotonic()
         base_timeout = max(1.0, float(self.cfg.timeout or 120.0))
@@ -574,6 +1275,23 @@ class OpenAICompatLLM(BaseLLM):
                 # 被当成"换个传法就能好"，最后报一个与真实原因无关的错误。
                 if status_code in (400, 422) and "response_format" in text:
                     raise _ResponseFormatRejected(f"HTTP {status_code}: {text}") from None
+                if allow_effort_fallback and status_code in (400, 422):
+                    low_eff = text.lower()
+                    if "reasoning_effort" in low_eff or (
+                        "reasoning" in low_eff
+                        and any(
+                            k in low_eff
+                            for k in (
+                                "unsupported", "invalid", "unknown", "unrecognized",
+                                "extra", "not allowed", "not supported", "enum",
+                            )
+                        )
+                    ):
+                        raise _ReasoningEffortRejected(f"HTTP {status_code}: {text}") from None
+                if allow_tools_fallback and status_code in (400, 422):
+                    low = text.lower()
+                    if any(k in low for k in ("tool", "function", "tool_choice")):
+                        raise _ToolsUnsupported(f"HTTP {status_code}: {text}") from None
                 raise LLMError(f"HTTP {status_code}: {text}")
 
             try:
@@ -623,6 +1341,7 @@ class OpenAICompatLLM(BaseLLM):
                     f"模型输出不完整（finish_reason={finish}）："
                     f"{str(choice.get('message', {}))[:160]}"
                 )
+            self._tls.last_usage = (prompt_t, completion_t, cached_t)
             self._emit(
                 UsageEvent(
                     model=self.cfg.model,
@@ -635,7 +1354,7 @@ class OpenAICompatLLM(BaseLLM):
             message = choice.get("message") or {}
             if not isinstance(message, dict):
                 raise LLMError(f"响应结构异常: {str(data)[:200]}")
-            return message.get("content") or ""
+            return message
 
         raise LLMError(f"LLM 重试耗尽: {last}")
 
@@ -678,6 +1397,9 @@ class UnavailableLLM(BaseLLM):
         raise LLMNotConfigured(self.message)
 
     def chat_json(self, messages, **kw):
+        raise LLMNotConfigured(self.message)
+
+    def chat_tools(self, messages, tools, **kw):
         raise LLMNotConfigured(self.message)
 
 
@@ -741,6 +1463,24 @@ class FallbackLLM(BaseLLM):
     ) -> Any:
         return self._run("chat_json", messages, json_schema=json_schema, **kw)
 
+    def chat_tools(
+        self,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        force_json_protocol: bool = False,
+    ) -> ToolTurn:
+        return self._run(
+            "chat_tools",
+            messages,
+            tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            force_json_protocol=force_json_protocol,
+        )
+
     def _run(self, meth: str, *args: Any, **kwargs: Any) -> Any:
         last: Exception | None = None
         fails: list[str] = []
@@ -759,6 +1499,7 @@ class FallbackLLM(BaseLLM):
             with self._lock:
                 if ref not in self.used:
                     self.used.append(ref)
+            self._tls.last_usage = llm.last_call_usage()
             self._sync_warnings()
             return out
         self._sync_warnings()

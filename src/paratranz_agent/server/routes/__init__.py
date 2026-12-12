@@ -11,6 +11,7 @@ from . import (
     extensions,
     extract,
     health,
+    hub,
     jobs,
     models,
     project,
@@ -28,6 +29,7 @@ def register_all(app: FastAPI, d: Deps) -> None:
     project.register(app, d)
     jobs.register(app, d)
     agent.register(app, d)
+    hub.register(app, d)
     usage.register(app, d)
     extensions.register(app, d)
     models.register(app, d)

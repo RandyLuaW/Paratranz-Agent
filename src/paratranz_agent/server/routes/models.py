@@ -16,7 +16,10 @@ def register(app: FastAPI, d: Deps) -> None:
 
     # 模型页需要的那几项。`masked()` 里还有账号级字段（token 尾号等），
     # 与本页无关，没必要在第二个接口里再暴露一遍。
-    VIEW_KEYS = ("providers", "routing", "tasks", "effective", "effective_note", "configured")
+    VIEW_KEYS = (
+        "providers", "routing", "tasks", "effective", "effective_note",
+        "configured", "effective_effort", "reasoning_efforts",
+    )
 
     def _providers_view() -> dict:
         """模型页视图。

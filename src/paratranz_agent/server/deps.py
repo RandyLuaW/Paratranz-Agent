@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from .jobs import EventBus, JobRunner
 from .settings import SettingsStore
@@ -27,3 +27,4 @@ class Deps:
     runner: JobRunner
     registry: dict[str, Callable[..., dict]]
     mock: bool
+    hub: Any = None

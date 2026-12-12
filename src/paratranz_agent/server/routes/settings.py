@@ -13,9 +13,9 @@ from ...pipelines.glossary import PROPOSE_SYSTEM
 from ...pipelines.review import REVIEW_SYSTEM
 from ...pipelines.styleguide import STYLE_SYSTEM
 from ...pipelines.translate import SYSTEM_PROMPT as TRANSLATE_SYSTEM
-from ..agent import AGENT_SYSTEM
 from ..deps import Deps
 from ..extractor_agent import SYSTEM_PROMPT as EXTRACTOR_SYSTEM
+from ..hub import HUB_SUBAGENT_SYSTEM, HUB_SYSTEM_PROMPT
 from ..params import as_int
 from ..settings import PROMPT_TASKS, RuntimeSettings, TASK_LABELS, TASK_LABELS_EN
 
@@ -48,6 +48,11 @@ _PATCH_CONSTRAINTS: dict[str, tuple] = {
     "review_block_on": (Literal["error", "warn", "info"] | None, None),
     "review_pass_stage": (Literal[3, 5] | None, None),
     "writeback_mode": (Literal["mirror", "patch"] | None, None),
+    "writeback_placeholder_mode": (Literal["safe", "strict", "off"] | None, None),
+    "hub_permission_mode": (Literal["strict", "balanced", "autonomous"] | None, None),
+    # 0 = 不限步数（由重复死循环熔断器兜底），或 2~300
+    "hub_max_steps": (int | None, Field(default=None, ge=0, le=300)),
+    "hub_self_patch_enabled": (bool | None, None),
 }
 
 # `PUT /api/settings` 的补丁模型：字段表由 `RuntimeSettings` **自动派生**。
@@ -71,7 +76,8 @@ DEFAULT_PROMPTS = {
     "blocked_review": BLOCKED_REVIEW_SYSTEM,
     "glossary": PROPOSE_SYSTEM,
     "styleguide": STYLE_SYSTEM,
-    "agent": AGENT_SYSTEM,
+    "agent": HUB_SYSTEM_PROMPT,
+    "agent_sub": HUB_SUBAGENT_SYSTEM,
     "extractor": EXTRACTOR_SYSTEM,
 }
 
@@ -91,6 +97,8 @@ def register(app: FastAPI, d: Deps) -> None:
     @app.put("/api/settings")
     def put_settings(patch: SettingsPatch) -> dict:
         data = {k: v for k, v in patch.model_dump().items() if v is not None}
+        if data.get("hub_max_steps") == 1:
+            raise HTTPException(400, "hub_max_steps 需为 0（不限步数）或 2~300")
         saved = store.save(data)
         bus.publish({"type": "settings", "settings": saved.masked()})
         return {"ok": True, "settings": saved.masked()}

@@ -33,6 +33,17 @@ The dominant cost of a localization project is not translating any individual st
 
 ## 🚀 Features
 
+### Global Agent Hub (Harness Console & Per-Project Customization)
+
+The **Agent Hub** view under Workbench upgrades the single-turn command box into a three-pane, multi-session Harness console supporting both native OpenAI `tools` and automatic JSON-action fallback for gateways without tool-calling support:
+
+- **Global orchestration & sub-agent delegation**: inspect project progress, strings, blocked queue, extractions, and writeback reports, dispatch any pipeline through the unified `JobRunner`, and delegate read-only research to isolated-context sub-agents (with a dedicated `agent_sub` model route that inherits `agent` when unset).
+- **Game workspace I/O, direct extractor edits & controlled local commands**: bind a game directory to browse/search/read source files, patch or add localization helper files with Unified Diff approval cards and automatic pre-write snapshots (`.ptz-state/agent_backups/` with one-click restore), edit extractor scripts directly and trial-run them, and execute custom local commands under Job Object process-tree/timeout guards with credential env stripping.
+- **Two-layer local self-customization**:
+  - **Layer 1 hot customizations (upgrade-safe, no restart)**: stored in `.ptz-state/customizations/` for per-project QA/placeholder rules (extra placeholders, ignore list, forbidden patterns) and reusable macros dynamically mounted as `macro_<id>`.
+  - **Layer 2 local source self-patch (high-risk switch + mandatory L3 approval)**: lets the agent inspect and patch the local `paratranz_agent` Python/WebUI source with mandatory pre-write syntax checks and full snapshots (`.ptz-state/self_patch_backups/`). Modifying `.py` files prompts the user to click **Restart server** manually (never auto-restarted by the agent), with one-click WebUI rollback and emergency CLI recovery (`ptz self-patch rollback --all`).
+- **Tiered risk gates (L0–L3) & project memory**: `strict` / `balanced` / `autonomous` session modes where L3 critical actions (in-place game overwrite, platform deletions, destructive commands, source self-patching) always require explicit per-action approval; per-project Markdown memory (`.ptz-state/memory/`) is injected across sessions.
+
 ### Five pipelines (invocable from the `ptz` CLI or the UI)
 
 | Pipeline | Responsibility | Implementation notes |
@@ -78,7 +89,7 @@ Translation and review modify remote data in batches, so failures need to be vis
 ### Models and cost
 
 - **Multi-provider management**: one source can host multiple models (useful for relays, aggregation gateways, and similar setups), each with independent parameters. Available models can be probed in one click, and connectivity and latency are checked per model.
-- **Per-task model routing**: translate, review, glossary, style guide, agent, and extractor generation each route to a different model, so low-complexity tasks can be assigned smaller models.
+- **Per-task model routing**: all 8 stages — Agent Hub, Sub-Agent (`agent_sub`, inheriting `agent` when unset), translate, review, blocked review, glossary, style guide, and extractor generation — route independently so lighter tasks can use smaller models.
 - **Cost control**: every call is metered, with four budget dimensions (per call, per job, daily, monthly); when a limit is exceeded you can either warn only or hard-block.
 
 ### Other
@@ -87,7 +98,7 @@ Translation and review modify remote data in batches, so failures need to be vis
 - **Observability**: live logs over SSE, the job queue, usage and spend statistics, and data pages for strings, TM, glossary, and ledger
 - **Native OS file & folder picker**: every directory/file input in the WebUI includes a "Browse…" button that opens the native OS file manager (including Windows portable builds)
 - **Local plugin & skill dynamic linking**: auto-discovers local skill/plugin roots (following symlinks and Windows Junctions), supports zero-copy dynamic injection into Agent with on-demand loading or one-click local copy import, plus batch selection and management for SKILLs, plugins, and MCP servers
-- **Configurable prompts**: the system prompt for each of the six stages can be replaced in the UI; leaving a field empty falls back to the built-in default
+- **Configurable prompts**: the system prompt for all 8 stages plus the global prefix can be replaced in the UI; leaving a field empty falls back to the built-in default
 
 ---
 

@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__
 from . import routes
 from .deps import Deps
+from .hub import HubEngine
 from .jobs import EventBus, JobRunner
 from .settings import SettingsStore
 from .tools import AppContext, NotConfigured, build_registry
@@ -88,6 +89,8 @@ def create_app(
     bus = EventBus(redactor=ctx.redact)
     registry = build_registry(ctx)
     runner = JobRunner(bus, registry, sink=ctx.logs, redactor=ctx.redact)
+    hub = HubEngine(ctx=ctx, store=store, bus=bus, runner=runner, registry=registry)
+    ctx.register_closer(hub.close)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -135,11 +138,11 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
         return response
-    app.state.ctx, app.state.bus, app.state.runner = ctx, bus, runner
+    app.state.ctx, app.state.bus, app.state.runner, app.state.hub = ctx, bus, runner, hub
 
     routes.register_all(
         app,
-        Deps(ctx=ctx, store=store, bus=bus, runner=runner, registry=registry, mock=mock),
+        Deps(ctx=ctx, store=store, bus=bus, runner=runner, registry=registry, mock=mock, hub=hub),
     )
 
     # ------------------------------------------------------------------ 前端
@@ -194,7 +197,10 @@ def create_app(
 
 def serve(host: str = "127.0.0.1", port: int = 8787, state_dir: str | None = None,
           open_browser: bool = True, mock: bool = False) -> None:
+    import subprocess
+    import sys
     import threading
+    import time
     import webbrowser
 
     import uvicorn
@@ -204,9 +210,34 @@ def serve(host: str = "127.0.0.1", port: int = 8787, state_dir: str | None = Non
     # 结果演示模式实际连的是**真实平台**，只是没人发现——因为 web_smoke
     # 直接调 create_app(mock=True)，从不经过 serve()。
     app = create_app(Path(state_dir) if state_dir else None, mock=mock)
+    cfg = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(cfg)
+    restart_flag = {"requested": False}
+
+    def _request_restart() -> None:
+        restart_flag["requested"] = True
+        # 延迟 0.35s 让 HTTP 响应先发回浏览器，再触发 uvicorn 优雅退出并关闭 SQLite
+        threading.Timer(0.35, lambda: setattr(server, "should_exit", True)).start()
+
+    app.state.request_restart = _request_restart
+
     url = f"http://{host}:{port}"
     print(f"\n  paratranz-agent WebUI  →  {url}"
           f"{'  (演示模式：内置假平台，不碰真实项目)' if mock else ''}\n  按 Ctrl+C 停止\n")
     if open_browser:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    server.run()
+
+    if restart_flag["requested"]:
+        # 优雅退出已完成（端口释放、lifespan 已关 SQLite），短暂等待确保 Windows socket 彻底释放后再拉起新进程
+        time.sleep(0.5)
+        cmd = [
+            sys.executable, "-m", "paratranz_agent.cli", "serve",
+            "--host", str(host), "--port", str(port), "--no-browser",
+        ]
+        if state_dir:
+            cmd.extend(["--state-dir", str(state_dir)])
+        if mock:
+            cmd.append("--mock")
+        print("  正在重启 paratranz-agent WebUI 服务以应用后端代码变更…")
+        subprocess.Popen(cmd)  # noqa: S603 - 参数全部由本进程已知启动项构造

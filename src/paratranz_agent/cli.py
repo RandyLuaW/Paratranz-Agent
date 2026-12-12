@@ -598,7 +598,8 @@ def writeback(
     platform_file: int = typer.Option(0, "--platform-file", help="只取某个平台文件的词条（默认全项目）"),
     only: str = typer.Option("", "--only", help="只处理相对路径等于或位于这些路径之下的文件（逗号分隔，如 data/Actors.json 或 data）"),
     special_dir: str = typer.Option("", "--special-dir", help="静态特例目录（如字体/汉化图片），回写末按相对路径叠加复制"),
-    check_placeholders: bool = typer.Option(True, "--check-placeholders/--no-check-placeholders", help="落盘前拦截占位符与原文不一致的译文"),
+    check_placeholders: bool = typer.Option(True, "--check-placeholders/--no-check-placeholders", help="落盘前执行占位符安全护栏校验（默认 safe 模式，与待复核口径对齐）"),
+    placeholder_mode: str = typer.Option("", "--placeholder-mode", help="显式指定占位符校验模式：safe / strict / off（留空时跟随 --check-placeholders）"),
     syntax_check: bool = typer.Option(True, "--syntax-check/--no-syntax-check", help="回写后执行 JSON/Python/JS/Lua 语法校验"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认预览，不落盘"),
     mock: bool = typer.Option(False, "--mock"),
@@ -613,6 +614,7 @@ def writeback(
         err_console.print(f"[dim]· {msg}[/dim]")
 
     only_files = [s.strip() for s in only.split(",") if s.strip()]
+    eff_ph: bool | str = placeholder_mode.strip() if placeholder_mode.strip() else check_placeholders
     try:
         rep = run_writeback(
             client=ctx.client,
@@ -626,7 +628,7 @@ def writeback(
             platform_file=platform_file or None,
             only_files=only_files,
             special_dir=special_dir,
-            check_placeholders=check_placeholders,
+            check_placeholders=eff_ph,
             syntax_check=syntax_check,
             log=_progress,
         )
@@ -976,6 +978,67 @@ def sync_extraction_cmd(
     ctx.close()
     if not dry_run and not res.get("ok", True):
         raise typer.Exit(1)
+
+
+@app.command("self-patch")
+def self_patch_cmd(
+    action: str = typer.Argument("list", help="list 查看补丁 | rollback 回滚指定或全部补丁 | diff 查看差异"),
+    patch_id: Optional[str] = typer.Argument(None, help="目标补丁 ID（rollback --all 时可省略）"),
+    state_dir: str = typer.Option(".ptz-state", "--state-dir", help="状态目录路径（默认 .ptz-state）"),
+    all_patches: bool = typer.Option(False, "--all", help="rollback 时一键回滚全部未回滚的自修改补丁"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """管理或急救回滚 Layer 2 本地源码自修改补丁（即使 WebUI 异常也可在命令行秒恢复）。"""
+    from .server.hub.self_patch import SelfPatchManager
+
+    mgr = SelfPatchManager(Path(state_dir))
+    act = (action or "list").strip().lower()
+    try:
+        if act == "list":
+            snap = mgr.status_snapshot()
+            if as_json:
+                _emit(snap, True)
+                return
+            patches = snap["patches"]
+            if not patches:
+                console.print("[dim]当前没有任何 Layer 2 自修改补丁记录。[/dim]")
+                return
+            t = Table(title=f"Layer 2 本地源码自修改补丁（共 {len(patches)} 条）")
+            t.add_column("补丁 ID")
+            t.add_column("文件")
+            t.add_column("状态")
+            t.add_column("说明")
+            for p in patches:
+                st = "[dim]已回滚[/dim]" if p.get("rolled_back") else "[yellow]生效中[/yellow]"
+                t.add_row(str(p.get("patch_id")), str(p.get("rel_path")), st, str(p.get("reason") or "")[:60])
+            console.print(t)
+        elif act == "diff":
+            if not patch_id:
+                raise ValueError("diff 需要指定 patch_id")
+            diff = mgr.get_patch_diff(patch_id)
+            if as_json:
+                _emit({"patch_id": patch_id, "diff": diff}, True)
+            else:
+                console.print(diff)
+        elif act == "rollback":
+            if all_patches:
+                res = mgr.rollback_all()
+            else:
+                if not patch_id:
+                    raise ValueError("rollback 请指定 patch_id，或加 --all 回滚全部补丁")
+                res = mgr.rollback_patch(patch_id)
+            if as_json:
+                _emit(res, True)
+            else:
+                console.print(f"[green]回滚完成[/green]：{res}")
+        else:
+            raise ValueError(f"未知操作：{act}（支持 list / diff / rollback）")
+    except Exception as exc:  # noqa: BLE001
+        if as_json:
+            _emit({"ok": False, "error": str(exc)}, True)
+        else:
+            console.print(f"[red]失败：{exc}[/red]")
+        raise typer.Exit(1) from exc
 
 
 def main() -> None:  # pragma: no cover

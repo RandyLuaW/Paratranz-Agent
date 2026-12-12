@@ -42,8 +42,13 @@ def register(app: FastAPI, d: Deps) -> None:
         dry_run = as_bool(body.get("dry_run", True), name="dry_run")
         from ...writeback.pipeline import normalize_placeholder_mode
 
+        raw_ph = (
+            body["check_placeholders"]
+            if "check_placeholders" in body and body["check_placeholders"] is not None
+            else d.store.load().writeback_placeholder_mode
+        )
         try:
-            ph_mode = normalize_placeholder_mode(body.get("check_placeholders", True))
+            ph_mode = normalize_placeholder_mode(raw_ph)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         syntax_check = as_bool(body.get("syntax_check", True), name="syntax_check")

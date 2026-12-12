@@ -13,7 +13,7 @@ from fake_llm import FakeLLM
 from fastapi.testclient import TestClient
 
 from paratranz_agent.client import ParaTranzError
-from paratranz_agent.pipelines import BlockedReviewPipeline, TranslatePipeline
+from paratranz_agent.pipelines import BlockedReviewPipeline, ReviewPipeline, TranslatePipeline
 from paratranz_agent.pipelines.blocked_review import _plan_review_batches
 from paratranz_agent.server import create_app
 from paratranz_agent.server.tools import agent_needs_confirm
@@ -453,3 +453,120 @@ def test_writeback_safe_placeholder_mode_and_agent_analyze_apply(tmp_path: Path)
         )
         assert res_enq["enqueued"] == 1
         assert 7003 in ctx.store.blocked_pending_string_ids(project=ctx.client.project_id)
+
+
+def test_placeholder_semantics_aligned_across_blocked_review_review_and_default_writeback(
+    tmp_path: Path,
+):
+    """全链路口径对齐回归：
+    翻译严格拦截 → 待复核 Agent 放行无害重复代词省略 → 校对不回打 stage=2 → 回写默认 safe 直接落盘；
+    同时硬问题（大小写错 / 控制标签丢失 / 多余占位符 / 放行后被改坏）在各环节仍严格拦截。
+    """
+    game_dir = tmp_path / "mini_aligned"
+    (game_dir / "data").mkdir(parents=True)
+    (game_dir / "data" / "dlg.json").write_text(
+        json.dumps(
+            {
+                "omit_ok": "{{girl.pronouns.Subject}} smiles and {{girl.pronouns.subject}} nods.",
+                "bad_case": "{{girl.pronouns.Subject}} waves.",
+                "bad_ctrl": "Hello %s, {if ok}go{/if}",
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    state_dir = tmp_path / "state"
+    jid = "20261212-190000-align"
+    ext_dir = state_dir / "extractions" / jid
+    ext_dir.mkdir(parents=True)
+    entries = [
+        {"key": "data/dlg.json::/omit_ok", "original": "{{girl.pronouns.Subject}} smiles and {{girl.pronouns.subject}} nods.", "context": "d"},
+        {"key": "data/dlg.json::/bad_case", "original": "{{girl.pronouns.Subject}} waves.", "context": "d"},
+        {"key": "data/dlg.json::/bad_ctrl", "original": "Hello %s, {if ok}go{/if}", "context": "d"},
+    ]
+    (ext_dir / "meta.json").write_text(
+        json.dumps({"job_id": jid, "extractor_id": "test", "game_dir": str(game_dir), "status": "done", "entries": 3}),
+        encoding="utf-8",
+    )
+    (ext_dir / "entries.jsonl").write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    app = create_app(state_dir=state_dir, mock=True)
+    with TestClient(app, base_url="http://127.0.0.1") as tc:
+        assert tc.get("/api/settings").json()["settings"]["writeback_placeholder_mode"] == "safe"
+        assert tc.put("/api/settings", json={"dry_run": False}).status_code == 200
+        assert tc.put("/api/settings", json={"writeback_placeholder_mode": "invalid"}).status_code == 422
+
+        ctx = app.state.ctx
+        fake_state = ctx.client._transport.handler.__self__.state  # type: ignore[attr-defined]
+        fake_state["files"] = [{"id": 801, "name": "data/dlg.json.json", "hash": "h1"}]
+        fake_state["strings"] = [
+            {"id": 9101, "key": entries[0]["key"], "original": entries[0]["original"], "translation": "", "stage": 0, "fileId": 801, "context": "d"},
+            {"id": 9102, "key": entries[1]["key"], "original": entries[1]["original"], "translation": "{{girl.pronouns.subject}}挥手。", "stage": 3, "fileId": 801, "context": "d"},
+            {"id": 9103, "key": entries[2]["key"], "original": entries[2]["original"], "translation": "你好，走吧", "stage": 3, "fileId": 801, "context": "d"},
+        ]
+        cfg = ctx.cfg
+
+        # 1) 翻译阶段保持严格：9101 省略重复代词先进待复核队列
+        def tr_resp(messages):
+            return json.dumps(
+                {"items": [{"id": 9101, "translation": "{{girl.pronouns.Subject}}微笑着点点头。"}]},
+                ensure_ascii=False,
+            )
+
+        tst = TranslatePipeline(ctx.client, cfg, ctx.store, FakeLLM(responder=tr_resp)).run(dry_run=False)
+        assert tst.blocked == 1 and tst.written == 0
+
+        # 2) 待复核 Agent 语义放行 9101 -> 写回平台 stage=1 并标 blocked_queue.status='approved'
+        def br_resp(messages):
+            items = json.loads(messages[-1]["content"])["items"]
+            return json.dumps(
+                {"items": [{"id": it["id"], "decision": "approve", "translation": "", "note": "省略重复主语"} for it in items]},
+                ensure_ascii=False,
+            )
+
+        bst = BlockedReviewPipeline(ctx.client, cfg, ctx.store, FakeLLM(responder=br_resp)).run(dry_run=False)
+        assert bst.approved == 1 and bst.written == 1
+
+        # 3) 校对流水线（ReviewPipeline）不再把已放行的 9101 回打成 stage=2，能正常推进至 stage=3
+        def rv_resp(messages):
+            items = json.loads(messages[-1]["content"])["items"]
+            return json.dumps(
+                {"items": [{"id": it["id"], "verdict": "pass", "reason": ""} for it in items]},
+                ensure_ascii=False,
+            )
+
+        rst = ReviewPipeline(ctx.client, cfg, ctx.store, FakeLLM(responder=rv_resp)).run(dry_run=False)
+        assert rst.qa_blocked == 0
+        assert rst.passed == 1
+        assert ctx.client.get_string(9101).stage == 3
+
+        # 4) 默认回写（不传 check_placeholders，跟随设置默认 safe）：9101 直接写入，9102/9103 硬问题仍拦截
+        out_default = tmp_path / "out_default"
+        r_wb = tc.post(
+            f"/api/extractions/{jid}/writeback",
+            json={"min_stage": 3, "out_dir": str(out_default), "mode": "patch", "dry_run": False},
+        )
+        assert r_wb.status_code == 200
+        job = _wait_job(tc, r_wb.json()["job_id"])
+        assert job["status"] == "done"
+        rep = job["result"]
+        assert rep["placeholder_mode"] == "safe"
+        assert rep["written"] == 1
+        assert rep["skipped_placeholder"] == 2
+        written_data = json.loads((out_default / "data" / "dlg.json").read_text(encoding="utf-8"))
+        assert written_data["omit_ok"] == "{{girl.pronouns.Subject}}微笑着点点头。"
+        assert written_data["bad_case"] == entries[1]["original"]
+        assert written_data["bad_ctrl"] == entries[2]["original"]
+
+        # 5) 显式切设置页默认回写为 strict 时，默认回写仍按 strict 拦截 9101
+        assert tc.put("/api/settings", json={"writeback_placeholder_mode": "strict"}).status_code == 200
+        r_wb_strict = tc.post(
+            f"/api/extractions/{jid}/writeback",
+            json={"min_stage": 3, "out_dir": str(tmp_path / "out_strict2"), "mode": "patch", "dry_run": True},
+        )
+        assert r_wb_strict.status_code == 200
+        j_strict = _wait_job(tc, r_wb_strict.json()["job_id"])
+        assert j_strict["result"]["placeholder_mode"] == "strict"
+        assert j_strict["result"]["skipped_placeholder"] == 3

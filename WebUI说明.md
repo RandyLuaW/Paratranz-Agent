@@ -511,14 +511,22 @@ my-extractor/
 **总前置提示词**：一个 textarea，注入到**所有环节**的 system prompt 最前面。
 适合放全局约定，例如「本项目是 RPG Maker MV 游戏，`\N[1]` 这类控制符必须原样保留」。
 
-**分环节提示词**：翻译 / 校对 / 拦截复核 / 术语抽取 / 规范生成 / Agent 意图解析 / 提取脚本生成，各自独立。
+**分环节提示词**：翻译 / 校对 / 拦截复核 / 术语抽取 / 规范生成 / Agent 中台 / 子 Agent / 提取脚本生成（共 8 个环节），各自独立。
 
 - 留空 = 用内置默认（tab 上不显示圆点）
 - 填了 = 已自定义（tab 上显示 ●，编辑区有「已自定义」标签）
 - 「填入默认值」把当前内置默认复制进编辑区再改
-- 「恢复默认」清空该环节；「全部恢复默认」清空 7 个环节 + 总前置
+- 「恢复默认」清空该环节；「全部恢复默认」清空 8 个环节 + 总前置
 
 拼接顺序：`总前置 + 空行 + 环节提示词`。改了立即生效，下一个任务就用新提示词。
+
+### Agent 中台（全局 Harness 控制台）
+
+侧栏「工作台 → Agent 中台」提供三栏全局对话与项目定制界面（概览页「给 Agent 下指令」保留快捷入口并支持一键跳入中台）：
+
+- **左栏（多会话 + 项目长期记忆）**：SQLite（`.ptz-state/hub.db`）持久化多会话，页面刷新无损恢复；底部「项目长期记忆」读写 `.ptz-state/memory/project_<id>.md`，跨会话自动注入引擎特征与约定。
+- **中栏（多步 ReAct 对话 + 审批卡 + 游戏目录绑定）**：顶部可绑定本地游戏目录；对话区实时展示思考步数、可折叠工具调用/返回卡片、子 Agent 执行进度，以及内嵌 Unified Diff 审批卡；修改后端 `.py` 源码时在顶部显示黄色提示条，由用户手动点击「重启服务」优雅重启。
+- **右栏（控制台）**：切换会话权限档位（`strict` / `balanced` / `autonomous`，L3 极高危永不自动放行）、查看运行中任务与全部已挂载工具、编辑 Layer 1 热插拔 QA 规则与自定义宏、解锁/查看/回滚 Layer 2 源码自修改补丁（含 5 秒倒计时确认与命令行急救 `ptz self-patch rollback --all`）、一键还原游戏目录写前快照备份。
 
 ## 四、Agent 怎么理解你的话
 
@@ -690,6 +698,27 @@ POST /api/extractions/{jid}/import        {file_id, filename, force?, dry_run?} 
 POST /api/extractions/{jid}/writeback     {min_stage, mode, out_dir, in_place, accept_risk, dry_run, platform_file?}
                                           → {ok, job, job_id}；原地改缺 accept_risk / mode 非法 → 400
 GET  /api/extractions/{jid}/writeback/last 最近一次回写报告 {saved_at, report}
+
+# Agent 中台 / 热插拔定制 / 源码自修改
+GET  /api/hub/info                             中台信息、模型生效状态、重启标记与已挂载工具清单
+GET/POST /api/hub/sessions                     多会话列表 / 新建会话
+GET/PATCH/DELETE /api/hub/sessions/{sid}       会话详情（消息+审批单+上下文遥测+生效模型/思考档位）/ 更新配置（含快速切换 model_ref 与 reasoning_effort）/ 删除
+POST /api/hub/sessions/{sid}/messages          发送消息并启动后台多步 ReAct 循环
+POST /api/hub/sessions/{sid}/stop              停止当前运行中的循环并取消挂起审批
+GET  /api/hub/sessions/{sid}/context           查看会话上下文估算占用、微压缩计数、交接摘要与任务计划
+POST /api/hub/sessions/{sid}/compact           手动触发滚动摘要压缩（空闲态可用，运行中返回 409）
+POST /api/hub/approvals/{aid}                  批准或拒绝内嵌审批卡（支持 L2 本会话放行；L3 强制逐次确认）
+GET/PUT /api/hub/memory                        读写当前项目长期记忆（Markdown）
+GET  /api/hub/backups                          列出游戏工作区写前快照备份
+POST /api/hub/backups/{bid}/restore            按备份 ID 一键还原游戏文件
+GET  /api/hub/customizations                   读取 Layer 1 热插拔定制（QA 规则 + 自定义宏）
+PUT  /api/hub/customizations/qa-rules          保存项目专属 QA/占位符规则（立即热生效）
+POST/DELETE /api/hub/customizations/macros[/{id}]  保存/删除自定义宏（自动挂载为 macro_<id>）
+POST /api/hub/customizations/macros/{id}/run   手动运行自定义宏（需 accept_risk=true）
+GET  /api/hub/self-patches                     查看 Layer 2 源码自修改状态与补丁清单
+GET  /api/hub/self-patches/{pid}/diff          查看指定补丁 Unified Diff
+POST /api/hub/self-patches/{pid}/rollback      回滚单个源码补丁（或 /rollback-all 全部回滚）
+POST /api/system/restart                       用户手动触发优雅重启（有运行中任务时默认 409，force=true 强启）
 
 # 观测与扩展
 GET  /api/usage/summary|recent|pricing    开销
