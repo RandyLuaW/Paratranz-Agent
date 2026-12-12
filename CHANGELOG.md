@@ -2,6 +2,33 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.5.0
+
+> 2026-12-12。相对 v0.4.1：重磅上线「Agent 中台」全局协作与 Harness 控制台（多会话 ReAct 引擎、独立子 Agent 委派、游戏源码与提取器直改、受控本机命令、双层软件自定制与三层上下文工程），新增模型路由与中台内可选思考档位（`reasoning_effort`）及快速切换模型，并全链路对齐「待复核 → 校对 → 回写」的占位符语义口径。
+
+**新增：全局 Agent 中台（Harness 控制台与多步协作引擎）**
+
+- **多会话 ReAct 编排与分级审批闸门**：新增 `server/hub/` 引擎与 SQLite `hub.db` 持久化，支持多会话并发管理、项目长期记忆（`memory/project_<id>.md`）与 `L0~L3` 四级动态风险闸门（`strict` / `balanced` / `autonomous` 三档，L3 极高危永远逐次 Diff 确认且不支持本会话静默放行）；统一挂载 40 个中台工具，覆盖项目巡检、全量流水线调度、待复核/回写报告查询与本机技能按需查阅。
+- **游戏工作区直操与受控本机命令**：支持会话绑定游戏目录并原生浏览选择，提供 `game_tree` / `game_read` / `game_search` / `local_read_file` 只读查证（硬拦截 `.env`/私钥/`.ptz-state`/系统目录），`game_patch` / `game_write` 与 `extractor_read_code` / `extractor_write_code`（写前自动快照并支持一键还原），以及带环境变量清洗、超时与进程树强杀护栏的 `run_local_command`。
+- **独立只读子 Agent（`agent_sub` 路由）**：模型路由与提示词新增 `agent_sub` 环节（留空自动继承 `agent`），`delegate_subagent` 在独立只读上下文中深度调研游戏源码与平台数据并回传精炼结论。
+- **双层本地软件自定制**：Layer 1 热插拔定制支持 `set_custom_qa_rules`（即时覆盖占位符/免检/禁用正则，免重启）与 `save_custom_macro`（自动挂载为 `macro_<id>`）；Layer 2 软件源码自修改（默认关闭，需总开关 5 秒风险确认 + L3 审批）支持对本地源码打补丁、语法强检、统一 Diff 审阅、一键回滚与 CLI 急救 `ptz self-patch rollback --all`，并提供用户手动优雅重启入口 `POST /api/system/restart`。
+
+**新增：成熟 Harness 上下文工程、协议自愈与脏中转站防护**
+
+- **三层上下文工程与动态窗口联动**：新增 `server/hub/context.py`，联动消费 `ModelCfg.context_window`（未填时自动识别常见主流模型窗口如 128K / 200K / 400K / 1M，软压缩阈值 75%、硬上限 90%），并通过线程局部存储采集真实 `prompt_tokens` 优先展示；实现超长工具输出 Artifact 卸载（`.ptz-state/hub_artifacts/` + `read_tool_artifact` 行/字符切片回看）、Tier 1 旧工具微压缩、Tier 2 自动/手动滚动摘要压缩（`GET /context`、`POST /compact`，模型异常时降级确定性摘要）、`update_task_plan` 跨压缩持久化任务计划看板，以及序列卫生器（自动补齐中断缺失 `tool` 存根、隔离异常消息、严守绝不丢弃当前轮 `user` 强不变量）。
+- **步数上限放宽与重复死循环熔断**：`hub_max_steps` 默认由 24 步提升至 80 步（支持中台右栏直接调整为 `0` 不限步数或 `2~300`），新增重复死循环熔断器（连续 3 步相同参数全失败或连续 4 步相同无进展调用自动刹车）。
+- **双协议自愈与上游异常识别**：`llm.py` 原生 `tools` 兼容无参 `"null"` / 双重编码与 `extra_content`/`reasoning_content` 透传，支持正文泄露的完整 DSML / `<tool_call>` 无损恢复与残缺标签/空响应 `malformed` 拦截自动重试（最多 2 次，第 2 次自动切 JSON 动作协议兜底）；扩展识别网页逆向云端沙箱（`/home/bard`、`?code_reference`、Workspace 扩展提示）与上游工具额度耗尽话术自动降级并加固防云沙箱约束；中台新增上游疑似暗中截断上下文检测与横幅告警（`prompt_tokens` 异常骤降时及时提示且不污染实测遥测）。
+
+**新增：可选思考档位（`reasoning_effort`）与中台快速切模型**
+
+- **任务路由思考档位**：路由层新增 `default_effort` 与 `effort_by_tool`（可选 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` 或留空跟随模型默认，`agent_sub` 自动继承 `agent`）；`OpenAICompatLLM` 统一注入 `reasoning_effort` 并在网关 400/422 拒参时按阶梯自动降档（`xhigh → high → 不传`）并写告警日志；`AppContext.llm_for()` 缓存按 `ref@@effort` 隔离且显式 `model_ref` 严格校验不静默回退。
+- **中台内一键切换**：Agent 中台输入栏底部直接提供当前会话的「模型」与「思考档位」快速切换下拉框（支持立即刷新上下文窗口上限并在顶栏与助手消息头如实回显）。
+
+**对齐：待复核 → 校对 → 回写占位符语义口径统一**
+
+- 回写默认占位符门禁由 `strict` 对齐为 `safe`（复用 `qa.check_blocked_review_safety`，允许中文自然省略重复纯双花括号数据插值如 `{{girl.pronouns.subject}}`，仍严格拦截空译文、大小写错、多余占位符及 `%s`/`<b>`/`{if}`/`${x}` 等控制/格式标签丢失）；新增配置项 `writeback_placeholder_mode` 并在设置页、回写页与 CLI `--placeholder-mode` 全量暴露。
+- `Store` 新增 `blocked_approved_translations()`，`qa.run_qa()` 补齐 `safe_placeholders` 开关，`ReviewPipeline` 对已在本地待复核 `approved` 且平台译文未改动的词条免于重新打回 `stage=2`（翻译阶段继续保持严格拦截先进待复核）。
+
 ## v0.4.1
 
 > 2026-12-12。相对 v0.4.0：修复 API 批量写入后平台文件进度统计滞后的问题，优化待复核队列跨批次暂存合并与 Agent 复核并发速度，并上线回写三档占位符门禁与回写诊断分析 Agent（只读查阅游戏源码 + 弹窗授权修复）。
