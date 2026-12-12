@@ -2,6 +2,25 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.4.1
+
+> 2026-12-12。相对 v0.4.0：修复 API 批量写入后平台文件进度统计滞后的问题，优化待复核队列跨批次暂存合并与 Agent 复核并发速度，并上线回写三档占位符门禁与回写诊断分析 Agent（只读查阅游戏源码 + 弹窗授权修复）。
+
+**修复：平台文件统计进度滞后与一键「修复进度」**
+
+- **写入后自动重算文件进度**：新增 `client.sync_file_progress()`（以空 `items: []` 调用 `POST /projects/{id}/files/{fid}/translation`，零副作用触发 ParaTranz 重算持久化文件的已翻译/已检查/已审核/有疑问统计），并自动接入 `TranslatePipeline`、`ReviewPipeline`、`BlockedReviewPipeline`、待复核放行以及词条手工编辑收尾，解决「词条已成功写入、文件列表与概览仍显示未翻译」的不一致问题；非管理员账号遇 `403` 时优雅告警不阻断主流程。
+- **一键手动修复入口**：新增 `POST /api/files/sync-progress` 与工具 `sync_progress`，WebUI 概览页与文件页顶部新增 **「修复进度」** 按钮，可随时一键刷新历史滞后的文件进度。
+
+**优化：待复核词条跨批次暂存合并与 Agent 复核并发提速**
+
+- **跨批次自动保留合并**：`Store` 新增 `blocked_pending_string_ids()`，`TranslatePipeline` 常规批量取材时自动跳过尚在本地「待复核」队列中的词条（记入 `skipped_queued` 并在日志中提示），确保未复核的旧条目不再被后续翻译任务重拉覆盖或消化，新批次新拦下的条目直接合并入队集中处理；人工点名 `ids` 重翻仍按指令执行并在通过后自动结案旧记录。
+- **复核提速与防长尾超时**：`BlockedReviewPipeline` 复核单批上限收紧至 `8 条 / 3600 字符`（不再受大翻译批次字符上限拖累），新增 `_plan_review_batches()` 在批数低于并发度时自动均分打满全部并发槽位；精简复核提示词限制输出膨胀，并新增整批失败/超时自动对半拆批并发重试（最多 3 层）。
+
+**新增：回写三档占位符门禁与回写诊断分析 Agent**
+
+- **三档占位符校验模式**：回写 `check_placeholders` 升级支持 `strict`（默认，严格一致）/ `safe`（复用 `check_blocked_review_safety` 放行零多余、大小写正确的纯双花括号重复代词省略，仍严拦大小写错、控制标签丢失与空译文）/ `off`（关闭），向后兼容布尔入参；回写完整结构化未写入明细（上限 2000 条，含原文/译文/`string_id`）同步落盘至 `writeback/<jid>/issues.json`。
+- **回写诊断分析 Agent（`writeback_analyze` / `writeback_apply`）**：新增 `server/writeback_agent.py` 与路由 `POST /api/extractions/{jid}/writeback/{analyze,apply}`。分析阶段以受控只读权限查阅游戏目录源码与词条文件（过滤 `.env`/私钥/数据库并脱敏），定位拦截根因并产出可审批修复方案（调整参数重跑回写、安全修正平台词条、送入待复核队列、标为有疑问）；执行前在 WebUI 弹出明确的操作权限与变更预览确认弹窗，后端工具层强制校验 `confirm=true`（原地覆盖另须 5 秒倒计时与 `accept_risk=true`），平台译文修正强制经权威原文过安全护栏并同步刷新文件进度。
+
 ## v0.4.0
 
 > 2026-12-12。相对 v0.3.9：新增目标游戏版本更新的增/减量同步引擎、重构提取器后的跨 Key 无损译文迁移机制，以及 ParaTranz 项目版本号（游戏兼容版本与汉化版本）自动维护能力。
