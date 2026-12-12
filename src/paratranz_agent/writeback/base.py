@@ -32,6 +32,8 @@ class WriteItem:
     translation: str    # 平台上的译文
     original: str = ""  # 平台记录的原文，用于「文件是否已变化」的校验
     stage: int = 0      # 平台 stage（1 已翻译 / 2 有疑问 / 3 已检查 / 5 已审核）
+    string_id: int = 0  # 平台词条 id（用于回写诊断 Agent 追溯与精准修复）
+    file_id: int = 0    # 所属平台文件 id
 
 
 @dataclass

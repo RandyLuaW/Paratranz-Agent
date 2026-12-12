@@ -293,7 +293,9 @@ def register(app: FastAPI, d: Deps) -> None:
                 project=ctx.settings.project_id,
                 file_id=(fresh.file_id or 0) if fresh is not None else 0,
             )
-        except Exception:  # noqa: BLE001 - 记账失败不该让写回报错
+            if fresh is not None and fresh.file_id and hasattr(client, "sync_file_progress"):
+                client.sync_file_progress([int(fresh.file_id)])
+        except Exception:  # noqa: BLE001 - 记账或进度刷新失败不该让写回报错
             pass
         if fresh is None:
             return {

@@ -130,6 +130,10 @@ class TranslateStats:
     failed: int = 0
     # 短于 min_length 被跳过（永远停在 stage=0，必须让用户看见）
     skipped_short: int = 0
+    # 已暂存在本地「待复核」队列中、常规批量翻译跳过保留的条数
+    skipped_queued: int = 0
+    # 写回完成后自动触发平台文件进度重算的文件数
+    progress_synced: int = 0
     # translate.files 白名单一个都没匹配到（此时刻意不翻任何东西）
     files_unmatched: int = 0
     # 写回前复查发现"已被别人动过"（stage!=0 或已有译文）而放过的人工译文
@@ -175,6 +179,8 @@ class TranslateStats:
             ],
             "failed": self.failed,
             "skipped_short": self.skipped_short,
+            "skipped_queued": self.skipped_queued,
+            "progress_synced": self.progress_synced,
             "files_unmatched": self.files_unmatched,
             "skipped_manual": self.skipped_manual,
             "manual_risk": self.manual_risk,
@@ -380,12 +386,17 @@ class TranslatePipeline:
                     stats.files_unmatched = 1
                 return []
 
+        queued_ids = self.store.blocked_pending_string_ids(project=self.client.project_id)
         out: list[StringItem] = []
         taken = 0
         for s in self.client.iter_strings(
             file=file_ids, stage=Stage.UNTRANSLATED, max_items=max_items
         ):
             taken += 1
+            if s.id in queued_ids:
+                if stats is not None:
+                    stats.skipped_queued += 1
+                continue
             if len(s.original.strip()) < self.cfg.translate.min_length:
                 if stats is not None:
                     stats.skipped_short += 1
@@ -395,6 +406,11 @@ class TranslatePipeline:
             out.append(s)
             if limit and len(out) >= limit:
                 break
+        if stats is not None and stats.skipped_queued > 0:
+            stats.warnings.append(
+                f"已跳过 {stats.skipped_queued} 条尚在「待复核」队列中的词条（已暂存合并，避免重翻覆盖）；"
+                "如需重翻请在词条页点名重翻，或先到「待复核」页处理"
+            )
         if stats is not None and max_items and taken >= max_items:
             stats.truncated = True
             stats.max_items = max_items
@@ -612,6 +628,7 @@ class TranslatePipeline:
         writes: list[dict],
         by_id: dict[int, StringItem],
         stats: TranslateStats,
+        touched_files: set[int] | None = None,
     ) -> None:
         """按 500 分块写回，**每块成功立刻回填 TM + 账本并累加 written**。
 
@@ -674,6 +691,8 @@ class TranslatePipeline:
             )
             for i in ids:
                 fid = (by_id[i].file_id or 0) if i in by_id else 0
+                if fid > 0 and touched_files is not None:
+                    touched_files.add(int(fid))
                 self.store.ledger_mark(
                     self.name, str(i), "write", "mt",
                     project=self.client.project_id, file_id=fid,
@@ -765,6 +784,7 @@ class TranslatePipeline:
         order_of = {s.id: idx for idx, s in enumerate(targets)}
         skip_manual_check = bool(getattr(self.cfg.translate, "force_overwrite", False)) or bool(ids)
         blocked_mode = str(getattr(self.cfg.translate, "blocked_mode", "queue") or "queue")
+        touched_files: set[int] = set()
 
         def _flush_disputes(pending_disputes: list[dict]) -> tuple[int, bool]:
             """blocked_mode=dispute 时把非空被拦译文写入平台 stage=2（有疑问），不入 TM。"""
@@ -793,6 +813,8 @@ class TranslatePipeline:
                     confirmed = [int(w["id"]) for w in part]
                 for i in confirmed:
                     fid = (by_id[i].file_id or 0) if i in by_id else 0
+                    if fid > 0:
+                        touched_files.add(int(fid))
                     self.store.ledger_mark(
                         self.name, str(i), "dispute", "blocked_dispute",
                         replace=True, project=self.client.project_id, file_id=fid,
@@ -833,7 +855,7 @@ class TranslatePipeline:
             if not to_write:
                 return 0, False
             before_written = stats.written
-            self._write_chunks(to_write, by_id, stats)
+            self._write_chunks(to_write, by_id, stats, touched_files=touched_files)
             wrote_now = stats.written - before_written
             if on_items is not None:
                 rows = [
@@ -1061,6 +1083,26 @@ class TranslatePipeline:
                 batch_disp = list(pending_disputes)
                 pending_disputes.clear()
                 _flush_disputes(batch_disp)
+
+        # 同步刷新受影响文件的平台进度计数（避免文件页/概览仍停留在旧的未翻译统计）
+        if not dry_run and touched_files and hasattr(self.client, "sync_file_progress"):
+            try:
+                ps = self.client.sync_file_progress(sorted(touched_files))
+                stats.progress_synced = int(ps.get("synced") or 0)
+                if ps.get("forbidden"):
+                    stats.warnings.append(
+                        "词条已写入平台，但当前账号非管理员无法自动触发文件进度重算；"
+                        "可在 ParaTranz 文件管理处点「修复进度」更新文件统计"
+                    )
+                elif ps.get("failed"):
+                    stats.warnings.append(
+                        f"已同步 {stats.progress_synced}/{ps.get('total', 0)} 个文件进度，"
+                        f"{len(ps['failed'])} 个文件进度刷新失败（可在文件页点「修复进度」重试）"
+                    )
+                elif self.log is not None and stats.progress_synced > 0:
+                    self.log(f"已自动刷新 {stats.progress_synced} 个受影响文件的平台进度统计")
+            except Exception as exc:  # noqa: BLE001 - 进度刷新失败不影响已落库译文
+                stats.warnings.append(f"自动刷新平台文件进度失败：{exc}（可在文件页点「修复进度」重试）")
 
         # 网关协商结果（如"不支持 json_object 已改用 …"）必须进报表
         for note in getattr(self.llm, "json_warnings", []) or []:

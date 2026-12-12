@@ -179,7 +179,12 @@ def register(app: FastAPI, d: Deps) -> None:
                         project=ctx.client.project_id,
                         file_id=int(w.get("_file_id") or 0),
                     )
-        except Exception:  # noqa: BLE001 - 记账失败不影响已落库结果
+            touched = sorted(
+                {int(w.get("_file_id") or 0) for w in to_write if int(w["id"]) in confirmed_ids and int(w.get("_file_id") or 0) > 0}
+            )
+            if touched and hasattr(ctx.client, "sync_file_progress"):
+                ctx.client.sync_file_progress(touched)
+        except Exception:  # noqa: BLE001 - 记账或刷新进度失败不影响已落库结果
             pass
 
         return {

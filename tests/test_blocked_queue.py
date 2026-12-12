@@ -497,8 +497,15 @@ def test_retranslate_success_auto_resolves_pending_blocked_and_review_skips_non_
             ensure_ascii=False,
         )
 
+    # 常规批量翻译自动跳过已暂存待复核词条，保留在队列不丢弃
     pipe = TranslatePipeline(client, cfg, store, FakeLLM(responder=ok_responder))
-    st = pipe.run(dry_run=False)
+    st_skip = pipe.run(dry_run=False)
+    assert st_skip.fetched == 0
+    assert st_skip.skipped_queued == 1
+    assert store.blocked_list(project=pid, status="pending")["pending_count"] == 1
+
+    # 点名重翻（ids=[9301]）通过并成功写回平台 → 自动把旧 pending 结案，避免残留过时草稿误覆盖
+    st = pipe.run(ids=[9301], dry_run=False)
     assert st.written == 1
     assert store.blocked_list(project=pid, status="pending")["pending_count"] == 0
 

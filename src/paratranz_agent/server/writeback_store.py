@@ -75,3 +75,54 @@ def load_last(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
     if not isinstance(data, dict) or "report" not in data:
         return None
     return data
+
+
+def save_issues(state_dir: Path, extraction_id: str, issues: list[dict[str, Any]]) -> Path:
+    """保存最近一次回写的完整结构化未写入明细（含原文/译文/string_id），供诊断 Agent 查阅。"""
+    _check_id(extraction_id)
+    payload = {"saved_at": time.time(), "total": len(issues), "issues": issues}
+    path = _run_root(state_dir, extraction_id) / "issues.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
+
+
+def load_issues(state_dir: Path, extraction_id: str) -> list[dict[str, Any]]:
+    try:
+        _check_id(extraction_id)
+    except Exception:  # noqa: BLE001
+        return []
+    path = Path(state_dir) / "writeback" / _safe(extraction_id) / "issues.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    rows = data.get("issues") if isinstance(data, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def save_analysis(state_dir: Path, extraction_id: str, analysis: dict[str, Any]) -> Path:
+    """持久化最近一次回写 Agent 分析报告（含建议动作），刷新页面不丢失。"""
+    _check_id(extraction_id)
+    payload = {"saved_at": time.time(), "analysis": analysis}
+    path = _run_root(state_dir, extraction_id) / "analysis.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
+
+
+def load_analysis(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
+    try:
+        _check_id(extraction_id)
+    except Exception:  # noqa: BLE001
+        return None
+    path = Path(state_dir) / "writeback" / _safe(extraction_id) / "analysis.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("analysis"), dict):
+        return None
+    return data

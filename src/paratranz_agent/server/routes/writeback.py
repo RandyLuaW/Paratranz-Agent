@@ -40,7 +40,12 @@ def register(app: FastAPI, d: Deps) -> None:
             raise HTTPException(400, "回写形式只能是 mirror 或 patch")
         in_place = as_bool(body.get("in_place"), name="in_place")
         dry_run = as_bool(body.get("dry_run", True), name="dry_run")
-        check_placeholders = as_bool(body.get("check_placeholders", True), name="check_placeholders")
+        from ...writeback.pipeline import normalize_placeholder_mode
+
+        try:
+            ph_mode = normalize_placeholder_mode(body.get("check_placeholders", True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         syntax_check = as_bool(body.get("syntax_check", True), name="syntax_check")
         special_dir = str(body.get("special_dir") or "").strip()
         if in_place and not dry_run and not as_bool(body.get("accept_risk"), name="accept_risk"):
@@ -61,7 +66,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 "dry_run": dry_run,
                 "platform_file": as_int(body.get("platform_file"), name="platform_file"),
                 "special_dir": special_dir,
-                "check_placeholders": check_placeholders,
+                "check_placeholders": ph_mode,
                 "syntax_check": syntax_check,
             },
         )
@@ -82,3 +87,77 @@ def register(app: FastAPI, d: Deps) -> None:
         if rep is None:
             raise HTTPException(404, "该提取记录还没有回写报告")
         return rep
+
+    @app.get("/api/extractions/{jid}/writeback/analysis")
+    def get_writeback_analysis(jid: str) -> dict:
+        """读取最近一次回写 Agent 诊断报告。"""
+        from ..writeback_store import load_analysis
+
+        data = load_analysis(ctx.state_dir, jid)
+        if data is None:
+            raise HTTPException(404, "该提取记录还没有回写分析报告")
+        return data
+
+    @app.post("/api/extractions/{jid}/writeback/analyze")
+    def start_writeback_analyze(jid: str) -> dict:
+        """提交回写分析 Agent 任务（纯只读查阅游戏源码与词条文件，定位拦截根因并给出修复方案）。"""
+        from ..writeback_store import load_last
+
+        if load_last(ctx.state_dir, jid) is None:
+            raise HTTPException(400, "该提取记录尚无回写报告，请先执行一次回写或预览")
+        ctx.guard()
+        s = d.store.load()
+        if s.resolve_for("blocked_review") is None:
+            raise HTTPException(400, s.routing_problem("blocked_review"))
+        job = runner.submit("writeback_analyze", {"extraction_id": jid})
+        ctx.logs.add(f"提交回写诊断分析（{jid}，job {job.id}）", source="writeback")
+        return {"ok": True, "job": job.as_dict(), "job_id": job.id}
+
+    @app.post("/api/extractions/{jid}/writeback/apply")
+    def apply_writeback_fix(jid: str, body: dict) -> dict:
+        """执行回写分析 Agent 给出的修复方案（必须由用户在前端弹窗显式确认 confirm=true）。"""
+        from ..writeback_store import load_analysis
+
+        body = body or {}
+        confirm = as_bool(body.get("confirm"), name="confirm")
+        if not confirm:
+            raise HTTPException(400, "执行 Agent 修复方案前必须先弹窗确认（confirm=true）")
+        action_id = str(body.get("action_id") or "").strip()
+        action = body.get("action") if isinstance(body.get("action"), dict) else None
+        if action is None:
+            if not action_id:
+                raise HTTPException(400, "请指定要执行的修复方案（action_id）")
+            saved = load_analysis(ctx.state_dir, jid)
+            acts = ((saved or {}).get("analysis") or {}).get("actions") or []
+            action = next((a for a in acts if str(a.get("id") or "") == action_id), None)
+            if action is None:
+                raise HTTPException(404, f"分析报告中找不到修复方案：{action_id}")
+        params = action.get("params") if isinstance(action.get("params"), dict) else {}
+        accept_risk = as_bool(body.get("accept_risk"), name="accept_risk")
+        dry_raw = body.get("dry_run")
+        dry_opt = None if dry_raw is None else as_bool(dry_raw, name="dry_run")
+        if (
+            str(action.get("type") or "") == "rerun_writeback"
+            and bool(params.get("in_place"))
+            and not bool(params.get("dry_run"))
+            and not accept_risk
+        ):
+            raise HTTPException(400, "原地修改游戏文件必须显式确认高危风险（accept_risk=true）")
+        ctx.guard()
+        job = runner.submit(
+            "writeback_apply",
+            {
+                "extraction_id": jid,
+                "action_id": action_id,
+                "action": action,
+                "confirm": True,
+                "accept_risk": accept_risk,
+                "dry_run": dry_opt,
+            },
+        )
+        ctx.logs.add(
+            f"用户确认后执行回写修复方案 {action.get('title') or action_id}（job {job.id}）",
+            level="warn",
+            source="writeback",
+        )
+        return {"ok": True, "job": job.as_dict(), "job_id": job.id}

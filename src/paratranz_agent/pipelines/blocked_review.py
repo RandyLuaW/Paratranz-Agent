@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import math
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Sequence
@@ -33,31 +34,20 @@ if TYPE_CHECKING:  # pragma: no cover
 
 WRITE_CHUNK = 500
 ITEM_EVENT_CHUNK = 50
-DEFAULT_REVIEW_BATCH_SIZE = 20
-DEFAULT_REVIEW_MAX_CHARS = 6000
+# 复核批上限刻意比翻译更紧凑：推理模型一次复核过多长句容易输出 20k+ token 触发 180s 超时
+DEFAULT_REVIEW_BATCH_SIZE = 8
+DEFAULT_REVIEW_MAX_CHARS = 3600
+MAX_SPLIT_DEPTH = 3
 
-BLOCKED_REVIEW_SYSTEM = """你是资深游戏本地化质检专家，负责复核「因占位符/变量数量不一致被规则拦截」的英文→简体中文译文。
+BLOCKED_REVIEW_SYSTEM = """你是资深游戏本地化质检专家，负责快速复核「因占位符/变量数量不一致被拦截」的英文→简体中文译文。
 
-每条输入包含 `id`、`original`（英文原文）、`translation`（待复核译文）、`reason`（拦截原因）。
-请逐条比对原文与译文，输出严格裁决：
+每条输入含 `id`、`original`、`translation`、`reason`。逐条给出裁决：
+1. `approve`（原样放行）：仅当译文自然完整，且被拦的唯一原因是中文自然省略了重复主语/物主/反身代词变量（如 `{{girl.pronouns.subject}}`），无歧义、不丢人名/物品/数值/条件标签，且无任何变量拼写或大小写错误。
+2. `fix`（修正放行）：变量大小写写错（如 `Subject` 写成 `subject`）或漏掉不可省略变量时，在 `translation` 给出完整修正译文。
+3. `manual`（留待人工）：空译文、严重错漏、或无法安全自动修复。
 
-1. `approve`（原样放行）：
-   - 仅当译文质量合格、语义完整，且被拦的**唯一原因**是中文自然表达省略了重复出现的主语/物主代词/宾语代词插值变量（如 `{{girl.pronouns.subject}}`、`{{girl.pronouns.possessive}}`、`{{girl.pronouns.possessiveDet}}` 等），不造成人称歧义、不丢失人名/物品/数值/条件控制标签，且**不存在任何变量拼写错误或首字母大小写错误**。
-2. `fix`（修正后放行）：
-   - 译文整体可用，但存在可明确修复的问题，例如：
-     * 变量首字母大小写写错（如把 `{{girl.pronouns.Subject}}` 误写成 `{{girl.pronouns.subject}}`）→ 必须改回与原文完全一致的大小写；
-     * 遗漏了不可省略的人物名、物品名、数值、条件标签（如 `{if ...}`/`{/if}`、`%s`、`\\N[1]`、`{{girl.name}}`）→ 补回正确变量并保持语句自然；
-     * 省略代词导致指代不清 → 补回对应变量。
-   - 判 `fix` 时必须在 `translation` 字段给出**完整修正后的中文译文**（不是片段，不解释）。
-3. `manual`（留待人工复核）：
-   - 译文为空、严重漏译/错译、上下文不足以判断、或控制流结构复杂无法确保安全修复 → 留给人工处理，在 `note` 中简明说明原因。
-
-硬性底线：
-- 严禁放行任何变量拼写错误或大小写不匹配的译文（必须用 `fix` 修正或判 `manual`）。
-- 拿不准时宁可判 `manual`，绝不勉强放行。
-
-输出格式：严格 JSON，形如：
-{"items":[{"id":1,"decision":"approve|fix|manual","translation":"<仅 fix 时填完整修正译文，其余留空串>","note":"<30字以内简明中文理由>"}]}"""
+要求：严禁放行大小写错误或多余变量；`note` 控制在 15 字以内，直接给结论，不要长篇展开。
+严格输出 JSON：{"items":[{"id":1,"decision":"approve|fix|manual","translation":"<仅fix填，其余空串>","note":"<15字内理由>"}]}"""
 
 
 BLOCKED_REVIEW_SCHEMA = {
@@ -119,6 +109,22 @@ def _chunk_rows(rows: Sequence[dict], max_items: int, max_chars: int) -> list[li
     return batches
 
 
+def _plan_review_batches(
+    rows: Sequence[dict],
+    max_items: int,
+    max_chars: int,
+    concurrency: int,
+) -> list[list[dict]]:
+    """兼顾吞吐与并发利用率：先按紧凑上限切批，若批数低于并发度则自动均分打满并发槽位。"""
+    batches = _chunk_rows(rows, max_items, max_chars)
+    conc = max(1, int(concurrency))
+    if conc > 1 and len(rows) >= 2 and len(batches) < conc:
+        balanced = max(2, math.ceil(len(rows) / conc))
+        if balanced < max_items:
+            batches = _chunk_rows(rows, balanced, max_chars)
+    return batches
+
+
 @dataclass
 class BlockedReviewStats:
     fetched: int = 0
@@ -130,6 +136,7 @@ class BlockedReviewStats:
     failed: int = 0
     written: int = 0
     would_write: int = 0
+    progress_synced: int = 0
     budget_stopped: bool = False
     dry_run: bool = False
     errors: list[str] = field(default_factory=list)
@@ -147,6 +154,7 @@ class BlockedReviewStats:
             "failed": self.failed,
             "written": self.written,
             "would_write": self.would_write,
+            "progress_synced": self.progress_synced,
             "budget_stopped": self.budget_stopped,
             "dry_run": self.dry_run,
             "errors": self.errors,
@@ -401,6 +409,7 @@ class BlockedReviewPipeline:
         *,
         dry_run: bool,
         on_items: Callable[[list[dict]], None] | None,
+        touched_files: set[int] | None = None,
     ) -> None:
         if not pending_writes:
             return
@@ -456,6 +465,9 @@ class BlockedReviewPipeline:
                 )
                 if (w["original"] or "").strip() and (w["translation"] or "").strip():
                     tm_rows.append((w["original"], w["translation"]))
+                fid = int(row.get("file_id") or 0)
+                if fid > 0 and touched_files is not None:
+                    touched_files.add(fid)
                 self.store.ledger_mark(
                     self.name,
                     str(sid),
@@ -463,7 +475,7 @@ class BlockedReviewPipeline:
                     f"blocked_review_{w['decision']}",
                     replace=True,
                     project=self.client.project_id,
-                    file_id=int(row.get("file_id") or 0),
+                    file_id=fid,
                 )
                 written_events.append(
                     {
@@ -530,32 +542,40 @@ class BlockedReviewPipeline:
             return stats
 
         batch_items = min(max(1, int(self.cfg.translate.batch_size)), DEFAULT_REVIEW_BATCH_SIZE)
-        max_chars = int(getattr(self.cfg.translate, "batch_max_chars", DEFAULT_REVIEW_MAX_CHARS))
-        if max_chars <= 0:
-            max_chars = DEFAULT_REVIEW_MAX_CHARS
-        batches = _chunk_rows(rows, batch_items, max_chars)
-        stats.llm_batches = len(batches)
+        cfg_chars = int(getattr(self.cfg.translate, "batch_max_chars", DEFAULT_REVIEW_MAX_CHARS))
+        # 复核单批字符上限封顶 DEFAULT_REVIEW_MAX_CHARS，防止用户把翻译设为 30000 拖慢复核推理
+        max_chars = (
+            min(cfg_chars, DEFAULT_REVIEW_MAX_CHARS)
+            if cfg_chars > 0
+            else DEFAULT_REVIEW_MAX_CHARS
+        )
         conc = max(1, int(self.cfg.llm.concurrency))
+        init_batches = _plan_review_batches(rows, batch_items, max_chars, conc)
+        # 待派发队列元素：(batch_rows, split_depth)
+        queue: list[tuple[list[dict], int]] = [(b, 0) for b in init_batches]
+        stats.llm_batches = len(queue)
+        if self.log is not None:
+            self.log(
+                f"复核切分为 {len(queue)} 批（每批≤{batch_items} 条 / ≤{max_chars} 字符，并发度 {conc}）"
+            )
 
         pending_writes: list[dict] = []
+        touched_files: set[int] = set()
         stop_dispatch = False
         fatal_exc: BaseException | None = None
 
-        next_idx = 0
-        in_flight: dict[Future, list[dict]] = {}
+        in_flight: dict[Future, tuple[list[dict], int]] = {}
         with ThreadPoolExecutor(max_workers=conc) as pool:
             def _submit_next() -> bool:
-                nonlocal next_idx
-                if next_idx >= len(batches):
+                if not queue:
                     return False
-                b = batches[next_idx]
-                next_idx += 1
+                b, depth = queue.pop(0)
                 ctx_copy = contextvars.copy_context()
                 fut = pool.submit(ctx_copy.run, self._review_batch, b, on_item=on_items)
-                in_flight[fut] = b
+                in_flight[fut] = (b, depth)
                 return True
 
-            while len(in_flight) < conc and next_idx < len(batches):
+            while len(in_flight) < conc and queue:
                 if self.cancel_check is not None and self.cancel_check():
                     stop_dispatch = True
                     break
@@ -564,7 +584,7 @@ class BlockedReviewPipeline:
             while in_flight:
                 done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
                 for fut in done_set:
-                    batch = in_flight.pop(fut)
+                    batch, depth = in_flight.pop(fut)
                     try:
                         w_list, m_list, g_rej, fail_n, err = fut.result()
                     except LLMNotConfigured as exc:
@@ -572,15 +592,27 @@ class BlockedReviewPipeline:
                         stop_dispatch = True
                         continue
                     except Exception as exc:  # noqa: BLE001
-                        stats.failed += len(batch)
-                        self._note_error(stats, f"{type(exc).__name__}: {exc}")
-                        continue
+                        w_list, m_list, g_rej, fail_n, err = [], [], 0, len(batch), f"{type(exc).__name__}: {exc}"
 
                     if err.startswith("BudgetExceeded"):
                         stats.budget_stopped = True
                         stop_dispatch = True
                         self._note_error(stats, err)
                         continue
+
+                    # 整批模型调用/解析失败且条数 >= 2 且未超拆批深度 → 自动对半拆分重试，避免长尾超时报废整批
+                    if err and not w_list and not m_list and len(batch) >= 2 and depth < MAX_SPLIT_DEPTH and not stop_dispatch:
+                        mid = len(batch) // 2
+                        left, right = batch[:mid], batch[mid:]
+                        queue.insert(0, (right, depth + 1))
+                        queue.insert(0, (left, depth + 1))
+                        stats.llm_batches += 2
+                        if self.log is not None:
+                            self.log(
+                                f"复核批次（{len(batch)} 条）失败（{err[:80]}），已自动对半拆分为 {len(left)}+{len(right)} 条并发重试"
+                            )
+                        continue
+
                     if err:
                         self._note_error(stats, err)
                     stats.guard_rejected += g_rej
@@ -625,18 +657,20 @@ class BlockedReviewPipeline:
                 if not stop_dispatch and self.cancel_check is not None and self.cancel_check():
                     stop_dispatch = True
                     if self.log is not None:
-                        self.log(f"检测到取消请求，停止派发剩余 {len(batches) - next_idx} 个复核批次")
+                        self.log(f"检测到取消请求，停止派发剩余 {len(queue)} 个复核批次")
 
                 if len(pending_writes) >= WRITE_CHUNK:
                     to_flush = list(pending_writes)
                     pending_writes.clear()
-                    self._commit_writes(to_flush, stats, dry_run=dry_run, on_items=on_items)
+                    self._commit_writes(
+                        to_flush, stats, dry_run=dry_run, on_items=on_items, touched_files=touched_files
+                    )
 
                 if stop_dispatch:
                     for rem in list(in_flight.keys()):
                         rem.cancel()
                 else:
-                    while len(in_flight) < conc and next_idx < len(batches):
+                    while len(in_flight) < conc and queue:
                         if self.cancel_check is not None and self.cancel_check():
                             stop_dispatch = True
                             break
@@ -646,7 +680,20 @@ class BlockedReviewPipeline:
             raise fatal_exc
 
         if pending_writes:
-            self._commit_writes(pending_writes, stats, dry_run=dry_run, on_items=on_items)
+            self._commit_writes(
+                pending_writes, stats, dry_run=dry_run, on_items=on_items, touched_files=touched_files
+            )
+
+        if not dry_run and touched_files and hasattr(self.client, "sync_file_progress"):
+            try:
+                ps = self.client.sync_file_progress(sorted(touched_files))
+                stats.progress_synced = int(ps.get("synced") or 0)
+                if ps.get("forbidden"):
+                    stats.warnings.append("复核已写回，但当前账号非管理员无法自动刷新文件进度统计")
+                elif self.log is not None and stats.progress_synced > 0:
+                    self.log(f"已自动刷新 {stats.progress_synced} 个受影响文件的平台进度统计")
+            except Exception as exc:  # noqa: BLE001
+                stats.warnings.append(f"自动刷新平台文件进度失败：{exc}")
 
         for note in getattr(self.llm, "json_warnings", []) or []:
             if note not in stats.warnings:

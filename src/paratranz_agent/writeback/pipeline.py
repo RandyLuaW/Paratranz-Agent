@@ -39,7 +39,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from ..filematch import matches_any
-from ..qa import check_placeholders as qa_check_placeholders
+from ..qa import (
+    check_blocked_review_safety as qa_check_safe_placeholders,
+    check_placeholders as qa_check_placeholders,
+)
 from ..server import extraction
 from .apply import apply_items, family_of_key
 from .base import WriteItem, split_key
@@ -52,8 +55,28 @@ MIN_STAGE_ZH = {1: "已翻译", 2: "有疑问", 3: "已检查", 5: "已审核", 
 #   patch ：只放被影响的那几个文件（体积最小，适合先比对再合入）
 WB_MODES = {"mirror": "整包镜像（完整可跑）", "patch": "仅改动文件"}
 
-# 问题明细最多留多少条，避免几万条把报告撑爆
+# 问题明细在报告摘要里最多留 50 条，避免把 SSE / last.json 撑爆；
+# 完整结构化问题清单（含原文/译文/string_id）单独落盘到 writeback/<jid>/issues.json 供诊断 Agent 使用
 MAX_DETAILS = 50
+MAX_FULL_ISSUES = 2000
+VALID_PLACEHOLDER_MODES = ("strict", "safe", "off")
+
+
+def normalize_placeholder_mode(raw: Any) -> str:
+    """将 `check_placeholders` 入参归一为 `strict` / `safe` / `off`（向后兼容 bool）。"""
+    if raw is None or raw is True:
+        return "strict"
+    if raw is False:
+        return "off"
+    if isinstance(raw, str):
+        v = raw.strip().lower()
+        if v in ("", "1", "true", "yes", "on", "strict"):
+            return "strict"
+        if v in ("safe", "semantic", "relaxed"):
+            return "safe"
+        if v in ("0", "false", "no", "off"):
+            return "off"
+    raise ValueError(f"非法的占位符校验模式：{raw!r}（可选 strict / safe / off）")
 
 # 每复制多少个文件报一次进度（整包镜像可能是几万个文件）
 COPY_LOG_EVERY = 500
@@ -100,7 +123,9 @@ class WritebackReport:
     unsupported: int = 0
     failed_files: int = 0
     backup_dir: str = ""
+    placeholder_mode: str = "strict"
     details: list[dict] = field(default_factory=list)
+    issues_full: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     # 取译文时撞到上限（只扫了一部分）：这不是错误，但必须让人看见，
     # 否则"成品少了"会被误认为"平台上就这些译文"。
@@ -116,6 +141,7 @@ class WritebackReport:
             "in_place": self.in_place,
             "dry_run": self.dry_run,
             "min_stage": self.min_stage,
+            "placeholder_mode": self.placeholder_mode,
             "entries": self.entries,
             "pulled": self.pulled,
             "pulled_truncated": self.pulled_truncated,
@@ -136,12 +162,35 @@ class WritebackReport:
             "failed_files": self.failed_files,
             "backup_dir": self.backup_dir,
             "details": self.details,
+            "issues_total": len(self.issues_full) or len(self.details),
             "errors": self.errors,
         }
 
-    def add_detail(self, kind: str, key: str, reason: str) -> None:
+    def add_detail(
+        self,
+        kind: str,
+        key: str,
+        reason: str,
+        *,
+        rel: str = "",
+        item: WriteItem | None = None,
+    ) -> None:
         if len(self.details) < MAX_DETAILS:
             self.details.append({"kind": kind, "key": key, "reason": reason})
+        if len(self.issues_full) < MAX_FULL_ISSUES:
+            row: dict[str, Any] = {
+                "kind": kind,
+                "key": key,
+                "rel": rel or split_key(key)[0],
+                "reason": reason,
+            }
+            if item is not None:
+                row["string_id"] = int(item.string_id or 0)
+                row["file_id"] = int(item.file_id or 0)
+                row["stage"] = int(item.stage or 0)
+                row["original"] = item.original or ""
+                row["translation"] = item.translation or ""
+            self.issues_full.append(row)
 
     def add_error(self, msg: str) -> None:
         # 错误列表也要设上限：几万条跨行命中时，无上限的列表会把报告和日志撑爆
@@ -196,7 +245,12 @@ def pull_translations(
             stats["skipped_no_original"] += 1
             continue
         out[s.key] = WriteItem(
-            key=s.key, translation=translation, original=s.original or "", stage=stage
+            key=s.key,
+            translation=translation,
+            original=s.original or "",
+            stage=stage,
+            string_id=int(getattr(s, "id", 0) or 0),
+            file_id=int(getattr(s, "file_id", 0) or 0),
         )
     if max_items and stats["scanned"] >= max_items:
         stats["truncated"] = True
@@ -217,7 +271,7 @@ def run_writeback(
     platform_file: int | None = None,
     only_files: Sequence[str] | None = None,
     special_dir: str | Path = "",
-    check_placeholders: bool = True,
+    check_placeholders: bool | str = True,
     syntax_check: bool = True,
     log: Callable[[str], None] | None = None,
 ) -> WritebackReport:
@@ -252,6 +306,11 @@ def run_writeback(
     if mode not in WB_MODES:
         raise WritebackError(f"未知的回写形式：{mode}（可选 {' / '.join(WB_MODES)}）")
     rep.mode = mode
+    try:
+        ph_mode = normalize_placeholder_mode(check_placeholders)
+    except ValueError as exc:
+        raise WritebackError(str(exc)) from exc
+    rep.placeholder_mode = ph_mode
     opts: Mapping[str, str] = {k: str(v) for k, v in (meta.get("options") or {}).items()}
     # 提取器支持的 encoding（如 generic-regex 的 `--opt encoding=gbk`）回写必须沿用：
     # 硬写 utf-8 会把非 UTF-8 文件写成「原行还是 GBK、新译文是 UTF-8」的混合编码，
@@ -315,7 +374,7 @@ def run_writeback(
         if item is None:
             rep.skipped_untracked += 1
             continue
-        if check_placeholders:
+        if ph_mode == "strict":
             ph_issues = qa_check_placeholders(item.original, item.translation)
             if ph_issues:
                 rep.skipped_placeholder += 1
@@ -323,6 +382,20 @@ def run_writeback(
                     "placeholder",
                     key,
                     "；".join(i.message for i in ph_issues),
+                    rel=rel,
+                    item=item,
+                )
+                continue
+        elif ph_mode == "safe":
+            unsafe_reasons = qa_check_safe_placeholders(item.original, item.translation)
+            if unsafe_reasons:
+                rep.skipped_placeholder += 1
+                rep.add_detail(
+                    "placeholder",
+                    key,
+                    "；".join(unsafe_reasons),
+                    rel=rel,
+                    item=item,
                 )
                 continue
         by_file.setdefault(rel, []).append(item)
@@ -397,20 +470,21 @@ def run_writeback(
             continue
 
         content = original_text
+        item_by_key = {it.key: it for it in items}
         res = apply_items(content, items, opts=opts)
         content = res.content
         for key, why in res.mismatched:
             rep.mismatched += 1
-            rep.add_detail("mismatched", key, why)
+            rep.add_detail("mismatched", key, why, rel=rel, item=item_by_key.get(key))
         for key in res.missing:
             rep.missing += 1
-            rep.add_detail("missing", key, "定位符在文件里找不到")
+            rep.add_detail("missing", key, "定位符在文件里找不到", rel=rel, item=item_by_key.get(key))
         for key, why in res.errors:
-            rep.add_detail("error", key, why)
+            rep.add_detail("error", key, why, rel=rel, item=item_by_key.get(key))
             rep.add_error(f"{rel}: {key}: {why}")
         for key in res.unsupported:
             rep.unsupported += 1
-            rep.add_detail("unsupported", key, "没有写回器认这个定位符")
+            rep.add_detail("unsupported", key, "没有写回器认这个定位符", rel=rel, item=item_by_key.get(key))
 
         if not res.written:
             continue

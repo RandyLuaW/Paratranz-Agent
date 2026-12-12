@@ -11,9 +11,10 @@ from ..params import as_bool
 
 def register(app: FastAPI, d: Deps) -> None:
     """把本组路由挂到 app 上。"""
-    ctx, registry = (
+    ctx, registry, runner = (
         d.ctx,
         d.registry,
+        d.runner,
     )
 
     @app.get("/api/project")
@@ -54,6 +55,21 @@ def register(app: FastAPI, d: Deps) -> None:
             raise HTTPException(400, str(exc)) from exc
         except ParaTranzError as exc:
             raise HTTPException(exc.status or 502, str(exc)) from exc
+
+    @app.post("/api/files/sync-progress")
+    def sync_files_progress_api(body: dict | None = None) -> dict:
+        """一键触发平台文件进度重算（修复 API 写词条后平台文件统计滞后的问题）。"""
+        body = body or {}
+        raw_ids = body.get("file_ids")
+        if raw_ids is not None and not isinstance(raw_ids, list):
+            raise HTTPException(400, "file_ids 必须是数组")
+        try:
+            ctx.guard()
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        job = runner.submit("sync_progress", {"file_ids": raw_ids})
+        ctx.logs.add(f"提交修复文件进度任务（job {job.id}）", source="project")
+        return {"ok": True, "job": job.as_dict(), "job_id": job.id}
 
     @app.get("/api/tasks")
     def tasks() -> dict:

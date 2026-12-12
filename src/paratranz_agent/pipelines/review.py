@@ -654,6 +654,24 @@ class ReviewPipeline:
                 on_items(part)
         # 用平台实际更新的条数，而不是"我们打算改多少"
         self._log(f"stage 写回完成：{stats.written} 条")
+        touched_files = sorted(
+            {
+                fid
+                for sid in (*dispute_ids, *reset_ids, *local_pass)
+                for fid in (file_id_by_sid.get(sid, 0),)
+                if fid > 0
+            }
+        )
+        if stats.written > 0 and touched_files and hasattr(self.client, "sync_file_progress"):
+            try:
+                ps = self.client.sync_file_progress(touched_files)
+                synced_n = int(ps.get("synced") or 0)
+                if ps.get("forbidden"):
+                    stats.warnings.append("校对已写回，但当前账号非管理员无法自动刷新文件进度统计")
+                elif synced_n > 0:
+                    self._log(f"已自动刷新 {synced_n} 个受影响文件的平台进度统计")
+            except Exception as exc:  # noqa: BLE001
+                stats.warnings.append(f"自动刷新平台文件进度失败：{exc}")
 
         # 4) 打回明细发到平台讨论区
         # 放在 stage 写回**之后**：发帖失败绝不能连累打回本身。

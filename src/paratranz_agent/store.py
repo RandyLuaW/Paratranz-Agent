@@ -948,6 +948,21 @@ ON CONFLICT(project, string_id) DO UPDATE SET
             self.db.commit()
             return int(cur.rowcount or 0)
 
+    def blocked_pending_string_ids(self, *, project: int | None = None) -> set[int]:
+        """返回当前项目中处于 `pending` 状态的待复核词条 `string_id` 集合。
+
+        供翻译流水线常规取材时跳过：未复核的旧条目保持暂存，新批次新拦下的词条直接合并入队，
+        不再被后续批量翻译反复拉回重翻并静默消化。
+        """
+        proj = int(project) if project is not None else None
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT string_id FROM blocked_queue"
+                " WHERE status = 'pending' AND (? IS NULL OR project IN (0, ?))",
+                (proj, proj),
+            ).fetchall()
+        return {int(r["string_id"]) for r in rows}
+
     def blocked_resolve_strings(
         self,
         string_ids: Sequence[int],

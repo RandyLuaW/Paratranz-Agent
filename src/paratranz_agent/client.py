@@ -558,6 +558,95 @@ class ParaTranzClient:
             body["skip"] = True
         return self.request("POST", f"/projects/{{projectId}}/files/{file_id}/translation", json_body=body)
 
+    def sync_file_progress(
+        self,
+        file_ids: Sequence[int] | None = None,
+        *,
+        concurrency: int = 4,
+        on_progress=None,
+    ) -> dict[str, Any]:
+        """刷新 ParaTranz 文件级统计进度（等价于平台文件管理的「修复进度」效果）。
+
+        真实平台实测：`PUT /projects/{id}/strings`（batchOperateStrings）虽能把词条译文与
+        stage 落库，但不会重算所属文件的 `translated`/`checked`/`reviewed`/`disputed` 计数；
+        向 `POST /projects/{id}/files/{fid}/translation` 提交空 `items: []`（`force=False`）
+        会零副作用地返回 `{"status": "unchanged"}` 并立即重算持久化该文件的统计进度。
+        若当前账号权限不足（非管理员收到 403），立刻停止并标记 `forbidden=True`，不阻断主流程。
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        all_files = self.list_files()
+        by_id = {f.id: f for f in all_files}
+        if file_ids is None:
+            targets = [(f.id, f.name.rsplit("/", 1)[-1] or f"file-{f.id}.json") for f in all_files]
+        else:
+            uniq = list(dict.fromkeys(int(i) for i in file_ids if int(i) > 0))
+            targets = [
+                (
+                    fid,
+                    (by_id[fid].name.rsplit("/", 1)[-1] if fid in by_id else "")
+                    or f"file-{fid}.json",
+                )
+                for fid in uniq
+            ]
+        if not targets:
+            return {"synced": 0, "total": 0, "forbidden": False, "failed": []}
+
+        synced = 0
+        forbidden = False
+        failed: list[dict[str, Any]] = []
+        stop_ev = threading.Event()
+
+        def _sync_one(fid: int, fname: str) -> tuple[int, str, Exception | None]:
+            if stop_ev.is_set():
+                return fid, "skipped", None
+            try:
+                self.update_file_translation(fid, [], fname, force=False)
+                return fid, "ok", None
+            except Exception as exc:  # noqa: BLE001 - 单文件失败不拖垮其余文件
+                return fid, "err", exc
+
+        workers = max(1, min(int(concurrency or 1), len(targets), 6))
+        done_n = 0
+        if workers == 1:
+            for fid, fname in targets:
+                _, st, exc = _sync_one(fid, fname)
+                done_n += 1
+                if st == "ok":
+                    synced += 1
+                elif exc is not None:
+                    if isinstance(exc, ParaTranzError) and exc.status == 403:
+                        forbidden = True
+                        stop_ev.set()
+                        failed.append({"file_id": fid, "error": str(exc)})
+                        break
+                    failed.append({"file_id": fid, "error": str(exc)})
+                if on_progress and (done_n == len(targets) or done_n % 10 == 0):
+                    on_progress(done_n, len(targets))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_sync_one, fid, fname) for fid, fname in targets]
+                for fut in as_completed(futs):
+                    fid, st, exc = fut.result()
+                    if st == "skipped":
+                        continue
+                    done_n += 1
+                    if st == "ok":
+                        synced += 1
+                    elif exc is not None:
+                        if isinstance(exc, ParaTranzError) and exc.status == 403:
+                            forbidden = True
+                            stop_ev.set()
+                        failed.append({"file_id": fid, "error": str(exc)})
+                    if on_progress and (done_n == len(targets) or done_n % 10 == 0):
+                        on_progress(done_n, len(targets))
+        return {
+            "synced": synced,
+            "total": len(targets),
+            "forbidden": forbidden,
+            "failed": failed[:30],
+        }
+
     def get_file_content(self, file_id: int, *, rev: int | None = None, tid: int | None = None) -> dict:
         params = {k: v for k, v in {"rev": rev, "tid": tid}.items() if v is not None}
         return self.request("GET", f"/projects/{{projectId}}/files/{file_id}/content", params=params)

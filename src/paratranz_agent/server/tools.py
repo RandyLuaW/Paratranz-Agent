@@ -777,6 +777,11 @@ def tool_translate(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict
         # 还可能是 min_length 把所有短句都跳过了（这一种以前根本没提，用户会以为平台空了）。
         if stats.files_unmatched:
             why = "translate.files 白名单没有匹配到任何文件"
+        elif getattr(stats, "skipped_queued", 0):
+            why = (
+                f"当前未翻译词条中 {stats.skipped_queued} 条已暂存在「待复核」队列等待处理，"
+                "本轮已自动跳过合并保留（请先到「待复核」页复核或使用 Agent 复核）"
+            )
         elif stats.skipped_short:
             why = (
                 f"取到的 {stats.skipped_short} 条原文都短于 translate.min_length，被整批跳过"
@@ -1564,6 +1569,7 @@ def tool_writeback(
     填的三项被完全忽略 —— 「保存成功但不生效」。
     """
     from ..writeback import WritebackError, run_writeback
+    from ..writeback.pipeline import normalize_placeholder_mode
 
     _guard(ctx)
     s = ctx.settings
@@ -1571,10 +1577,7 @@ def tool_writeback(
     # 这样 `POST /api/jobs` 直投也不会绕过它。
     dry = _dry_of(ctx, {"dry_run": dry_run})
     in_place_flag = as_bool(in_place, name="in_place")
-    check_ph_flag = as_bool(
-        True if check_placeholders is None else check_placeholders,
-        name="check_placeholders",
-    )
+    ph_mode = normalize_placeholder_mode(True if check_placeholders is None else check_placeholders)
     syntax_flag = as_bool(
         True if syntax_check is None else syntax_check,
         name="syntax_check",
@@ -1603,7 +1606,7 @@ def tool_writeback(
             dry_run=dry,
             platform_file=int(platform_file) or None,
             special_dir=str(special_dir or "").strip(),
-            check_placeholders=check_ph_flag,
+            check_placeholders=ph_mode,
             syntax_check=syntax_flag,
             log=log,
         )
@@ -1611,14 +1614,131 @@ def tool_writeback(
         log(str(exc), level="error")
         raise RuntimeError(str(exc)) from exc
     report = rep.as_dict()
-    # 落一份报告：job 日志在内存里，进程重启就没了，界面要能"事后回看"
-    from .writeback_store import save_last
+    # 落一份报告与完整问题明细：job 日志在内存里，进程重启就没了，界面与诊断 Agent 要能事后回看
+    from .writeback_store import save_issues, save_last
 
     try:
         save_last(ctx.state_dir, extraction_id, report)
+        save_issues(ctx.state_dir, extraction_id, rep.issues_full)
     except OSError as exc:  # 报告存不下来不该让任务失败
         log(f"报告落盘失败：{exc}", level="warn")
     return report
+
+
+def tool_sync_progress(
+    ctx: AppContext,
+    *,
+    file_ids: Any = None,
+    job=None,
+    runner=None,
+    **_: Any,
+) -> dict:
+    """触发 ParaTranz 文件统计进度重算（等价于平台文件管理的「修复进度」）。"""
+    _guard(ctx)
+    fids: list[int] | None = None
+    if file_ids:
+        if not isinstance(file_ids, (list, tuple)):
+            raise ValueError("file_ids 必须是整数数组")
+        fids = [as_int(x, name="file_ids[i]") for x in file_ids[:2000] if as_int(x, name="file_ids[i]") > 0]
+
+    def log(msg: str, level: str = "info") -> None:
+        if job and runner:
+            runner.log(job, msg, level=level)
+
+    log(f"开始同步平台文件进度（{'指定 ' + str(len(fids)) + ' 个文件' if fids else '全部文件'}）…")
+    res = ctx.client.sync_file_progress(
+        fids,
+        on_progress=lambda done, total: log(f"修复进度 {done}/{total}…"),
+    )
+    if res.get("forbidden"):
+        raise ToolFailed("当前账号权限不足（需要管理员权限才能触发平台文件进度重算）", res)
+    log(
+        f"文件进度修复完成：成功 {res['synced']}/{res['total']}"
+        + (f"，失败 {len(res['failed'])}" if res.get("failed") else ""),
+        level="info" if not res.get("failed") else "warn",
+    )
+    return {"ok": not res.get("failed"), **res}
+
+
+def tool_writeback_analyze(
+    ctx: AppContext,
+    *,
+    extraction_id: str = "",
+    job=None,
+    runner=None,
+    **_: Any,
+) -> dict:
+    """回写分析 Agent（纯只读）：查阅游戏源码与词条文件，定位未写入/占位符拦截根因并给出可审批修复方案。"""
+    from .writeback_agent import analyze_writeback
+
+    _guard(ctx)
+    if not extraction_id:
+        raise ValueError("缺少 extraction_id")
+    # 优先复用拦截复核独立路由模型，未单独配置时自动走默认模型路由
+    llm = ctx.llm_for("blocked_review")
+
+    def log(msg: str) -> None:
+        if job and runner:
+            runner.log(job, msg)
+
+    return analyze_writeback(
+        llm=llm,
+        state_dir=ctx.state_dir,
+        extraction_id=extraction_id,
+        store=ctx.store,
+        client=ctx.client,
+        project_id=ctx.client.project_id,
+        log=log,
+    )
+
+
+def tool_writeback_apply(
+    ctx: AppContext,
+    *,
+    extraction_id: str = "",
+    action_id: str = "",
+    action: dict[str, Any] | None = None,
+    confirm: Any = False,
+    accept_risk: Any = False,
+    dry_run: Any = None,
+    job=None,
+    runner=None,
+    **_: Any,
+) -> dict:
+    """执行回写分析 Agent 给出的修复方案（工具层硬闸门：必须 confirm=true）。"""
+    from .writeback_agent import apply_writeback_action
+    from .writeback_store import load_analysis
+
+    _guard(ctx)
+    if not extraction_id:
+        raise ValueError("缺少 extraction_id")
+    confirm_flag = as_bool(confirm, name="confirm")
+    if not confirm_flag:
+        raise PermissionError("执行回写修复方案前必须由用户弹窗确认（confirm=true）")
+    chosen = action
+    if chosen is None:
+        if not action_id:
+            raise ValueError("缺少 action_id 或 action")
+        saved = load_analysis(ctx.state_dir, extraction_id)
+        acts = ((saved or {}).get("analysis") or {}).get("actions") or []
+        chosen = next((a for a in acts if str(a.get("id") or "") == str(action_id)), None)
+        if chosen is None:
+            raise ValueError(f"未在最近一次分析报告中找到修复方案：{action_id}")
+
+    def log(msg: str) -> None:
+        if job and runner:
+            runner.log(job, msg)
+
+    dry = None if dry_run is None else as_bool(dry_run, name="dry_run")
+    return apply_writeback_action(
+        ctx=ctx,
+        extraction_id=extraction_id,
+        action=chosen,
+        confirm=confirm_flag,
+        accept_risk=as_bool(accept_risk, name="accept_risk"),
+        dry_run=dry,
+        log=log,
+    )
 
 
 def tool_qa_check(ctx: AppContext, *, job=None, runner=None, original: str = "", translation: str = "", **_: Any) -> dict:
@@ -1693,7 +1813,10 @@ def build_registry(ctx: AppContext) -> dict[str, Callable[..., dict]]:
         "extraction_upload": bind("extraction_upload", tool_extraction_upload),
         "extraction_sync": bind("extraction_sync", tool_extraction_sync),
         "project_version": bind("project_version", tool_project_version),
+        "sync_progress": bind("sync_progress", tool_sync_progress),
         "writeback": bind("writeback", tool_writeback),
+        "writeback_analyze": bind("writeback_analyze", tool_writeback_analyze),
+        "writeback_apply": bind("writeback_apply", tool_writeback_apply),
     }
 
 
@@ -1926,7 +2049,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                    "out_dir": "输出目录（空=游戏目录旁的 <游戏目录>_cn）",
                    "mode": "mirror 整包镜像 / patch 仅改动文件",
                    "special_dir": "静态特例目录（字体/图片，可选）",
-                   "check_placeholders": "落盘前校验占位符一致（默认 true）",
+                   "check_placeholders": "占位符校验模式：strict 严格 / safe 放行无害重复代词省略 / off 关闭",
                    "syntax_check": "回写后做语法校验（默认 true）",
                    "in_place": "原地修改游戏文件（危险，需 accept_risk）",
                    "dry_run": "仅预览，不落盘"},
@@ -1934,6 +2057,46 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "agent": "confirm",   # /api/agent 能否直接执行（缺标记=拦）
         "endpoint": "本地文件（读平台 GET /strings）",
         "endpoint_en": "Local files (reads platform GET /strings)",
+    },
+    {
+        "name": "sync_progress",
+        "label": "修复文件进度",
+        "label_en": "Sync file progress",
+        "description": "触发 ParaTranz 重算各文件的已翻译/已检查/已审核统计进度（零副作用，不改词条内容）",
+        "description_en": "Trigger ParaTranz to recalculate file-level translation/review progress counters without altering strings",
+        "params": {"file_ids": "可选：只修复指定文件 id 列表（留空则修复全部文件）"},
+        "writes": False,
+        "agent": "allow",
+        "endpoint": "POST /projects/{id}/files/{fid}/translation",
+    },
+    {
+        "name": "writeback_analyze",
+        "label": "回写诊断分析",
+        "label_en": "Analyze writeback report",
+        "description": "只读查阅游戏源码与词条文件，分析回写被拦截/未写入根因并生成可审批修复方案",
+        "description_en": "Inspect game source and string files read-only to diagnose writeback blocks and propose actionable fixes",
+        "params": {"extraction_id": "提取记录 id"},
+        "writes": False,
+        "agent": "allow",
+        "endpoint": "本地只读（游戏源码 + 回写报告） + LLM",
+        "endpoint_en": "Local read-only (game source + writeback report) + LLM",
+    },
+    {
+        "name": "writeback_apply",
+        "label": "执行回写修复方案",
+        "label_en": "Apply writeback fix action",
+        "description": "在用户弹窗确认后执行回写诊断 Agent 给出的指定修复方案（重跑回写/修平台译文/入待复核/标有疑问）",
+        "description_en": "Execute a user-confirmed fix action proposed by the writeback analysis agent",
+        "params": {
+            "extraction_id": "提取记录 id",
+            "action_id": "分析报告中的方案 id",
+            "confirm": "必填：用户弹窗明确确认（true）",
+            "accept_risk": "涉及原地覆盖游戏文件时必填高危确认",
+        },
+        "writes": True,
+        "agent": "confirm",
+        "endpoint": "本地文件 / PUT /projects/{id}/strings",
+        "endpoint_en": "Local files / PUT /projects/{id}/strings",
     },
     {
         "name": "qa_check",

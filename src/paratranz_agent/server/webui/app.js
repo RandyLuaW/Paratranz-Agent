@@ -476,7 +476,7 @@ function renderOverview(main) {
           : `平台任务 ${esc(taskText)}`}${
           snapTs ? ` · 数据更新于 ${fmtTime(snapTs)}` : ''}${
           pendingMismatch ? ` · <b style="color:var(--warn)">目录汇总待翻译（${dirPendingSum}）与总览（${pending}）存在差异，请点刷新</b>` : ''}`,
-      '<button class="btn" id="editProjVer">版本号</button> <button class="btn" id="refreshProj">刷新</button>'
+      '<button class="btn" id="syncProjProg" title="触发 ParaTranz 重算所有文件的已翻译/已检查统计进度">修复进度</button> <button class="btn" id="editProjVer">版本号</button> <button class="btn" id="refreshProj">刷新</button>'
     )}
 
     ${state.llmReady ? '' : `
@@ -547,6 +547,8 @@ function renderOverview(main) {
   `;
 
   $('#refreshProj').onclick = () => refreshAll();
+  const spBtn = $('#syncProjProg');
+  if (spBtn) spBtn.onclick = () => triggerSyncProgress(spBtn);
   const verBtn = $('#editProjVer');
   if (verBtn) verBtn.onclick = () => openProjectVersionDialog(p.project);
   $('#agentSend').onclick = sendAgent;
@@ -865,7 +867,7 @@ function renderFiles(main) {
   main.innerHTML = `
     ${pageHead('文件',
       `${rows.length} 个文件 · ${dirs.length} 个目录 · 点文件行展开该文件的全部词条，可就地改译文`,
-      '<button class="btn" id="refreshFiles">刷新</button>')}
+      '<button class="btn" id="syncFilesProg" title="触发 ParaTranz 重算所有文件的已翻译/已检查统计进度">修复进度</button> <button class="btn" id="refreshFiles">刷新</button>')}
     ${state.detail ? strDetailHtml(state.detail) : ''}
     <div id="batchHost">${batchBarHtml()}</div>
     ${dirs.length ? dirs.map((d) => {
@@ -905,6 +907,8 @@ function renderFiles(main) {
     }).join('') : '<div class="empty">还没有数据，先点刷新或去设置里连项目</div>'}`;
 
   $('#refreshFiles').onclick = () => loadFiles(true);
+  const sfBtn = $('#syncFilesProg');
+  if (sfBtn) sfBtn.onclick = () => triggerSyncProgress(sfBtn);
   bindFileRows(main);
   bindFilePanel(main);
   bindDetail(main);
@@ -4761,6 +4765,45 @@ async function showExtractionDetail(main, jid) {
   }
 }
 
+/* ---- 一键修复平台文件统计进度 ---- */
+async function triggerSyncProgress(btn) {
+  if (btn && btn.disabled) return;
+  const oldText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t('修复中…');
+  }
+  try {
+    const r = await api('POST', '/api/files/sync-progress', {});
+    const jobId = r.job_id || (r.job && r.job.id);
+    toast(t('已提交修复文件进度任务，等待完成…'));
+    if (jobId) {
+      for (let i = 0; i < 180; i++) {
+        await new Promise((res) => setTimeout(res, 1000));
+        const j = (await api('GET', `/api/jobs/${encodeURIComponent(jobId)}`)).job;
+        if (j.status === 'done') {
+          const res = j.result || {};
+          toast(`${t('文件进度已修复')}：${res.synced || 0}/${res.total || 0}`);
+          await refreshAll();
+          if (state.view === 'files') await loadFiles(true);
+          break;
+        }
+        if (j.status === 'failed' || j.status === 'cancelled') {
+          toast(j.error || t('修复进度失败'), true);
+          break;
+        }
+      }
+    }
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = oldText || t('修复进度');
+    }
+  }
+}
+
 /* ---- 项目版本号维护 & 游戏版本更新增/减量同步 ---- */
 function openProjectVersionDialog(proj) {
   const el = document.createElement('div');
@@ -5124,11 +5167,17 @@ function wbReportHtml(r) {
       <div class="row" style="gap:8px;margin-bottom:6px">
         <b style="font-size:12.5px">回写报告</b>
         <span class="tag ok">${esc(wbModeLabel(mode))}</span>
+        ${d.placeholder_mode ? `<span class="tag">${esc(
+          ({ strict: '占位符·严格', safe: '占位符·安全放行', off: '占位符·关闭' })[d.placeholder_mode] || d.placeholder_mode
+        )}</span>` : ''}
         ${d.dry_run
           ? '<span class="tag w">仅预览 · 未落盘</span>'
           : '<span class="tag ok">已落盘</span>'}
         ${errTag}
         ${savedAt ? `<span class="dim" style="font-size:11px">${esc(savedAt)}</span>` : ''}
+        <div class="spacer"></div>
+        <button class="btn sm${notWritten || errors.length ? ' primary' : ''}" id="wb_analyze_btn"
+                title="让 Agent 只读查阅游戏源码与词条文件，分析未写入原因并给出可审批修复方案">Agent 分析回写报告</button>
       </div>
       <table>
         <thead><tr>
@@ -5227,11 +5276,19 @@ function wbParamsHtml() {
     </div>
     <label class="switch"><input type="checkbox" id="wb_dry" checked>
       <span>仅预览（不落盘，只出报告）</span></label>
-    <div class="row" style="gap:16px;margin-top:8px">
-      <label class="switch"><input type="checkbox" id="wb_check_ph" checked>
-        <span>落盘前校验占位符一致</span></label>
-      <label class="switch"><input type="checkbox" id="wb_syntax" checked>
-        <span>回写后做语法校验</span></label>
+    <div class="grid c2" style="margin-top:8px;align-items:end">
+      <div class="formrow" style="margin:0">
+        <label class="lbl">占位符校验模式</label>
+        <select class="field" id="wb_ph_mode">
+          <option value="strict" selected>严格一致（默认，任何增删/大小写错均拦截）</option>
+          <option value="safe">安全放行（允许无害重复代词省略，仍严拦大小写错/控制标签丢失）</option>
+          <option value="off">关闭占位符拦截</option>
+        </select>
+      </div>
+      <div class="formrow" style="margin:0;padding-bottom:6px">
+        <label class="switch"><input type="checkbox" id="wb_syntax" checked>
+          <span>回写后做语法校验</span></label>
+      </div>
     </div>
     <label class="switch" style="margin-top:8px">
       <input type="checkbox" id="wb_inplace">
@@ -5256,7 +5313,157 @@ function wbParamsHtml() {
       <div class="dim" style="font-size:11.5px;margin-bottom:4px">任务日志</div>
       <pre class="result" id="wb_log" style="max-height:170px;overflow:auto;margin:0"></pre>
     </div>
-    <div id="wb_report"></div>`;
+    <div id="wb_report"></div>
+    <div id="wb_analysis"></div>`;
+}
+
+const WB_ACTION_TYPE_ZH = {
+  rerun_writeback: '调整参数重新回写',
+  fix_platform_strings: '批量修正平台词条译文',
+  enqueue_blocked: '送入本地待复核队列',
+  mark_disputed: '标记平台词条为「有疑问」',
+};
+
+function wbAnalysisHtml(wrap) {
+  const w = wrap || {};
+  const a = w.analysis || w;
+  if (!a || !a.summary) return '';
+  const st = a.stats || {};
+  const savedAt = w.saved_at ? fmtTime(w.saved_at) : (a.analyzed_at ? fmtTime(a.analyzed_at) : '');
+  const causes = Array.isArray(a.root_causes) ? a.root_causes : [];
+  const findings = Array.isArray(a.source_findings) ? a.source_findings : [];
+  const files = Array.isArray(a.files_inspected) ? a.files_inspected : [];
+  const actions = Array.isArray(a.actions) ? a.actions : [];
+  const sevTag = (s) => (s === 'high' ? 'tag w' : (s === 'low' ? 'tag ok' : 'tag'));
+  const riskZh = (r) => ({ low: '低风险', medium: '中风险', high: '高风险' }[r] || r || '中风险');
+  return `
+    <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <b style="font-size:12.5px">${t('Agent 回写诊断报告')}</b>
+        ${st.safe_omission_count ? `<span class="tag ok">${t('无害代词省略')} ${st.safe_omission_count}</span>` : ''}
+        ${st.unsafe_placeholder_count ? `<span class="tag w">${t('硬占位符问题')} ${st.unsafe_placeholder_count}</span>` : ''}
+        ${st.prev_approved_count ? `<span class="tag">${t('曾由待复核放行')} ${st.prev_approved_count}</span>` : ''}
+        ${files.length ? `<span class="tag">${t('已查源码/数据文件')} ${files.length}</span>` : ''}
+        ${savedAt ? `<span class="dim" style="font-size:11px">${esc(savedAt)}</span>` : ''}
+      </div>
+      <div class="notice" style="font-size:12px;margin-bottom:8px">${esc(a.summary)}</div>
+      ${causes.length ? `
+        <details open style="margin-bottom:8px">
+          <summary style="font-size:11.5px;cursor:pointer;font-weight:600">${t('根因分析')} (${causes.length})</summary>
+          <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">
+            ${causes.map((c) => `
+              <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;font-size:12px">
+                <div class="row" style="gap:6px;margin-bottom:4px">
+                  <b>${esc(c.category || '')}</b>
+                  ${c.count != null ? `<span class="tag">${esc(String(c.count))} 条</span>` : ''}
+                  <span class="${sevTag(c.severity)}">${esc(riskZh(c.severity))}</span>
+                </div>
+                <div class="dim" style="font-size:11.5px;line-height:1.5">${esc(c.explanation || '')}</div>
+              </div>`).join('')}
+          </div>
+        </details>` : ''}
+      ${findings.length || files.length ? `
+        <details style="margin-bottom:8px">
+          <summary style="font-size:11.5px;cursor:pointer;font-weight:600">${t('游戏源码与词条查证记录')} (${findings.length})</summary>
+          <div style="margin-top:6px;font-size:11.5px;line-height:1.6">
+            ${findings.map((f) => `<div style="margin-bottom:4px">
+              <span class="mono">${esc(f.file || '')}${f.lines ? ' ' + esc(f.lines) : ''}</span>：${esc(f.finding || '')}
+            </div>`).join('')}
+            ${files.length ? `<div class="dim" style="margin-top:4px">${t('已读文件：')}<span class="mono">${esc(files.join(', '))}</span></div>` : ''}
+          </div>
+        </details>` : ''}
+      ${actions.length ? `
+        <div style="margin-top:8px">
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px">${t('建议修复方案（点击后先弹窗确认权限与变更再执行）')}</div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            ${actions.map((act, idx) => `
+              <div style="padding:9px 11px;border:1px solid var(--border);border-radius:6px">
+                <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+                  <b style="font-size:12px">${esc(act.title || act.type)}</b>
+                  <span class="${sevTag(act.risk)}">${esc(riskZh(act.risk))}</span>
+                  <span class="dim" style="font-size:11px">${esc(WB_ACTION_TYPE_ZH[act.type] || act.type)}</span>
+                  <div class="spacer"></div>
+                  <button class="btn sm primary" data-wb-apply="${idx}">${t('审查并执行')}</button>
+                </div>
+                ${act.description ? `<div class="dim" style="font-size:11.5px;margin-top:4px;line-height:1.5">${esc(act.description)}</div>` : ''}
+                ${act.impact_summary ? `<div style="font-size:11px;margin-top:3px;color:var(--warn)">${t('影响范围：')}${esc(act.impact_summary)}</div>` : ''}
+              </div>`).join('')}
+          </div>
+        </div>` : `<div class="dim" style="font-size:11.5px">${t('当前无需自动修复操作。')}</div>`}
+    </div>`;
+}
+
+function confirmWritebackActionDialog(action) {
+  return new Promise((resolve) => {
+    const p = (action && action.params) || {};
+    const needDangerCountdown = action.type === 'rerun_writeback' && !!p.in_place && !p.dry_run;
+    let previewText = '';
+    if (action.type === 'fix_platform_strings') {
+      previewText = (p.edits || []).slice(0, 20).map((ed) =>
+        `#${ed.string_id} ${ed.key || ''}\n  原译: ${ed.old_translation || ''}\n  改为: ${ed.new_translation || ''}${ed.reason ? '\n  理由: ' + ed.reason : ''}`
+      ).join('\n\n');
+    } else if (action.type === 'rerun_writeback') {
+      previewText = JSON.stringify(p, null, 2);
+    } else if (action.type === 'enqueue_blocked') {
+      const ks = p.keys || [];
+      previewText = `将送入本地待复核队列 ${ks.length} 条：\n` + ks.slice(0, 25).join('\n');
+    } else if (action.type === 'mark_disputed') {
+      const sids = p.string_ids || [];
+      previewText = `将标为「有疑问」(stage=2) ${sids.length} 条：${sids.slice(0, 40).join(', ')}`;
+    }
+
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.innerHTML = `
+      <div class="modal-box" style="width:min(620px,94vw)">
+        <div class="modal-head" style="color:${needDangerCountdown ? 'var(--err)' : 'var(--text)'}">
+          <b>${t('⚠ 确认授权执行 Agent 回写修复方案')}</b>
+        </div>
+        <div class="modal-body" style="max-height:70vh;overflow:auto">
+          <div class="notice ${needDangerCountdown ? 'warn' : ''}" style="font-size:12px;line-height:1.65;margin-bottom:10px">
+            <div><b>${esc(action.title || '')}</b>（${esc(WB_ACTION_TYPE_ZH[action.type] || action.type)}）</div>
+            ${action.description ? `<div style="margin-top:4px">${esc(action.description)}</div>` : ''}
+            ${action.impact_summary ? `<div style="margin-top:4px;color:var(--warn)"><b>${t('影响与权限：')}</b>${esc(action.impact_summary)}</div>` : ''}
+          </div>
+          ${previewText ? `<div class="dim" style="font-size:11.5px;margin-bottom:4px">${t('拟执行参数 / 变更预览')}</div>
+            <pre class="result" style="max-height:220px;overflow:auto">${esc(previewText)}</pre>` : ''}
+          <label class="switch" style="margin-top:12px">
+            <input type="checkbox" id="wba_ok">
+            <span>${t('我已审阅上述方案与权限范围，授权系统执行此操作')}</span>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <div class="spacer"></div>
+          <button class="btn" id="wba_cancel">${t('取消')}</button>
+          <button class="btn ${needDangerCountdown ? 'danger' : 'primary'}" id="wba_go" disabled>
+            ${needDangerCountdown ? countdownText(5) : t('确认执行')}
+          </button>
+        </div>
+      </div>`;
+    document.body.appendChild(el);
+    const go = $('#wba_go', el);
+    const chk = $('#wba_ok', el);
+    let left = needDangerCountdown ? 5 : 0;
+    let timer = null;
+    if (left > 0) {
+      timer = setInterval(() => {
+        left -= 1;
+        if (left > 0) {
+          go.textContent = countdownText(left);
+          return;
+        }
+        clearInterval(timer);
+        timer = null;
+        go.textContent = t('确认执行');
+        go.disabled = !chk.checked;
+      }, 1000);
+    }
+    chk.onchange = () => { if (left <= 0) go.disabled = !chk.checked; };
+    const close = (val) => { if (timer) clearInterval(timer); el.remove(); resolve(val); };
+    el.onclick = (ev) => { if (ev.target === el) close(null); };
+    $('#wba_cancel', el).onclick = () => close(null);
+    go.onclick = () => close({ confirm: true, accept_risk: needDangerCountdown });
+  });
 }
 
 /* 把参数区接起来：倒计时 / 危险确认 / 提交 / 轮询 / 报告。
@@ -5279,6 +5486,7 @@ function wbWire(scope, opts) {
   const prog = inEl('#wb_progress');
   const logPre = inEl('#wb_log');
   const report = inEl('#wb_report');
+  const analysisBox = inEl('#wb_analysis');
   const hint = inEl('#wb_hint');
   const defNote = inEl('#wb_defnote');
   const go = inEl('#wb_go');
@@ -5287,6 +5495,7 @@ function wbWire(scope, opts) {
   let cdTimer = null;
   let busy = false;
   let stopped = false;
+  let currentAnalysis = null;
 
   // 值 == 设置页默认值时，小字点明「来自设置页」，免得用户以为改这里是永久的
   function syncDefNote() {
@@ -5363,18 +5572,137 @@ function wbWire(scope, opts) {
     logPre.textContent = lines.length ? lines.join('\n') : '（等待日志…）';
   }
 
+  async function pollWbJob(jobId) {
+    for (let i = 0; i < 900; i++) {
+      if (stopped || ep !== renderEpoch) {
+        hint.textContent = '轮询已停止（离开页面 / 关闭弹窗）';
+        return null;
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+      if (stopped || ep !== renderEpoch) {
+        hint.textContent = '轮询已停止（离开页面 / 关闭弹窗）';
+        return null;
+      }
+      const j = (await api('GET', `/api/jobs/${encodeURIComponent(jobId)}`)).job;
+      paintLog(j);
+      if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
+        return j;
+      }
+      const lastLine = (j.logs || []).slice(-1)[0];
+      hint.textContent = `运行中 · ${lastLine ? lastLine.msg : '…'}`;
+    }
+    return null;
+  }
+
+  function wireAnalysisActions() {
+    if (!analysisBox || !currentAnalysis) return;
+    const acts = ((currentAnalysis.analysis || currentAnalysis).actions) || [];
+    analysisBox.querySelectorAll('[data-wb-apply]').forEach((b) => {
+      b.onclick = async () => {
+        if (busy || stopped) return;
+        const idx = Number(b.dataset.wbApply);
+        const act = acts[idx];
+        if (!act) return;
+        const auth = await confirmWritebackActionDialog(act);
+        if (!auth || !auth.confirm) return;
+        busy = true;
+        syncGo();
+        msg.innerHTML = `<span class="dim">${t('正在执行已确认的修复方案…')}</span>`;
+        logPre.textContent = '';
+        prog.style.display = '';
+        try {
+          const r = await api('POST', `/api/extractions/${encodeURIComponent(jid)}/writeback/apply`, {
+            action_id: act.id,
+            action: act,
+            confirm: true,
+            accept_risk: !!auth.accept_risk,
+          });
+          const jobId = r.job_id || (r.job && r.job.id);
+          const j = jobId ? await pollWbJob(jobId) : null;
+          if (j && j.status === 'done') {
+            hint.textContent = `完成${j.duration != null ? ` · ${j.duration}s` : ''}`;
+            msg.innerHTML = `<span style="color:var(--ok)">${t('修复方案已执行完成')}</span>`;
+            await loadReport();
+            refreshBlockedBadge();
+          } else if (j) {
+            msg.innerHTML = `<span style="color:var(--err)">${t('修复执行失败：')}${esc(j.error || '')}</span>`;
+          }
+        } catch (e) {
+          msg.innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+        } finally {
+          busy = false;
+          if (!stopped) syncGo();
+        }
+      };
+    });
+  }
+
+  async function loadAnalysis() {
+    if (!analysisBox) return;
+    try {
+      const a = await api('GET', `/api/extractions/${encodeURIComponent(jid)}/writeback/analysis`);
+      if (stopped || ep !== renderEpoch) return;
+      currentAnalysis = a;
+      analysisBox.innerHTML = wbAnalysisHtml(a);
+      wireAnalysisActions();
+    } catch {
+      currentAnalysis = null;
+      analysisBox.innerHTML = '';
+    }
+  }
+
+  function wireReportButtons() {
+    const ab = inEl('#wb_analyze_btn');
+    if (!ab) return;
+    ab.onclick = async () => {
+      if (busy || stopped) return;
+      busy = true;
+      syncGo();
+      ab.disabled = true;
+      msg.innerHTML = `<span class="dim">${t('Agent 正在查阅游戏源码与词条文件并分析拦截原因…')}</span>`;
+      logPre.textContent = '';
+      prog.style.display = '';
+      try {
+        const r = await api('POST', `/api/extractions/${encodeURIComponent(jid)}/writeback/analyze`, {});
+        const jobId = r.job_id || (r.job && r.job.id);
+        const j = jobId ? await pollWbJob(jobId) : null;
+        if (j && j.status === 'done') {
+          hint.textContent = `分析完成${j.duration != null ? ` · ${j.duration}s` : ''}`;
+          msg.innerHTML = `<span style="color:var(--ok)">${t('Agent 分析完成，请审阅下方修复方案')}</span>`;
+          await loadAnalysis();
+        } else if (j) {
+          msg.innerHTML = `<span style="color:var(--err)">${t('分析失败：')}${esc(j.error || '')}</span>`;
+        }
+      } catch (e) {
+        msg.innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+      } finally {
+        busy = false;
+        if (!stopped) {
+          syncGo();
+          if (ab.isConnected) ab.disabled = false;
+        }
+      }
+    };
+  }
+
   async function loadReport() {
     try {
       const r = await api('GET',
         `/api/extractions/${encodeURIComponent(jid)}/writeback/last`);
       report.innerHTML = wbReportHtml(r);
+      wireReportButtons();
+      await loadAnalysis();
     } catch (e) {
       report.innerHTML = `<div class="dim" style="font-size:11.5px;margin-top:8px">
         读不到回写报告：${esc(e.message)}</div>`;
     }
   }
 
-  if (o.last) report.innerHTML = wbReportHtml(o.last);   // 页面进来先给上次结果
+  if (o.last) {
+    report.innerHTML = wbReportHtml(o.last);   // 页面进来先给上次结果
+    wireReportButtons();
+    loadAnalysis();
+  }
 
   go.onclick = async () => {
     if (busy || stopped) return;
@@ -5384,6 +5712,7 @@ function wbWire(scope, opts) {
     syncGo();
     msg.innerHTML = '<span class="dim">已提交，等待任务…</span>';
     report.innerHTML = '';
+    if (analysisBox) analysisBox.innerHTML = '';
     logPre.textContent = '';
     prog.style.display = '';
     try {
@@ -5398,8 +5727,10 @@ function wbWire(scope, opts) {
       const spEl = inEl('#wb_special');
       const spDir = spEl ? (spEl.value || '').trim() : '';
       if (spDir) wbBody.special_dir = spDir;
-      const phEl = inEl('#wb_check_ph');
-      if (phEl && !phEl.checked) wbBody.check_placeholders = false;
+      const phSel = inEl('#wb_ph_mode');
+      const phVal = phSel ? String(phSel.value || 'strict') : 'strict';
+      if (phVal === 'off') wbBody.check_placeholders = false;
+      else if (phVal !== 'strict') wbBody.check_placeholders = phVal;
       const synEl = inEl('#wb_syntax');
       if (synEl && !synEl.checked) wbBody.syntax_check = false;
 

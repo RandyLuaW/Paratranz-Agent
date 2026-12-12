@@ -635,6 +635,9 @@ class FakeParaTranz:
             body = json.loads(request.content or b"{}")
             items = body.get("items") or []
             force = bool(body.get("force"))
+            if not items:
+                # 真实平台对空 items 返回 {"status": "unchanged"} 并触发文件进度统计重算
+                return self._json({"status": "unchanged"})
             by_key = {s["key"]: s for s in self.state["strings"]}
             created = updated = skipped = 0
             for it in items:
