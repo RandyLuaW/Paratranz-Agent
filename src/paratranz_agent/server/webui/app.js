@@ -5297,8 +5297,9 @@ function openVersionSyncDialog(jid, files) {
             <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('限定具体文件（可选）')}</label>
               <input class="field" id="vs_only_files" placeholder="${t('留空 = 范围内全部；逗号分隔如 index.html, data/ui.json')}"></div>
             <div class="formrow" id="vs_path_row" style="flex:1;min-width:220px"><label class="lbl">${t('平台目标目录前缀（写入时附加，可选）')}</label>
-              <input class="field" id="vs_path" placeholder="${t('留空 = 直接对齐平台根目录')}"></div>
+              <input class="field" id="vs_path" list="vs_scope_dirs" placeholder="${t('留空 = 直接对齐平台根目录')}"></div>
           </div>
+          <div class="dim" id="vs_path_hint" style="font-size:11px;margin-bottom:6px;display:none"></div>
         </div>
         <div class="formrow" id="vs_file_row" style="display:none"><label class="lbl">${t('目标平台文件')}</label>
           <select class="field" id="vs_file">${fileOpts || '<option value="">（无文件，请先刷新文件列表）</option>'}</select></div>
@@ -5387,6 +5388,21 @@ function openVersionSyncDialog(jid, files) {
     }).catch(() => {});
   }
 
+  // 自动探测子目录提取对应的平台目录前缀（如提取目录是子目录，但平台文件在 js/core/ 下）
+  api('GET', `/api/extractions/${encodeURIComponent(jid)}/sync-hint`).then((hint) => {
+    if (!el.isConnected || !hint || !hint.suggested_prefix) return;
+    const pathInp = $('#vs_path', el);
+    const hintEl = $('#vs_path_hint', el);
+    if (pathInp && !pathInp.value.trim()) {
+      pathInp.value = hint.suggested_prefix;
+      if (hintEl) {
+        hintEl.style.display = '';
+        hintEl.style.color = 'var(--ok)';
+        hintEl.textContent = `${t('已自动匹配平台目录前缀')}「${hint.suggested_prefix}」（${hint.matched}/${hint.total} ${t('个文件与平台既有文件同名；如需同步到其他目录可直接修改或清空')}）`;
+      }
+    }
+  }).catch(() => {});
+
   const payload = () => {
     const isSingle = $('#vs_layout', el).value === 'single';
     const sm = $('#vs_scope_mode', el).value || 'all';
@@ -5470,8 +5486,21 @@ function openVersionSyncDialog(jid, files) {
         `${a.file} :: ${a.key}  (${a.original})`
       ).join('\n');
 
+      const warnList = Array.isArray(r.warnings) ? r.warnings.filter(Boolean) : [];
+      const sugPref = (r.suggested_prefix && r.suggested_prefix.prefix) || '';
+      const curPathVal = ($('#vs_path', el) && $('#vs_path', el).value.trim()) || '';
+      const warnHtml = warnList.length
+        ? `<div class="notice warn" style="font-size:11.5px;margin-bottom:8px;line-height:1.6">
+             ${warnList.map((w) => `<div>${esc(w)}</div>`).join('')}
+             ${sugPref && sugPref !== curPathVal
+               ? `<div style="margin-top:6px"><button class="btn sm primary" id="vs_apply_sug_pref">${t('改用前缀')} ${esc(sugPref)} ${t('重新分析')}</button></div>`
+               : ''}
+           </div>`
+        : '';
+
       box.innerHTML = `
         <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+          ${warnHtml}
           <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px">
             <b style="font-size:12.5px">${t('差异分析结果')}</b>
             ${perfBits.length ? `<span class="dim" style="font-size:11px">(${esc(perfBits.join(' · '))})</span>` : ''}
@@ -5491,6 +5520,14 @@ function openVersionSyncDialog(jid, files) {
           ${chgList ? `<details style="margin-top:6px"><summary style="font-size:11.5px;cursor:pointer;color:var(--warn)">${t('原文变更样例')} (${(smp.changed_originals || []).length})</summary><pre class="result" style="max-height:130px;overflow:auto">${esc(chgList)}</pre></details>` : ''}
           ${ambList ? `<details style="margin-top:6px"><summary style="font-size:11.5px;cursor:pointer;color:var(--warn)">${t('一原文多译文歧义样例（不自动迁移）')} (${(smp.ambiguous || []).length})</summary><pre class="result" style="max-height:120px;overflow:auto">${esc(ambList)}</pre></details>` : ''}
         </div>`;
+      const applySugBtn = $('#vs_apply_sug_pref', box);
+      if (applySugBtn && sugPref) {
+        applySugBtn.onclick = () => {
+          const pathInp = $('#vs_path', el);
+          if (pathInp) pathInp.value = sugPref;
+          $('#vs_preview_btn', el).click();
+        };
+      }
     } catch (e) {
       box.innerHTML = `<div style="color:var(--err);font-size:11.5px;margin-top:8px">${esc(e.message)}</div>`;
     } finally {

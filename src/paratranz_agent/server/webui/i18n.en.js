@@ -1156,4 +1156,9 @@ Object.assign(window.I18N.en, {
   "条入库": "stored",
   "高质": "verified",
   "同步 TM 失败": "TM sync failed",
+  "已自动匹配平台目录前缀": "Auto-matched platform directory prefix",
+  "个文件与平台既有文件同名；如需同步到其他目录可直接修改或清空":
+    "files match existing platform paths; edit or clear to target another folder",
+  "改用前缀": "Use prefix",
+  "重新分析": "and re-analyze",
 });

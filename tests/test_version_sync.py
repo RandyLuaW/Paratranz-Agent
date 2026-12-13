@@ -722,3 +722,161 @@ def test_sync_speed_optimizations_hash_skip_cache_reuse_and_bulk_pages(tmp_path:
         assert prev2["perf"]["fetch_strategy"] == "none"
     finally:
         client.close()
+
+
+def test_subdir_extraction_prefix_alignment_prevents_dropping_old_files(tmp_path: Path):
+    """回归：子目录提取器产出无前缀相对路径（如 ui.json），平台位于 js/core/ui.json.json。
+
+    覆盖四类真实场景：
+    1. 用户把 js/core 填进 scope_dir 而 path 留空 -> 自动对齐平台前缀，增量更新而非丢弃旧文件；
+    2. 用户同时填 path=js/core 与 scope_dir=js/core（及 include_subdirs=False / 子目录）-> 不互相抵消；
+    3. 用户 path 与 scope_dir 均留空 -> 预览给出 suggested_prefix 与告警，且 sync-hint 端点返回推荐前缀；
+    4. 真正无同名文件的空目录 -> 不错误改前缀，保持移除并给出 0 命中告警。
+    """
+    fake = FakeParaTranz()
+    fake.state["files"] = [
+        {"id": 901, "name": "js/core/ui.json.json", "hash": "u1"},
+        {"id": 902, "name": "js/core/desc.json.json", "hash": "d1"},
+        {"id": 903, "name": "js/core/sub/extra.json.json", "hash": "e1"},
+        {"id": 904, "name": "data/other.json.json", "hash": "o1"},
+        {"id": 905, "name": "unused/legacy.json.json", "hash": "l1"},
+    ]
+    fake.state["strings"] = [
+        {"id": 91, "key": "ui.json::/a", "original": "Start", "translation": "开始", "stage": 5, "fileId": 901},
+        {"id": 92, "key": "desc.json::/a", "original": "Desc", "translation": "描述", "stage": 5, "fileId": 902},
+        {"id": 93, "key": "sub/extra.json::/a", "original": "Extra", "translation": "附加", "stage": 5, "fileId": 903},
+        {"id": 94, "key": "data/other.json::/a", "original": "Other", "translation": "其他", "stage": 5, "fileId": 904},
+        {"id": 95, "key": "unused/legacy.json::/a", "original": "Old", "translation": "旧", "stage": 5, "fileId": 905},
+    ]
+    state_dir = tmp_path / "state"
+    # 微调提取器后：ui.json 新增一条词条，desc.json 无变化，sub/extra.json 新增一条词条
+    _write_extraction(
+        state_dir,
+        "ext_sub",
+        [
+            {"key": "ui.json::/a", "original": "Start", "context": ""},
+            {"key": "ui.json::/b", "original": "Continue", "context": ""},
+            {"key": "desc.json::/a", "original": "Desc", "context": ""},
+            {"key": "sub/extra.json::/a", "original": "Extra", "context": ""},
+            {"key": "sub/extra.json::/b", "original": "Extra 2", "context": ""},
+        ],
+    )
+    client = fake.client()
+    try:
+        # 1. 只填 scope_dir="js/core"、path=""：必须自动对齐前缀，绝不能把旧文件标成 removed
+        p1 = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="sync",
+            layout="mirror",
+            path="",
+            scope_dir="js/core",
+            include_subdirs=True,
+        ).as_preview()
+        assert p1["path"] == "js/core"
+        assert p1["totals"]["files_removed"] == 0
+        assert p1["totals"]["files_create"] == 0
+        assert p1["totals"]["files_update"] == 2
+        assert p1["totals"]["files_unchanged"] == 1
+        assert p1["totals"]["strings_added"] == 2
+        assert p1["totals"]["strings_removed"] == 0
+        assert any("js/core" in w for w in p1["warnings"])
+
+        # 2a. 同时填 path="js/core" 和 scope_dir="js/core"（含子目录）
+        p2 = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="incremental",
+            layout="mirror",
+            path="js/core",
+            scope_dir="js/core",
+            include_subdirs=True,
+        ).as_preview()
+        assert p2["totals"]["files_update"] == 2
+        assert p2["totals"]["files_unchanged"] == 1
+        assert p2["totals"]["files_removed"] == 0
+
+        # 2b. 同时填 path="js/core" 和 scope_dir="js/core" 且 include_subdirs=False（仅当前层）
+        p2_flat = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="incremental",
+            layout="mirror",
+            path="js/core",
+            scope_dir="js/core",
+            include_subdirs=False,
+        ).as_preview()
+        assert {f["full_name"] for f in p2_flat["files"]} == {
+            "js/core/ui.json.json",
+            "js/core/desc.json.json",
+        }
+        assert p2_flat["totals"]["files_update"] == 1
+        assert p2_flat["totals"]["strings_added"] == 1
+
+        # 2c. 同时填 path="js/core" 和 scope_dir="js/core/sub"
+        p2_sub = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="incremental",
+            layout="mirror",
+            path="js/core",
+            scope_dir="js/core/sub",
+            include_subdirs=True,
+        ).as_preview()
+        assert {f["full_name"] for f in p2_sub["files"]} == {"js/core/sub/extra.json.json"}
+
+        # 2d. only_files 支持带前缀的平台完整路径
+        p2_only = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="incremental",
+            layout="mirror",
+            path="js/core",
+            only_files="js/core/ui.json",
+        ).as_preview()
+        assert {f["full_name"] for f in p2_only["files"]} == {"js/core/ui.json.json"}
+
+        # 3. path="" 且 scope_dir=""：给出 suggested_prefix 推荐和告警
+        p3 = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="incremental",
+            layout="mirror",
+            path="",
+            scope_dir="",
+        ).as_preview()
+        assert p3["suggested_prefix"].get("prefix") == "js/core"
+        assert p3["suggested_prefix"].get("matched") == 3
+        assert any("js/core" in w for w in p3["warnings"])
+
+        # 4. 真正无同名文件的目录（unused）：绝不乱改前缀，保持 removed 并输出 0 命中警示
+        p4 = plan_version_sync(
+            client,
+            state_dir,
+            "ext_sub",
+            mode="sync",
+            layout="mirror",
+            path="",
+            scope_dir="unused",
+        ).as_preview()
+        assert p4["path"] == ""
+        assert p4["totals"]["files_removed"] == 1
+        assert any("0 个提取文件命中" in w for w in p4["warnings"])
+
+        # 5. sync-hint 助手直接返回推荐前缀
+        from paratranz_agent.server.extraction import detect_sync_prefix_hint
+
+        hint = detect_sync_prefix_hint(client, state_dir, "ext_sub")
+        assert hint["ok"] is True
+        assert hint["suggested_prefix"] == "js/core"
+        assert hint["matched"] == 3
+        assert hint["total"] == 3
+    finally:
+        client.close()
+

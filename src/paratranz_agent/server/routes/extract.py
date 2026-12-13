@@ -534,6 +534,22 @@ def register(app: FastAPI, d: Deps) -> None:
                        "an upload really changes platform data, so confirm the content first.",
         }
 
+    @app.get("/api/extractions/{jid}/sync-hint")
+    def sync_hint_api(jid: str) -> dict:
+        """只读探测提取记录在平台上的推荐镜像目录前缀（子目录提取防误判旧文件移除）。"""
+        from ...client import ParaTranzError
+        from ..extraction import ExtractionError, detect_sync_prefix_hint
+
+        try:
+            ctx.guard()
+            return detect_sync_prefix_hint(ctx.client, ctx.state_dir, jid)
+        except ExtractionError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ParaTranzError as exc:
+            raise HTTPException(exc.status or 502, str(exc)) from exc
+
     @app.post("/api/extractions/{jid}/sync")
     def sync_extraction_api(jid: str, body: dict) -> dict:
         """游戏版本更新同步（增/减量文件与词条对齐 + 跨 Key 译文迁移 + 可选更新项目版本号）。

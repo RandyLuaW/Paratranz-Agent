@@ -175,10 +175,15 @@ def _matches_only_files(
     only_files: list[str],
     *,
     include_subdirs: bool,
+    extra_paths: tuple[str, ...] = (),
 ) -> bool:
     if not only_files:
         return True
     cands = {_norm_platform_path(source_rel), _norm_platform_path(platform_rel)}
+    for ep in extra_paths:
+        np = _norm_platform_path(ep)
+        if np:
+            cands.add(np)
     for pat in only_files:
         for c in cands:
             if not c:
@@ -190,6 +195,88 @@ def _matches_only_files(
                 if include_subdirs or "/" not in rest:
                     return True
     return False
+
+
+def infer_platform_prefix(
+    buckets: dict[str, list[dict[str, Any]]],
+    platform_files: list[FileItem],
+) -> dict[str, Any]:
+    """当提取器仅扫描游戏子目录（产出不含前缀的相对路径）时，反推其在平台上的唯一共同目录前缀。
+
+    安全条件：
+    - 若提取文件在平台根目录已有任意同名命中（`root_matches > 0`），说明原本就对齐根目录，不猜测；
+    - 仅当存在唯一最佳前缀命中 >=50% 的提取文件且无并列第一时返回推荐前缀。
+    """
+    rel_plats: list[str] = []
+    for rel, rows in buckets.items():
+        if not rows:
+            continue
+        p_obj = Path(rel)
+        rel_dir = "" if p_obj.parent.as_posix() in ("", ".") else p_obj.parent.as_posix()
+        fname = f"{p_obj.name}.json"
+        rel_plats.append(f"{rel_dir}/{fname}" if rel_dir else fname)
+
+    total = len(rel_plats)
+    if total == 0 or not platform_files:
+        return {"prefix": "", "matched": 0, "total": total, "root_matches": 0}
+
+    pnorms = {_norm_platform_path(f.name) for f in platform_files if f.name}
+    root_matches = sum(1 for rp in rel_plats if rp in pnorms)
+    if root_matches > 0:
+        return {"prefix": "", "matched": 0, "total": total, "root_matches": root_matches}
+
+    prefix_hits: dict[str, set[str]] = {}
+    for rp in rel_plats:
+        suffix = "/" + rp
+        for pn in pnorms:
+            if pn.endswith(suffix):
+                pref = pn[: -len(suffix)]
+                if pref:
+                    prefix_hits.setdefault(pref, set()).add(rp)
+
+    if not prefix_hits:
+        return {"prefix": "", "matched": 0, "total": total, "root_matches": 0}
+
+    ranked = sorted(
+        ((len(hit_set), pref) for pref, hit_set in prefix_hits.items()),
+        key=lambda x: (-x[0], len(x[1]), x[1]),
+    )
+    best_n, best_pref = ranked[0]
+    if best_n * 2 < total:
+        return {"prefix": "", "matched": 0, "total": total, "root_matches": 0}
+    if len(ranked) > 1 and ranked[1][0] == best_n:
+        return {"prefix": "", "matched": 0, "total": total, "root_matches": 0}
+    return {"prefix": best_pref, "matched": best_n, "total": total, "root_matches": 0}
+
+
+def detect_sync_prefix_hint(
+    client: ParaTranzClient,
+    state_dir: Path,
+    extraction_id: str,
+) -> dict[str, Any]:
+    """只读探测某次提取记录在当前平台最可能对应的镜像目录前缀（供版本同步弹窗预填提示）。"""
+    get_job(state_dir, extraction_id)
+    raw_entries = load_entries(state_dir, extraction_id)
+    merged, _ = normalize(raw_entries)
+    buckets, _ = group_entries_by_file(merged)
+    platform_files = client.list_files()
+    hint = infer_platform_prefix(buckets, platform_files)
+    ext_dirs = sorted(
+        {
+            "" if Path(rel).parent.as_posix() in ("", ".") else Path(rel).parent.as_posix()
+            for rel, rows in buckets.items()
+            if rows
+        }
+    )
+    return {
+        "ok": True,
+        "extraction_id": extraction_id,
+        "suggested_prefix": hint["prefix"],
+        "matched": hint["matched"],
+        "total": hint["total"],
+        "root_matches": hint["root_matches"],
+        "extraction_dirs": [d for d in ext_dirs if d],
+    }
 
 
 # ---------------------------------------------------------- 客户端级短周期词条快照缓存
@@ -470,6 +557,8 @@ class SyncPlan:
     file_plans: list[FileSyncPlan] = field(default_factory=list)
     skipped_ungrouped: int = 0
     tm_backup_rows: list[tuple[str, str, float]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    suggested_prefix: dict[str, Any] = field(default_factory=dict)
 
     def totals(self) -> dict[str, int]:
         t = {
@@ -597,6 +686,8 @@ class SyncPlan:
                 "ambiguous": ambiguous_samples,
                 "removed": removed_samples,
             },
+            "warnings": list(self.warnings),
+            "suggested_prefix": dict(self.suggested_prefix),
             "validation": self.validation["stats"],
         }
 
@@ -848,7 +939,8 @@ def plan_version_sync(
     removed_platform_files: list[FileItem] = []
     skipped_ungrouped = 0
     skipped_out_of_scope_files = 0
-    has_scope_filter = bool(scope_dir or not include_subdirs or only_list)
+    warnings: list[str] = []
+    suggested_prefix: dict[str, Any] = {}
 
     if layout == "single":
         if not file_id:
@@ -869,41 +961,98 @@ def plan_version_sync(
         skipped_ungrouped = len(ungrouped)
         if not buckets:
             raise ValueError("没有任何带合法相对路径（<rel>::<locator>）的词条可供 1:1 镜像同步")
-        for rel, rows in buckets.items():
-            if not rows:
-                continue
-            p_obj = Path(rel)
-            rel_dir = "" if p_obj.parent.as_posix() in ("", ".") else p_obj.parent.as_posix()
-            fname = f"{p_obj.name}.json"
-            rel_platform = f"{rel_dir}/{fname}" if rel_dir else fname
-            if has_scope_filter:
-                if not _in_scope(rel, scope_dir, include_subdirs) or not _matches_only_files(
-                    rel, rel_platform, only_list, include_subdirs=include_subdirs
-                ):
-                    skipped_out_of_scope_files += 1
+
+        def _collect_mirror_targets(
+            eff_prefix: str, eff_scope: str
+        ) -> tuple[dict[str, dict[str, Any]], int]:
+            tmap: dict[str, dict[str, Any]] = {}
+            skipped = 0
+            local_filter = bool(eff_scope or not include_subdirs or only_list)
+            for rel, rows in buckets.items():
+                if not rows:
                     continue
-            target_dir = "/".join(seg for seg in (base_prefix, rel_dir) if seg)
-            full_name = f"{target_dir}/{fname}" if target_dir else fname
-            targets[full_name] = {
-                "source_rel": rel,
-                "target_dir": target_dir,
-                "filename": fname,
-                "entries": rows,
-                "platform_file": by_name.get(full_name),
-            }
+                p_obj = Path(rel)
+                rel_dir = "" if p_obj.parent.as_posix() in ("", ".") else p_obj.parent.as_posix()
+                fname = f"{p_obj.name}.json"
+                rel_platform = f"{rel_dir}/{fname}" if rel_dir else fname
+                target_dir = "/".join(seg for seg in (eff_prefix, rel_dir) if seg)
+                full_name = f"{target_dir}/{fname}" if target_dir else fname
+                source_full = f"{eff_prefix}/{rel}" if eff_prefix else rel
+                if local_filter:
+                    if not _in_scope(rel, eff_scope, include_subdirs) or not _matches_only_files(
+                        rel,
+                        rel_platform,
+                        only_list,
+                        include_subdirs=include_subdirs,
+                        extra_paths=(source_full, full_name),
+                    ):
+                        skipped += 1
+                        continue
+                tmap[full_name] = {
+                    "source_rel": rel,
+                    "target_dir": target_dir,
+                    "filename": fname,
+                    "entries": rows,
+                    "platform_file": by_name.get(full_name),
+                }
+            return tmap, skipped
+
+        eff_prefix = base_prefix
+        eff_scope = scope_dir
+        targets, skipped_out_of_scope_files = _collect_mirror_targets(eff_prefix, eff_scope)
+
+        # 场景 A：同时填写了 path 与 scope_dir，且 scope_dir 是以平台完整坐标给出的（如 path=js/core, scope_dir=js/core）
+        # 当提取相对路径不含该前缀导致 0 命中时，把 scope_dir 归约为前缀内相对目录，避免两者互相抵消。
+        if not targets and eff_prefix and eff_scope and (
+            eff_scope == eff_prefix or eff_scope.startswith(eff_prefix + "/")
+        ):
+            rel_scope = eff_scope[len(eff_prefix) :].lstrip("/")
+            cand_targets, cand_skipped = _collect_mirror_targets(eff_prefix, rel_scope)
+            if cand_targets:
+                eff_scope = rel_scope
+                targets, skipped_out_of_scope_files = cand_targets, cand_skipped
+
+        # 场景 B：提取器针对游戏子目录运行（产出裸相对路径如 ui.json），用户将平台目录（如 js/core）
+        # 填进 scope_dir 而将 path 留空，导致提取文件 0 命中且把平台旧文件全部误判为「已移除」。
+        # 仅当拼上 scope_dir 前缀后确实命中平台既有同名文件时，自动对齐平台前缀并显式留痕提示。
+        if not targets and not eff_prefix and eff_scope:
+            cand_targets, cand_skipped = _collect_mirror_targets(eff_scope, "")
+            matched_existing = sum(
+                1 for spec in cand_targets.values() if spec["platform_file"] is not None
+            )
+            if matched_existing > 0:
+                eff_prefix = eff_scope
+                eff_scope = ""
+                targets, skipped_out_of_scope_files = cand_targets, cand_skipped
+                msg = (
+                    f"提取结果不含「{eff_prefix}/」目录前缀，已自动将平台目标目录前缀对齐为「{eff_prefix}」"
+                    f"（匹配平台 {matched_existing}/{len(targets)} 个既有文件）"
+                )
+                warnings.append(msg)
+                if log:
+                    log(msg)
+
+        base_prefix = eff_prefix
+        has_scope_filter = bool(eff_scope or not include_subdirs or only_list)
+
         for pf in platform_files:
             pnorm = _norm_platform_path(pf.name)
-            if not _in_prefix(pnorm, base_prefix) or pnorm in targets:
+            if not _in_prefix(pnorm, eff_prefix) or pnorm in targets:
                 continue
             p_rel = (
-                pnorm[len(base_prefix) + 1 :]
-                if (base_prefix and pnorm.startswith(base_prefix + "/"))
+                pnorm[len(eff_prefix) + 1 :]
+                if (eff_prefix and pnorm.startswith(eff_prefix + "/"))
                 else pnorm
             )
             if has_scope_filter:
                 src_guess = p_rel[:-5] if p_rel.lower().endswith(".json") else p_rel
-                if not _in_scope(p_rel, scope_dir, include_subdirs) or not _matches_only_files(
-                    src_guess, p_rel, only_list, include_subdirs=include_subdirs
+                src_full_guess = pnorm[:-5] if pnorm.lower().endswith(".json") else pnorm
+                if not _in_scope(p_rel, eff_scope, include_subdirs) or not _matches_only_files(
+                    src_guess,
+                    p_rel,
+                    only_list,
+                    include_subdirs=include_subdirs,
+                    extra_paths=(src_full_guess, pnorm),
                 ):
                     continue
             removed_platform_files.append(pf)
@@ -914,6 +1063,31 @@ def plan_version_sync(
                 f"当前同步范围（目录={scope_desc}，包含子目录={'是' if include_subdirs else '否'}）"
                 "内没有匹配到任何提取文件或平台文件，请检查范围设置"
             )
+
+        # 高危防呆告警：0 个提取文件命中范围，却将多个平台旧文件判为已移除
+        if not targets and removed_platform_files and skipped_out_of_scope_files > 0:
+            warn_msg = (
+                f"警告：当前范围内有 0 个提取文件命中（{skipped_out_of_scope_files} 个提取文件被跳过），"
+                f"但有 {len(removed_platform_files)} 个平台旧文件被标为已移除；"
+                "请检查提取结果路径与「平台目标目录前缀」是否一致"
+            )
+            warnings.append(warn_msg)
+            if log:
+                log(warn_msg)
+
+        # 前缀失配提示：path 为空且全部提取文件在平台根均未命中，但平台存在唯一同名目录前缀
+        if not eff_prefix and targets and all(spec["platform_file"] is None for spec in targets.values()):
+            hint = infer_platform_prefix(buckets, platform_files)
+            if hint.get("prefix"):
+                suggested_prefix = hint
+                warn_msg = (
+                    f"提示：本次提取的 {hint['matched']}/{hint['total']} 个文件在平台根目录未找到，"
+                    f"但与平台目录「{hint['prefix']}」下的既有文件同名；建议将「平台目标目录前缀」"
+                    f"设为「{hint['prefix']}」以增量更新而非新建/丢弃旧文件"
+                )
+                warnings.append(warn_msg)
+                if log:
+                    log(warn_msg)
 
     # 先按平台文件字节哈希快筛完全未变的文件（零网络拉取）
     hash_skipped_names: set[str] = set()
@@ -1170,6 +1344,8 @@ def plan_version_sync(
         file_plans=file_plans,
         skipped_ungrouped=skipped_ungrouped,
         tm_backup_rows=tm_backup_rows,
+        warnings=warnings,
+        suggested_prefix=suggested_prefix,
     )
 
 
@@ -1628,5 +1804,7 @@ def execute_version_sync(
         "deleted_files": deleted_files[:100],
         "failed_files": failed_files[:50],
         "failed_count": len(failed_files),
+        "warnings": list(plan.warnings),
+        "suggested_prefix": dict(plan.suggested_prefix),
         "elapsed_seconds": elapsed,
     }
