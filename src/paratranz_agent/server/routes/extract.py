@@ -22,6 +22,19 @@ def _redact_log(ctx, text: str) -> str:
     return redact(text or "", secrets)
 
 
+def _busy_extraction_ids(runner) -> set[str]:
+    """收集当前仍在排队或运行中的任务所占用的 extraction_id，防止边读边删。"""
+    busy: set[str] = set()
+    for j in runner.list_jobs(limit=200):
+        if j.get("status") not in ("queued", "running"):
+            continue
+        args = j.get("args") if isinstance(j.get("args"), dict) else {}
+        eid = str(args.get("extraction_id") or "").strip()
+        if eid:
+            busy.add(eid)
+    return busy
+
+
 def register(app: FastAPI, d: Deps) -> None:
     """把本组路由挂到 app 上。"""
     ctx, store, runner = (
@@ -164,6 +177,64 @@ def register(app: FastAPI, d: Deps) -> None:
         from ..extraction import list_jobs
 
         return {"rows": list_jobs(ctx.state_dir, limit=limit)}
+
+    @app.delete("/api/extractions/{jid}")
+    def delete_extraction_api(
+        jid: str,
+        with_writeback: bool = Query(True, description="是否同时删除关联的回写报告与本地备份"),
+    ) -> dict:
+        """删除单条提取记录（可选联动清理关联回写存储）。"""
+        from ..extraction import ExtractionError, delete_job
+
+        if jid in _busy_extraction_ids(runner):
+            raise HTTPException(409, f"提取记录 {jid} 正被运行中的后台任务使用，请等任务结束后再删除")
+        try:
+            res = delete_job(ctx.state_dir, jid, with_writeback=with_writeback)
+        except ExtractionError as exc:
+            status = 404 if "不存在" in str(exc) else 400
+            raise HTTPException(status, str(exc)) from exc
+        ctx.logs.add(
+            f"删除提取记录：{jid}（释放 {res['freed_bytes']} B"
+            + ("，含关联回写存储" if res["writeback_deleted"] else "")
+            + "）",
+            level="warn",
+            source="extract",
+        )
+        return {"ok": True, **res}
+
+    @app.post("/api/extractions/batch-delete")
+    def batch_delete_extractions_api(body: dict) -> dict:
+        """批量删除提取记录，或一键清理全部失败的旧提取记录。"""
+        from ..extraction import ExtractionError, delete_jobs
+
+        body = body or {}
+        failed_only = as_bool(body.get("failed_only"), name="failed_only")
+        with_wb = as_bool(body.get("with_writeback", True), name="with_writeback", default=True)
+        raw_ids = body.get("ids")
+        if not failed_only:
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise HTTPException(400, "请选择要删除的提取记录（ids 必须是非空数组）")
+            if len(raw_ids) > 200:
+                raise HTTPException(400, "单次最多批量删除 200 条提取记录")
+        try:
+            res = delete_jobs(
+                ctx.state_dir,
+                job_ids=(None if failed_only else [str(x) for x in raw_ids]),
+                failed_only=failed_only,
+                with_writeback=with_wb,
+                skip_ids=_busy_extraction_ids(runner),
+            )
+        except ExtractionError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if res["deleted_count"]:
+            ctx.logs.add(
+                f"批量删除提取记录 {res['deleted_count']} 条（释放 {res['freed_bytes']} B"
+                + (f"，跳过运行中 {len(res['skipped_busy'])} 条" if res["skipped_busy"] else "")
+                + "）",
+                level="warn",
+                source="extract",
+            )
+        return {"ok": True, **res}
 
     @app.get("/api/extractions/{jid}")
     def get_extraction(jid: str, limit: int = PAGE_LIMIT,
@@ -478,6 +549,9 @@ def register(app: FastAPI, d: Deps) -> None:
         mode = str(body.get("mode") or "incremental").strip().lower()
         layout = str(body.get("layout") or "mirror").strip().lower()
         target_path = str(body.get("path") or "").strip()
+        scope_dir = str(body.get("scope_dir") or "").strip()
+        include_subdirs = as_bool(body.get("include_subdirs", True), name="include_subdirs", default=True)
+        only_files = body.get("only_files")
         raw_fid = body.get("file_id")
         file_id_int = as_int(raw_fid, name="file_id") if raw_fid not in (None, "", 0, "0") else None
         migrate = str(body.get("migrate_translations") or "cross_file").strip().lower()
@@ -485,6 +559,7 @@ def register(app: FastAPI, d: Deps) -> None:
         orig_policy = str(body.get("original_change_policy") or "keep_disputed").strip().lower()
         del_removed = as_bool(body.get("delete_removed_files"), name="delete_removed_files")
         force = as_bool(body.get("force"), name="force")
+        use_cache = as_bool(body.get("use_cache", True), name="use_cache", default=True)
         accept_risk = as_bool(body.get("accept_risk"), name="accept_risk")
         dry_run = as_bool(body.get("dry_run"), name="dry_run")
         gv = body.get("game_version")
@@ -496,6 +571,9 @@ def register(app: FastAPI, d: Deps) -> None:
                 mode=mode,
                 layout=layout,
                 path=target_path,
+                scope_dir=scope_dir,
+                include_subdirs=include_subdirs,
+                only_files=only_files,
                 file_id=file_id_int,
                 migrate_translations=migrate,
                 migrated_stage=mig_stage,
@@ -527,6 +605,9 @@ def register(app: FastAPI, d: Deps) -> None:
                     "mode": opts["mode"],
                     "layout": opts["layout"],
                     "path": opts["path_prefix"],
+                    "scope_dir": opts["scope_dir"],
+                    "include_subdirs": opts["include_subdirs"],
+                    "only_files": opts["only_files"],
                     "file_id": opts["file_id"],
                     "migrate_translations": opts["migrate_translations"],
                     "migrated_stage": opts["migrated_stage"],
@@ -535,6 +616,7 @@ def register(app: FastAPI, d: Deps) -> None:
                     "game_version": opts["game_version"],
                     "project_version": opts["project_version"],
                     "force": force,
+                    "use_cache": use_cache,
                     "accept_risk": accept_risk,
                     "dry_run": None,
                 },
@@ -555,12 +637,16 @@ def register(app: FastAPI, d: Deps) -> None:
                 mode=mode,
                 layout=layout,
                 path=target_path,
+                scope_dir=opts["scope_dir"],
+                include_subdirs=opts["include_subdirs"],
+                only_files=opts["only_files"],
                 file_id=file_id_int,
                 migrate_translations=migrate,
                 migrated_stage=mig_stage,
                 original_change_policy=orig_policy,
                 delete_removed_files=del_removed,
                 force=force,
+                use_cache=use_cache,
             )
         except ExtractionError as exc:
             raise HTTPException(404, str(exc)) from exc

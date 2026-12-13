@@ -58,7 +58,7 @@ from .paths import (
     _job_root,
     check_id,
 )
-from .records import get_job, job_log, list_jobs, load_entries
+from .records import delete_job, delete_jobs, get_job, job_log, list_jobs, load_entries
 from .registry import (
     ExtractorMeta,
     _load_meta,
@@ -73,6 +73,7 @@ from .sync import (
     SyncPlan,
     detect_game_version,
     execute_version_sync,
+    invalidate_sync_cache,
     plan_version_sync,
     validate_sync_options,
 )
@@ -118,6 +119,8 @@ __all__ = [
     "check_game_dir",
     "check_id",
     "compile_pattern",
+    "delete_job",
+    "delete_jobs",
     "detect_game_version",
     "execute_version_sync",
     "export_mirrored_dir",
@@ -130,6 +133,7 @@ __all__ = [
     "group_entries_by_file",
     "inspect_json_dir",
     "install_extractor",
+    "invalidate_sync_cache",
     "iter_string_leaves",
     "job_log",
     "list_extractors",

@@ -503,3 +503,222 @@ def test_crlf_original_normalization_and_route_preflight_validation(tmp_path: Pa
             "/api/extractions/ext_crlf/sync",
             json={"mode": "incremental", "game_version": "v" * 200},
         ).status_code == 400
+        # 非法 scope_dir / only_files 立刻 400
+        assert tc.post(
+            "/api/extractions/ext_crlf/sync",
+            json={"mode": "incremental", "scope_dir": "../evil"},
+        ).status_code == 400
+        assert tc.post(
+            "/api/extractions/ext_crlf/sync",
+            json={"mode": "incremental", "only_files": ["a/../b.json"]},
+        ).status_code == 400
+
+
+def test_root_only_non_recursive_dir_and_only_files_scope(tmp_path: Path):
+    """精细同步范围：仅根目录直属文件（不含任何子目录）、指定目录非递归、以及 only_files 筛选。"""
+    fake = FakeParaTranz()
+    fake.state["files"] = [
+        {"id": 701, "name": "index.html.json", "hash": "r1"},
+        {"id": 702, "name": "old_root.txt.json", "hash": "r2"},
+        {"id": 703, "name": "js/main.js.json", "hash": "s1"},
+        {"id": 704, "name": "js/sub/deep.js.json", "hash": "s2"},
+        {"id": 705, "name": "data/actors.json.json", "hash": "d1"},
+    ]
+    fake.state["strings"] = [
+        {"id": 71, "key": "index.html::L1", "original": "Title", "translation": "标题", "stage": 5, "fileId": 701},
+        {"id": 72, "key": "old_root.txt::L1", "original": "Old Root", "translation": "旧根", "stage": 5, "fileId": 702},
+        {"id": 73, "key": "js/main.js::L1", "original": "JS Root", "translation": "JS根", "stage": 5, "fileId": 703},
+        {"id": 74, "key": "js/sub/deep.js::L1", "original": "JS Deep", "translation": "JS深", "stage": 5, "fileId": 704},
+        {"id": 75, "key": "data/actors.json::/0", "original": "Hero", "translation": "勇者", "stage": 5, "fileId": 705},
+    ]
+    state_dir = tmp_path / "state"
+    _write_extraction(
+        state_dir,
+        "ext_scope",
+        [
+            {"key": "index.html::L1", "original": "Title", "context": ""},
+            {"key": "index.html::L2", "original": "New Root Line", "context": ""},
+            {"key": "js/main.js::L1", "original": "JS Root", "context": ""},
+            {"key": "js/main.js::L2", "original": "JS Added", "context": ""},
+            {"key": "js/sub/deep.js::L1", "original": "JS Deep Changed", "context": ""},
+            {"key": "data/actors.json::/0", "original": "Hero Changed", "context": ""},
+        ],
+    )
+
+    client = fake.client()
+    try:
+        # 1. 仅根目录直属文件（scope_dir="" + include_subdirs=False）：
+        #    只处理 index.html 与已移除的 old_root.txt，彻底跳过 js/、js/sub/、data/，且绝不拉取子目录文件
+        fake.state["calls"].clear()
+        plan_root = plan_version_sync(
+            client,
+            state_dir,
+            "ext_scope",
+            mode="sync",
+            layout="mirror",
+            scope_dir="",
+            include_subdirs=False,
+        )
+        prev_root = plan_root.as_preview()
+        assert prev_root["include_subdirs"] is False
+        assert prev_root["skipped_out_of_scope_files"] == 3
+        names_root = {f["full_name"] for f in prev_root["files"]}
+        assert names_root == {"index.html.json", "old_root.txt.json"}
+        # 子目录文件 703/704/705 绝不能被拉取
+        fetched_urls = [c for c in fake.state["calls"] if "/translation" in c]
+        assert not any(f"/files/{fid}/translation" in u for u in fetched_urls for fid in (703, 704, 705))
+
+        # 执行仅根目录同步：只更新 index.html，不碰 js/ 和 data/
+        res_root = execute_version_sync(
+            client,
+            state_dir,
+            "ext_scope",
+            mode="incremental",
+            layout="mirror",
+            scope_dir="",
+            include_subdirs=False,
+            dry_run=False,
+        )
+        assert res_root["ok"] is True
+        assert res_root["applied"]["files_updated"] == 1
+        assert res_root["updated_files"][0]["name"] == "index.html.json"
+        # 子目录文件未被修改
+        assert client.get_file_strings(703)[0].original == "JS Root"
+        assert len(client.get_file_strings(703)) == 1
+        assert client.get_file_strings(704)[0].original == "JS Deep"
+
+        # 2. 仅指定目录当前层（scope_dir="js", include_subdirs=False）：只命中 js/main.js，不含 js/sub/deep.js
+        plan_js_flat = plan_version_sync(
+            client,
+            state_dir,
+            "ext_scope",
+            mode="incremental",
+            layout="mirror",
+            scope_dir="js",
+            include_subdirs=False,
+        )
+        assert {f["full_name"] for f in plan_js_flat.as_preview()["files"]} == {"js/main.js.json"}
+
+        # 3. 指定目录含子目录（scope_dir="js", include_subdirs=True）：命中 js/main.js 与 js/sub/deep.js，不含 data/ 与根目录
+        plan_js_rec = plan_version_sync(
+            client,
+            state_dir,
+            "ext_scope",
+            mode="incremental",
+            layout="mirror",
+            scope_dir="js",
+            include_subdirs=True,
+        )
+        assert {f["full_name"] for f in plan_js_rec.as_preview()["files"]} == {
+            "js/main.js.json",
+            "js/sub/deep.js.json",
+        }
+
+        # 4. only_files 指定精确文件：只命中 data/actors.json
+        plan_only = plan_version_sync(
+            client,
+            state_dir,
+            "ext_scope",
+            mode="incremental",
+            layout="mirror",
+            only_files="data/actors.json",
+        )
+        assert {f["full_name"] for f in plan_only.as_preview()["files"]} == {"data/actors.json.json"}
+    finally:
+        client.close()
+
+
+def test_sync_speed_optimizations_hash_skip_cache_reuse_and_bulk_pages(tmp_path: Path):
+    """提速优化回归：MD5 哈希快筛免拉取、预览→执行缓存复用与写后失效、多文件自动批量分页与并发写入。"""
+    import hashlib
+
+    from paratranz_agent.server.extraction.transform import export_paratranz_array
+
+    fake = FakeParaTranz()
+    # 构造 24 个小文件（>12 且 > est_500_pages+2），其中 10 个字节 MD5 完全匹配（哈希快筛跳过），14 个待核对
+    entries: list[dict] = []
+    fake.state["files"] = []
+    fake.state["strings"] = []
+    sid_counter = 1000
+    for idx in range(1, 25):
+        rel = f"data/f{idx:02d}.json"
+        fname = f"{rel}.json"
+        fid = 800 + idx
+        e1 = {"key": f"{rel}::/a", "original": f"Line A {idx}", "context": "ctx"}
+        entries.append(e1)
+        if idx <= 10:
+            # 平台 hash 与 export_paratranz_array([e1]) 的 MD5 完全一致 -> 零请求快筛
+            h_md5 = hashlib.md5(export_paratranz_array([e1])).hexdigest()  # noqa: S324
+            fake.state["files"].append({"id": fid, "name": fname, "hash": h_md5})
+            sid_counter += 1
+            fake.state["strings"].append({
+                "id": sid_counter,
+                "key": e1["key"],
+                "original": e1["original"],
+                "translation": f"译A{idx}",
+                "stage": 5,
+                "fileId": fid,
+                "file": {"id": fid, "name": fname, "project": 6896},
+                "context": "ctx",
+            })
+        else:
+            # 平台里少一条词条（需更新），且 hash 不同
+            e2 = {"key": f"{rel}::/b", "original": f"Line B {idx}", "context": "ctx"}
+            entries.append(e2)
+            fake.state["files"].append({"id": fid, "name": fname, "hash": "stale"})
+            sid_counter += 1
+            fake.state["strings"].append({
+                "id": sid_counter,
+                "key": e1["key"],
+                "original": e1["original"],
+                "translation": f"译A{idx}",
+                "stage": 5,
+                "fileId": fid,
+                "file": {"id": fid, "name": fname, "project": 6896},
+                "context": "ctx",
+            })
+
+    state_dir = tmp_path / "state"
+    _write_extraction(state_dir, "ext_fast", entries)
+    client = fake.client()
+    try:
+        # 1. 首次预览：10 个文件走哈希快筛，14 个文件走 bulk_pages（仅 1 次 GET /strings，零逐文件拉取！）
+        fake.state["calls"].clear()
+        plan1 = plan_version_sync(client, state_dir, "ext_fast", mode="incremental", layout="mirror")
+        prev1 = plan1.as_preview()
+        assert prev1["perf"]["hash_skipped"] == 10
+        assert prev1["perf"]["fetch_strategy"] == "bulk_pages"
+        assert prev1["totals"]["files_unchanged"] == 10
+        assert prev1["totals"]["files_update"] == 14
+        assert prev1["totals"]["strings_added"] == 14
+        per_file_gets = [c for c in fake.state["calls"] if "/translation" in c]
+        bulk_gets = [c for c in fake.state["calls"] if c == "GET /api/projects/6896/strings"]
+        assert len(per_file_gets) == 0
+        assert len(bulk_gets) == 1
+
+        # 2. 紧接着执行同步：规划阶段直接命中快照缓存（0 次额外拉取），并发更新全部 14 个文件
+        fake.state["calls"].clear()
+        res = execute_version_sync(
+            client,
+            state_dir,
+            "ext_fast",
+            mode="incremental",
+            layout="mirror",
+            dry_run=False,
+        )
+        assert res["ok"] is True
+        assert res["perf"]["fetch_strategy"] == "cache"
+        assert res["perf"]["cache_hits"] == 14
+        assert res["applied"]["files_updated"] == 14
+        assert not any(c == "GET /api/projects/6896/strings" for c in fake.state["calls"])
+
+        # 3. 写入后受影响文件缓存已失效且平台 MD5 更新 -> 再次预览全 24 个文件均无变化（且全部走哈希快筛）
+        fake.state["calls"].clear()
+        plan2 = plan_version_sync(client, state_dir, "ext_fast", mode="incremental", layout="mirror")
+        prev2 = plan2.as_preview()
+        assert prev2["totals"]["files_update"] == 0
+        assert prev2["totals"]["files_unchanged"] == 24
+        assert prev2["perf"]["hash_skipped"] == 24
+        assert prev2["perf"]["fetch_strategy"] == "none"
+    finally:
+        client.close()

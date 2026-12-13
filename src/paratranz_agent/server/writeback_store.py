@@ -10,6 +10,8 @@ WebUI 里「最近一次回写结果」要能在刷新页面后还看得到，�
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,9 @@ from typing import Any
 # 就落到了 state 根目录。写侧目前进不来（`run_writeback` 会先过 `check_id`），
 # 但读侧是对着 URL 的，早晚会有人拿它当入口——在函数里一次性堵死更省事。
 _DOTS = {"", ".", ".."}
+_REPORT_FILES = ("last.json", "issues.json", "analysis.json")
+_SAFE_BACKUP_RE = re.compile(r"^backup-[A-Za-z0-9._-]{1,80}$")
+VALID_WB_CLEAN_SCOPES = ("all", "reports", "backups")
 
 
 def _safe(name: str) -> str:
@@ -126,3 +131,298 @@ def load_analysis(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
     if not isinstance(data, dict) or not isinstance(data.get("analysis"), dict):
         return None
     return data
+
+
+def _dir_size_and_files(path: Path) -> tuple[int, int]:
+    total = 0
+    files = 0
+    try:
+        if not path.exists() or path.is_symlink():
+            return 0, 0
+        for item in path.rglob("*"):
+            try:
+                if item.is_symlink() or not item.is_file():
+                    continue
+                total += int(item.stat().st_size)
+                files += 1
+            except OSError:
+                continue
+    except OSError:
+        return total, files
+    return total, files
+
+
+def _check_backup_name(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw or ".." in raw or "/" in raw or "\\" in raw or not _SAFE_BACKUP_RE.match(raw):
+        raise ValueError(f"非法的备份目录名：{name!r}")
+    return raw
+
+
+def _wb_root_dir(state_dir: Path) -> Path:
+    return Path(state_dir) / "writeback"
+
+
+def _resolve_wb_entry_dir(state_dir: Path, extraction_id: str) -> Path:
+    _check_id(extraction_id)
+    wb_root = _wb_root_dir(state_dir).resolve()
+    target = wb_root / _safe(extraction_id)
+    if target.is_symlink():
+        raise ValueError(f"拒绝访问符号链接回写目录：{extraction_id}")
+    if target.resolve().parent != wb_root:
+        raise ValueError(f"非法的回写目录路径：{extraction_id}")
+    return target
+
+
+def _cleanup_empty_dir(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+            path.rmdir()
+    except OSError:
+        pass
+
+
+def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
+    """扫描 `state_dir/writeback/` 下全部回写报告、问题明细、分析报告与原地备份，并识别孤儿记录。"""
+    wb_root = _wb_root_dir(state_dir)
+    ext_root = Path(state_dir) / "extractions"
+    items: list[dict[str, Any]] = []
+    grand_total = 0
+    grand_backups_bytes = 0
+    grand_reports_bytes = 0
+    total_backups = 0
+    orphan_count = 0
+
+    if wb_root.is_dir():
+        for entry in sorted(wb_root.iterdir(), key=lambda p: p.name, reverse=True):
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            eid = entry.name
+            ext_exists = (ext_root / eid / "meta.json").is_file()
+            report_bytes = 0
+            has_report = False
+            has_issues = False
+            has_analysis = False
+            report_saved_at: float | None = None
+
+            for fname in _REPORT_FILES:
+                fp = entry / fname
+                if fp.is_file() and not fp.is_symlink():
+                    try:
+                        report_bytes += int(fp.stat().st_size)
+                    except OSError:
+                        pass
+                    if fname == "last.json":
+                        has_report = True
+                        try:
+                            d = json.loads(fp.read_text(encoding="utf-8"))
+                            if isinstance(d, dict) and isinstance(d.get("saved_at"), (int, float)):
+                                report_saved_at = float(d["saved_at"])
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                    elif fname == "issues.json":
+                        has_issues = True
+                    elif fname == "analysis.json":
+                        has_analysis = True
+
+            backups: list[dict[str, Any]] = []
+            backup_bytes = 0
+            for sub in sorted(entry.iterdir(), key=lambda p: p.name, reverse=True):
+                if not sub.is_dir() or sub.is_symlink() or not sub.name.startswith("backup-"):
+                    continue
+                sz, fcnt = _dir_size_and_files(sub)
+                try:
+                    mtime = float(sub.stat().st_mtime)
+                except OSError:
+                    mtime = 0.0
+                backups.append({
+                    "name": sub.name,
+                    "size_bytes": sz,
+                    "files": fcnt,
+                    "mtime": mtime,
+                })
+                backup_bytes += sz
+
+            total_sz = report_bytes + backup_bytes
+            if total_sz == 0 and not has_report and not has_issues and not has_analysis and not backups:
+                continue
+
+            if not ext_exists:
+                orphan_count += 1
+            grand_total += total_sz
+            grand_backups_bytes += backup_bytes
+            grand_reports_bytes += report_bytes
+            total_backups += len(backups)
+
+            items.append({
+                "extraction_id": eid,
+                "extraction_exists": ext_exists,
+                "has_report": has_report,
+                "has_issues": has_issues,
+                "has_analysis": has_analysis,
+                "report_saved_at": report_saved_at,
+                "report_bytes": report_bytes,
+                "backups": backups,
+                "backup_count": len(backups),
+                "backup_bytes": backup_bytes,
+                "total_bytes": total_sz,
+            })
+
+    return {
+        "items": items,
+        "total_count": len(items),
+        "orphan_count": orphan_count,
+        "total_backups": total_backups,
+        "total_bytes": grand_total,
+        "backup_bytes": grand_backups_bytes,
+        "report_bytes": grand_reports_bytes,
+    }
+
+
+def delete_writeback_storage(
+    state_dir: Path,
+    extraction_id: str,
+    *,
+    scope: str = "all",
+) -> dict[str, Any]:
+    """清理指定提取记录的回写本地存储。
+
+    `scope`：
+    - `all`：清空整个 `writeback/<jid>/`（含报告、问题明细、分析报告与全部原地备份）；
+    - `reports`：仅删 `last.json` / `issues.json` / `analysis.json`，保留原地备份；
+    - `backups`：仅删全部 `backup-*` 原地备份目录，保留最近报告。
+    """
+    sc = (scope or "all").strip().lower()
+    if sc not in VALID_WB_CLEAN_SCOPES:
+        raise ValueError(f"非法的清理范围：{scope!r}（可选 all / reports / backups）")
+
+    target = _resolve_wb_entry_dir(state_dir, extraction_id)
+    if not target.exists() or not target.is_dir():
+        return {
+            "extraction_id": extraction_id,
+            "scope": sc,
+            "existed": False,
+            "freed_bytes": 0,
+            "removed_reports": 0,
+            "removed_backups": 0,
+        }
+
+    freed = 0
+    removed_reports = 0
+    removed_backups = 0
+
+    if sc == "all":
+        freed, _ = _dir_size_and_files(target)
+        for fname in _REPORT_FILES:
+            if (target / fname).is_file():
+                removed_reports += 1
+        for sub in target.iterdir():
+            if sub.is_dir() and sub.name.startswith("backup-"):
+                removed_backups += 1
+        shutil.rmtree(target)
+    elif sc == "reports":
+        for fname in _REPORT_FILES:
+            fp = target / fname
+            if fp.is_file() and not fp.is_symlink():
+                try:
+                    freed += int(fp.stat().st_size)
+                except OSError:
+                    pass
+                fp.unlink()
+                removed_reports += 1
+        _cleanup_empty_dir(target)
+    elif sc == "backups":
+        for sub in list(target.iterdir()):
+            if sub.is_dir() and not sub.is_symlink() and sub.name.startswith("backup-"):
+                sz, _ = _dir_size_and_files(sub)
+                shutil.rmtree(sub)
+                freed += sz
+                removed_backups += 1
+        _cleanup_empty_dir(target)
+
+    return {
+        "extraction_id": extraction_id,
+        "scope": sc,
+        "existed": True,
+        "freed_bytes": freed,
+        "removed_reports": removed_reports,
+        "removed_backups": removed_backups,
+    }
+
+
+def delete_writeback_backup(
+    state_dir: Path,
+    extraction_id: str,
+    backup_name: str,
+) -> dict[str, Any]:
+    """精准删除某条提取记录下的单份原地备份目录 `backup-...`。"""
+    bname = _check_backup_name(backup_name)
+    entry_dir = _resolve_wb_entry_dir(state_dir, extraction_id)
+    target = entry_dir / bname
+    if target.is_symlink():
+        raise ValueError(f"拒绝删除符号链接备份：{bname}")
+    if target.resolve().parent != entry_dir.resolve():
+        raise ValueError(f"非法的备份目录路径：{bname}")
+    if not target.exists() or not target.is_dir():
+        raise FileNotFoundError(f"备份目录不存在：{bname}")
+
+    freed, files = _dir_size_and_files(target)
+    shutil.rmtree(target)
+    _cleanup_empty_dir(entry_dir)
+    return {
+        "extraction_id": extraction_id,
+        "backup_name": bname,
+        "freed_bytes": freed,
+        "removed_files": files,
+    }
+
+
+def cleanup_writeback_storage(
+    state_dir: Path,
+    *,
+    ids: list[str] | None = None,
+    orphans_only: bool = False,
+    scope: str = "all",
+    skip_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """批量清理回写存储（支持按 IDs 或一键清理全部孤儿存储）。"""
+    sc = (scope or "all").strip().lower()
+    if sc not in VALID_WB_CLEAN_SCOPES:
+        raise ValueError(f"非法的清理范围：{scope!r}（可选 all / reports / backups）")
+
+    busy = {str(x) for x in (skip_ids or set()) if x}
+    targets: list[str] = []
+    if orphans_only:
+        snap = list_writeback_storage(state_dir)
+        targets = [it["extraction_id"] for it in snap["items"] if not it["extraction_exists"]]
+    else:
+        for raw in ids or []:
+            eid = _check_id(str(raw))
+            if eid not in targets:
+                targets.append(eid)
+
+    cleaned: list[str] = []
+    skipped_busy: list[str] = []
+    freed_bytes = 0
+    removed_reports = 0
+    removed_backups = 0
+    for eid in targets:
+        if eid in busy:
+            skipped_busy.append(eid)
+            continue
+        res = delete_writeback_storage(state_dir, eid, scope=sc)
+        if res["existed"]:
+            cleaned.append(eid)
+            freed_bytes += int(res["freed_bytes"])
+            removed_reports += int(res["removed_reports"])
+            removed_backups += int(res["removed_backups"])
+
+    return {
+        "cleaned": cleaned,
+        "cleaned_count": len(cleaned),
+        "skipped_busy": skipped_busy,
+        "scope": sc,
+        "freed_bytes": freed_bytes,
+        "removed_reports": removed_reports,
+        "removed_backups": removed_backups,
+    }

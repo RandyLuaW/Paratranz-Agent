@@ -15,9 +15,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,11 +54,35 @@ def _norm_text(text: str | None) -> str:
     return (text or "").replace("\r\n", "\n").strip()
 
 
+def _parse_only_files(raw: Any) -> list[str]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x or "").strip() for x in raw]
+    else:
+        raise ValueError("only_files 必须是逗号分隔字符串或字符串数组")
+    out: list[str] = []
+    for item in items:
+        norm = _norm_platform_path(item)
+        if not norm:
+            continue
+        if ":" in norm or ".." in norm.split("/"):
+            raise ValueError(f"非法的同步文件筛选路径（不允许含 .. 或冒号）：{item!r}")
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
 def validate_sync_options(
     *,
     mode: str = "incremental",
     layout: str = "mirror",
     path: str = "",
+    scope_dir: str = "",
+    include_subdirs: bool = True,
+    only_files: Any = None,
     file_id: int | None = None,
     migrate_translations: str = "cross_file",
     migrated_stage: str = "preserve",
@@ -88,6 +115,10 @@ def validate_sync_options(
     base_prefix = _norm_platform_path(path)
     if base_prefix and (":" in base_prefix or ".." in base_prefix.split("/")):
         raise ValueError(f"非法的目标目录前缀（不允许含 .. 或冒号）：{path!r}")
+    scope_c = _norm_platform_path(scope_dir)
+    if scope_c and (":" in scope_c or ".." in scope_c.split("/")):
+        raise ValueError(f"非法的同步范围目录（不允许含 .. 或冒号）：{scope_dir!r}")
+    only_list = _parse_only_files(only_files)
     if layout_c == "single" and not file_id:
         raise ValueError("单文件同步模式必须指定目标 file_id")
     gv_c = game_version.strip() if isinstance(game_version, str) and game_version.strip() else None
@@ -100,6 +131,9 @@ def validate_sync_options(
         "mode": mode_c,
         "layout": layout_c,
         "path_prefix": base_prefix,
+        "scope_dir": scope_c,
+        "include_subdirs": bool(include_subdirs),
+        "only_files": only_list,
         "file_id": int(file_id) if file_id else None,
         "migrate_translations": migrate_c,
         "migrated_stage": mstage_c,
@@ -113,6 +147,148 @@ def _in_prefix(full_name: str, prefix: str) -> bool:
     if not prefix:
         return True
     return full_name == prefix or full_name.startswith(prefix + "/")
+
+
+def _in_scope(rel_path: str, scope_dir: str, include_subdirs: bool) -> bool:
+    """判断相对路径是否落在指定目录范围内。
+
+    - `scope_dir=""` + `include_subdirs=True`：全部目录（含子目录）
+    - `scope_dir=""` + `include_subdirs=False`：仅根目录文件（不含任何子目录）
+    - `scope_dir="js"` + `include_subdirs=True`：`js/` 及其全部子目录
+    - `scope_dir="js"` + `include_subdirs=False`：仅 `js/` 当前层直属文件（不含 `js/sub/...`）
+    """
+    rel = _norm_platform_path(rel_path)
+    if not rel:
+        return False
+    sdir = _norm_platform_path(scope_dir)
+    parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    if include_subdirs:
+        if not sdir:
+            return True
+        return parent == sdir or parent.startswith(sdir + "/") or rel == sdir
+    return parent == sdir
+
+
+def _matches_only_files(
+    source_rel: str,
+    platform_rel: str,
+    only_files: list[str],
+    *,
+    include_subdirs: bool,
+) -> bool:
+    if not only_files:
+        return True
+    cands = {_norm_platform_path(source_rel), _norm_platform_path(platform_rel)}
+    for pat in only_files:
+        for c in cands:
+            if not c:
+                continue
+            if c == pat:
+                return True
+            if c.startswith(pat + "/"):
+                rest = c[len(pat) + 1 :]
+                if include_subdirs or "/" not in rest:
+                    return True
+    return False
+
+
+# ---------------------------------------------------------- 客户端级短周期词条快照缓存
+# 挂在 ParaTranzClient 实例生命周期上（WeakKeyDictionary，不跨测试污染、不泄漏内存），
+# 每次命中前都与最新 `list_files()` 返回的 FileItem 指纹逐项核对，任一统计或 hash 变动即自动失效。
+_SYNC_CACHE_TTL_SEC = 300.0
+_SYNC_CACHE_MAX_FILES = 20_000
+
+
+def _file_fingerprint(pf: FileItem) -> tuple[Any, ...]:
+    return (
+        pf.name,
+        pf.hash or "",
+        int(pf.total or 0),
+        int(pf.translated or 0),
+        int(pf.checked or 0),
+        int(pf.reviewed or 0),
+        int(pf.disputed or 0),
+        int(pf.hidden or 0),
+        int(pf.locked or 0),
+        int(pf.words or 0),
+    )
+
+
+class _ClientStringsCache:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # file_id -> (ts, fingerprint, rows)
+        self._entries: dict[int, tuple[float, tuple[Any, ...], list[StringItem]]] = {}
+
+    def get(self, fid: int, fp: tuple[Any, ...], *, now: float) -> list[StringItem] | None:
+        with self._lock:
+            hit = self._entries.get(fid)
+            if hit is None:
+                return None
+            ts, cached_fp, rows = hit
+            if (now - ts) > _SYNC_CACHE_TTL_SEC or cached_fp != fp:
+                self._entries.pop(fid, None)
+                return None
+            return list(rows)
+
+    def put_many(self, items: list[tuple[int, tuple[Any, ...], list[StringItem]]], *, now: float) -> None:
+        if not items:
+            return
+        with self._lock:
+            for fid, fp, rows in items:
+                self._entries[fid] = (now, fp, list(rows))
+            if len(self._entries) > _SYNC_CACHE_MAX_FILES:
+                # 清理最旧的一批，防止长期驻留进程缓存无限增长
+                ordered = sorted(self._entries.items(), key=lambda kv: kv[1][0])
+                for old_fid, _ in ordered[: len(self._entries) - _SYNC_CACHE_MAX_FILES]:
+                    self._entries.pop(old_fid, None)
+
+    def invalidate(self, file_ids: list[int] | None = None) -> None:
+        with self._lock:
+            if file_ids is None:
+                self._entries.clear()
+                return
+            for fid in file_ids:
+                self._entries.pop(int(fid), None)
+
+
+_CLIENT_CACHES_LOCK = threading.Lock()
+_CLIENT_CACHES: weakref.WeakKeyDictionary[Any, _ClientStringsCache] = weakref.WeakKeyDictionary()
+
+
+def _cache_for_client(client: Any) -> _ClientStringsCache | None:
+    try:
+        with _CLIENT_CACHES_LOCK:
+            cache = _CLIENT_CACHES.get(client)
+            if cache is None:
+                cache = _ClientStringsCache()
+                _CLIENT_CACHES[client] = cache
+            return cache
+    except TypeError:
+        return None
+
+
+def invalidate_sync_cache(client: Any, file_ids: list[int] | None = None) -> None:
+    """清空或定向失效指定客户端的版本同步词条快照缓存。"""
+    try:
+        with _CLIENT_CACHES_LOCK:
+            cache = _CLIENT_CACHES.get(client)
+    except TypeError:
+        return
+    if cache is not None:
+        cache.invalidate(file_ids)
+
+
+def _hash_matches_file(pf: FileItem, entries: list[dict[str, Any]]) -> bool:
+    """若平台文件 `hash` 为 32 位 MD5 或 64 位 SHA-256，且总条数与字节哈希完全一致，可免拉词条直接判无变化。"""
+    h = (pf.hash or "").strip().lower()
+    if len(h) not in (32, 64) or int(pf.total or 0) != len(entries):
+        return False
+    if not all(c in "0123456789abcdef" for c in h):
+        return False
+    blob = export_paratranz_array(entries)
+    digest = hashlib.md5(blob).hexdigest() if len(h) == 32 else hashlib.sha256(blob).hexdigest()  # noqa: S324
+    return digest == h
 
 
 def _upload_filename(platform_name: str) -> str:
@@ -286,6 +462,11 @@ class SyncPlan:
     project: ProjectInfo
     detected_version: dict[str, str]
     validation: dict[str, Any]
+    scope_dir: str = ""
+    include_subdirs: bool = True
+    only_files: list[str] = field(default_factory=list)
+    skipped_out_of_scope_files: int = 0
+    perf: dict[str, Any] = field(default_factory=dict)
     file_plans: list[FileSyncPlan] = field(default_factory=list)
     skipped_ungrouped: int = 0
     tm_backup_rows: list[tuple[str, str, float]] = field(default_factory=list)
@@ -390,12 +571,17 @@ class SyncPlan:
             "mode": self.mode,
             "layout": self.layout,
             "path": self.path_prefix,
+            "scope_dir": self.scope_dir,
+            "include_subdirs": self.include_subdirs,
+            "only_files": list(self.only_files),
+            "skipped_out_of_scope_files": self.skipped_out_of_scope_files,
             "file_id": self.file_id,
             "migrate_translations": self.migrate_translations,
             "migrated_stage": self.migrated_stage,
             "original_change_policy": self.original_change_policy,
             "delete_removed_files": self.delete_removed_files,
             "destructive": destructive,
+            "perf": dict(self.perf),
             "current_version": {
                 "game_version": self.project.game_version,
                 "project_version": self.project.project_version,
@@ -415,43 +601,184 @@ class SyncPlan:
         }
 
 
-def _fetch_files_strings(
+def _fetch_bulk_project_strings(
     client: ParaTranzClient,
-    file_ids: list[int],
+    need_count: int,
     *,
     cancel_check: Callable[[], bool] | None = None,
     log: Callable[[str], None] | None = None,
-) -> dict[int, list[StringItem]]:
-    """并发拉取一批平台文件的全量词条（受全局令牌桶限流保护）。
+) -> dict[int, list[StringItem]] | None:
+    """尝试通过 `GET /projects/{id}/strings` 并发分页一次性拉全项目词条并按 `file_id` 分桶。
 
-    单文件拉取失败必须上抛，绝不能当成「0 条词条」继续对比（那会把整个文件误判为全新）。
+    大项目（数千小文件）下比逐文件 `get_file_strings` 少 8~80 倍请求数。
+    若探测页缺少 `pageCount` / `file_id`、实际总页数不比逐文件少、或翻页返回重复 ID，
+    返回 `None` 让上层无损回退到逐文件拉取。
     """
-    uniq = list(dict.fromkeys(int(fid) for fid in file_ids))
-    if not uniq:
+    if cancel_check and cancel_check():
+        raise RuntimeError("版本同步在读取平台现状阶段已取消")
+    first_rows, meta = client.page_strings(page=1, page_size=500)
+    page_count_raw = meta.get("pageCount")
+    if page_count_raw is None:
+        return None
+    page_count = int(page_count_raw)
+    if first_rows and any(s.file_id is None for s in first_rows):
+        return None
+    if page_count <= 0:
         return {}
-    out: dict[int, list[StringItem]] = {}
-    workers = max(1, min(6, len(uniq)))
-    if workers == 1:
-        for fid in uniq:
-            if cancel_check and cancel_check():
-                raise RuntimeError("版本同步在读取平台现状阶段已取消")
-            out[fid] = client.get_file_strings(fid)
-        return out
+    # 已经花了 1 次请求，如果剩余页数并不比逐文件少，直接回退逐文件拉取
+    if (page_count - 1) >= need_count:
+        return None
 
-    done = 0
+    by_fid: dict[int, list[StringItem]] = {}
+    seen_ids: set[int] = set()
+    for s in first_rows:
+        if s.id in seen_ids:
+            continue
+        seen_ids.add(s.id)
+        if s.file_id is not None:
+            by_fid.setdefault(int(s.file_id), []).append(s)
+
+    if page_count == 1:
+        return by_fid
+
+    if log:
+        log(f"启用全量并发分页拉取平台词条（共 {page_count} 页，相比逐文件拉取 {need_count} 次大幅提速）…")
+
+    pages = list(range(2, page_count + 1))
+    workers = max(1, min(8, len(pages)))
+    done_pages = 1
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(client.get_file_strings, fid): fid for fid in uniq}
+        futs = {pool.submit(client.page_strings, page=p, page_size=500): p for p in pages}
         for fut in as_completed(futs):
             if cancel_check and cancel_check():
                 for pending in futs:
                     pending.cancel()
                 raise RuntimeError("版本同步在读取平台现状阶段已取消")
-            fid = futs[fut]
-            out[fid] = fut.result()
-            done += 1
-            if log and (done == len(uniq) or done % 25 == 0):
-                log(f"已读取平台文件词条 {done}/{len(uniq)}…")
-    return out
+            rows, _ = fut.result()
+            if rows:
+                fresh = [s for s in rows if s.id not in seen_ids]
+                if not fresh:
+                    # 平台翻页异常（反复回同一页），安全中止并回退逐文件拉取
+                    for pending in futs:
+                        pending.cancel()
+                    return None
+                for s in fresh:
+                    if s.file_id is None:
+                        for pending in futs:
+                            pending.cancel()
+                        return None
+                    seen_ids.add(s.id)
+                    by_fid.setdefault(int(s.file_id), []).append(s)
+            done_pages += 1
+            if log and (done_pages == page_count or done_pages % 25 == 0):
+                log(f"已批量读取平台词条 {done_pages}/{page_count} 页…")
+    return by_fid
+
+
+def _fetch_files_strings(
+    client: ParaTranzClient,
+    file_ids: list[int],
+    *,
+    platform_files: list[FileItem] | None = None,
+    use_cache: bool = True,
+    cancel_check: Callable[[], bool] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> tuple[dict[int, list[StringItem]], dict[str, Any]]:
+    """智能拉取一批平台文件的全量词条（快照缓存 + 自适应批量分页 / 并发逐文件）。
+
+    单文件拉取失败必须上抛，绝不能当成「0 条词条」继续对比（那会把整个文件误判为全新）。
+    """
+    uniq = list(dict.fromkeys(int(fid) for fid in file_ids))
+    perf: dict[str, Any] = {
+        "requested_files": len(uniq),
+        "cache_hits": 0,
+        "fetched_files": 0,
+        "fetch_strategy": "none",
+    }
+    if not uniq:
+        return {}, perf
+
+    pf_by_id: dict[int, FileItem] = {int(f.id): f for f in (platform_files or [])}
+    cache = _cache_for_client(client) if use_cache else None
+    now = time.monotonic()
+
+    out: dict[int, list[StringItem]] = {}
+    missing: list[int] = []
+    for fid in uniq:
+        pf = pf_by_id.get(fid)
+        if cache is not None and pf is not None:
+            hit = cache.get(fid, _file_fingerprint(pf), now=now)
+            if hit is not None:
+                out[fid] = hit
+                perf["cache_hits"] += 1
+                continue
+        missing.append(fid)
+
+    if not missing:
+        perf["fetch_strategy"] = "cache"
+        if log:
+            log(f"命中平台快照缓存（{perf['cache_hits']} 个文件状态未变，免重复拉取）")
+        return out, perf
+
+    # 判断是否探测全量并发分页：仅花 1 次请求探测真实 pageCount，若总页数明显少于逐文件数即启用，否则无损回退
+    total_proj_strings = sum(max(0, int(f.total or 0)) for f in (platform_files or []))
+    est_500_pages = max(1, (total_proj_strings + 499) // 500) if total_proj_strings > 0 else 0
+    if len(missing) >= 12 and total_proj_strings > 0 and len(missing) > est_500_pages + 2:
+        bulk = _fetch_bulk_project_strings(
+            client,
+            len(missing),
+            cancel_check=cancel_check,
+            log=log,
+        )
+        if bulk is not None:
+            perf["fetch_strategy"] = "bulk_pages"
+            perf["fetched_files"] = len(missing)
+            for fid in missing:
+                out[fid] = bulk.get(fid, [])
+            if cache is not None and platform_files:
+                cache_now = time.monotonic()
+                cache.put_many(
+                    [(int(pf.id), _file_fingerprint(pf), bulk.get(int(pf.id), [])) for pf in platform_files],
+                    now=cache_now,
+                )
+            return out, perf
+
+    perf["fetch_strategy"] = "per_file"
+    perf["fetched_files"] = len(missing)
+    workers = max(1, min(8, len(missing)))
+    fetched_pairs: list[tuple[int, tuple[Any, ...], list[StringItem]]] = []
+
+    if workers == 1:
+        for fid in missing:
+            if cancel_check and cancel_check():
+                raise RuntimeError("版本同步在读取平台现状阶段已取消")
+            rows = client.get_file_strings(fid)
+            out[fid] = rows
+            pf = pf_by_id.get(fid)
+            if cache is not None and pf is not None:
+                fetched_pairs.append((fid, _file_fingerprint(pf), rows))
+    else:
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(client.get_file_strings, fid): fid for fid in missing}
+            for fut in as_completed(futs):
+                if cancel_check and cancel_check():
+                    for pending in futs:
+                        pending.cancel()
+                    raise RuntimeError("版本同步在读取平台现状阶段已取消")
+                fid = futs[fut]
+                rows = fut.result()
+                out[fid] = rows
+                pf = pf_by_id.get(fid)
+                if cache is not None and pf is not None:
+                    fetched_pairs.append((fid, _file_fingerprint(pf), rows))
+                done += 1
+                if log and (done == len(missing) or done % 25 == 0):
+                    log(f"已读取平台文件词条 {done}/{len(missing)}…")
+
+    if cache is not None and fetched_pairs:
+        cache.put_many(fetched_pairs, now=time.monotonic())
+    return out, perf
 
 
 def plan_version_sync(
@@ -462,20 +789,28 @@ def plan_version_sync(
     mode: str = "incremental",
     layout: str = "mirror",
     path: str = "",
+    scope_dir: str = "",
+    include_subdirs: bool = True,
+    only_files: Any = None,
     file_id: int | None = None,
     migrate_translations: str = "cross_file",
     migrated_stage: str = "preserve",
     original_change_policy: str = "keep_disputed",
     delete_removed_files: bool = False,
     force: bool = False,
+    use_cache: bool = True,
     cancel_check: Callable[[], bool] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> SyncPlan:
     """分析新版提取结果与 ParaTranz 平台现状的精确差异与译文迁移计划（纯只读）。"""
+    t0 = time.monotonic()
     opts = validate_sync_options(
         mode=mode,
         layout=layout,
         path=path,
+        scope_dir=scope_dir,
+        include_subdirs=include_subdirs,
+        only_files=only_files,
         file_id=file_id,
         migrate_translations=migrate_translations,
         migrated_stage=migrated_stage,
@@ -484,6 +819,9 @@ def plan_version_sync(
     mode = opts["mode"]
     layout = opts["layout"]
     base_prefix = opts["path_prefix"]
+    scope_dir = opts["scope_dir"]
+    include_subdirs = opts["include_subdirs"]
+    only_list: list[str] = opts["only_files"]
     file_id = opts["file_id"]
     migrate_translations = opts["migrate_translations"]
     migrated_stage = opts["migrated_stage"]
@@ -509,6 +847,8 @@ def plan_version_sync(
     targets: dict[str, dict[str, Any]] = {}
     removed_platform_files: list[FileItem] = []
     skipped_ungrouped = 0
+    skipped_out_of_scope_files = 0
+    has_scope_filter = bool(scope_dir or not include_subdirs or only_list)
 
     if layout == "single":
         if not file_id:
@@ -534,8 +874,15 @@ def plan_version_sync(
                 continue
             p_obj = Path(rel)
             rel_dir = "" if p_obj.parent.as_posix() in ("", ".") else p_obj.parent.as_posix()
-            target_dir = "/".join(seg for seg in (base_prefix, rel_dir) if seg)
             fname = f"{p_obj.name}.json"
+            rel_platform = f"{rel_dir}/{fname}" if rel_dir else fname
+            if has_scope_filter:
+                if not _in_scope(rel, scope_dir, include_subdirs) or not _matches_only_files(
+                    rel, rel_platform, only_list, include_subdirs=include_subdirs
+                ):
+                    skipped_out_of_scope_files += 1
+                    continue
+            target_dir = "/".join(seg for seg in (base_prefix, rel_dir) if seg)
             full_name = f"{target_dir}/{fname}" if target_dir else fname
             targets[full_name] = {
                 "source_rel": rel,
@@ -546,20 +893,60 @@ def plan_version_sync(
             }
         for pf in platform_files:
             pnorm = _norm_platform_path(pf.name)
-            if _in_prefix(pnorm, base_prefix) and pnorm not in targets:
-                removed_platform_files.append(pf)
+            if not _in_prefix(pnorm, base_prefix) or pnorm in targets:
+                continue
+            p_rel = (
+                pnorm[len(base_prefix) + 1 :]
+                if (base_prefix and pnorm.startswith(base_prefix + "/"))
+                else pnorm
+            )
+            if has_scope_filter:
+                src_guess = p_rel[:-5] if p_rel.lower().endswith(".json") else p_rel
+                if not _in_scope(p_rel, scope_dir, include_subdirs) or not _matches_only_files(
+                    src_guess, p_rel, only_list, include_subdirs=include_subdirs
+                ):
+                    continue
+            removed_platform_files.append(pf)
 
-    # 拉取需要比对或迁移/备份的平台文件词条
-    need_fetch_ids: list[int] = [
-        t["platform_file"].id for t in targets.values() if t["platform_file"] is not None
-    ]
+        if has_scope_filter and not targets and not removed_platform_files:
+            scope_desc = scope_dir or "(根目录)"
+            raise ValueError(
+                f"当前同步范围（目录={scope_desc}，包含子目录={'是' if include_subdirs else '否'}）"
+                "内没有匹配到任何提取文件或平台文件，请检查范围设置"
+            )
+
+    # 先按平台文件字节哈希快筛完全未变的文件（零网络拉取）
+    hash_skipped_names: set[str] = set()
+    need_fetch_ids: list[int] = []
+    for full_name, spec in targets.items():
+        pf = spec["platform_file"]
+        if pf is None:
+            continue
+        if _hash_matches_file(pf, spec["entries"]):
+            hash_skipped_names.add(full_name)
+        else:
+            need_fetch_ids.append(pf.id)
+
     if removed_platform_files and (migrate_translations == "cross_file" or delete_removed_files):
         need_fetch_ids.extend(pf.id for pf in removed_platform_files)
 
-    if log and need_fetch_ids:
-        log(f"正在读取 {len(need_fetch_ids)} 个平台文件的现有词条以计算差异…")
-    existing_by_fid = _fetch_files_strings(
-        client, need_fetch_ids, cancel_check=cancel_check, log=log
+    if log and (need_fetch_ids or hash_skipped_names):
+        parts = []
+        if hash_skipped_names:
+            parts.append(f"哈希快筛跳过 {len(hash_skipped_names)} 个未变文件")
+        if need_fetch_ids:
+            parts.append(f"需核对 {len(need_fetch_ids)} 个平台文件")
+        if skipped_out_of_scope_files:
+            parts.append(f"范围外跳过 {skipped_out_of_scope_files} 个提取文件")
+        log("差异分析准备：" + "，".join(parts) + "…")
+
+    existing_by_fid, fetch_perf = _fetch_files_strings(
+        client,
+        need_fetch_ids,
+        platform_files=platform_files,
+        use_cache=use_cache,
+        cancel_check=cancel_check,
+        log=log,
     )
 
     # 第一遍：按文件拆出新增/消失/原文变化/上下文变化，同时构建迁移池与 TM 备份池
@@ -598,6 +985,22 @@ def plan_version_sync(
             )
             file_plans.append(fp)
             pending_migration_targets.append((fp, entries))
+            continue
+
+        if full_name in hash_skipped_names:
+            file_plans.append(
+                FileSyncPlan(
+                    action="unchanged",
+                    full_name=full_name,
+                    source_rel=spec["source_rel"],
+                    target_dir=spec["target_dir"],
+                    filename=_upload_filename(pf.name),
+                    file_id=pf.id,
+                    entries=entries,
+                    unchanged_keys=len(entries),
+                    existing_count=len(entries),
+                )
+            )
             continue
 
         old_rows = existing_by_fid.get(pf.id, [])
@@ -740,11 +1143,22 @@ def plan_version_sync(
                         }
                         break
 
+    plan_elapsed = round(time.monotonic() - t0, 2)
+    perf_summary = {
+        **fetch_perf,
+        "hash_skipped": len(hash_skipped_names),
+        "elapsed_seconds": plan_elapsed,
+    }
     return SyncPlan(
         extraction_id=extraction_id,
         mode=mode,
         layout=layout,
         path_prefix=base_prefix,
+        scope_dir=scope_dir,
+        include_subdirs=include_subdirs,
+        only_files=only_list,
+        skipped_out_of_scope_files=skipped_out_of_scope_files,
+        perf=perf_summary,
         file_id=int(file_id) if file_id else None,
         migrate_translations=migrate_translations,
         migrated_stage=migrated_stage,
@@ -768,6 +1182,9 @@ def execute_version_sync(
     mode: str = "incremental",
     layout: str = "mirror",
     path: str = "",
+    scope_dir: str = "",
+    include_subdirs: bool = True,
+    only_files: Any = None,
     file_id: int | None = None,
     migrate_translations: str = "cross_file",
     migrated_stage: str = "preserve",
@@ -776,6 +1193,7 @@ def execute_version_sync(
     game_version: str | None = None,
     project_version: str | None = None,
     force: bool = False,
+    use_cache: bool = True,
     dry_run: bool = True,
     cancel_check: Callable[[], bool] | None = None,
     log: Callable[[str, str], None] | None = None,
@@ -790,6 +1208,9 @@ def execute_version_sync(
         mode=mode,
         layout=layout,
         path=path,
+        scope_dir=scope_dir,
+        include_subdirs=include_subdirs,
+        only_files=only_files,
         file_id=file_id,
         migrate_translations=migrate_translations,
         migrated_stage=migrated_stage,
@@ -804,12 +1225,16 @@ def execute_version_sync(
         mode=opts["mode"],
         layout=opts["layout"],
         path=opts["path_prefix"],
+        scope_dir=opts["scope_dir"],
+        include_subdirs=opts["include_subdirs"],
+        only_files=opts["only_files"],
         file_id=opts["file_id"],
         migrate_translations=opts["migrate_translations"],
         migrated_stage=opts["migrated_stage"],
         original_change_policy=opts["original_change_policy"],
         delete_removed_files=delete_removed_files,
         force=force,
+        use_cache=use_cache,
         cancel_check=cancel_check,
         log=lambda m: _log(m, "info"),
     )
@@ -854,194 +1279,274 @@ def execute_version_sync(
     updated_files: list[dict[str, Any]] = []
     deleted_files: list[dict[str, Any]] = []
     failed_files: list[dict[str, str]] = []
+    mutated_fids: list[int] = []
     migrated_written = 0
     original_policy_applied = 0
     strings_removed_actual = 0
     cancelled = False
+    cancel_ev = threading.Event()
+    res_lock = threading.Lock()
 
-    # 2. 新建文件（5 字段数组直接带上无损迁移的译文与 stage，真实平台实测原生保留）
+    def _is_cancelled() -> bool:
+        if cancel_ev.is_set():
+            return True
+        if cancel_check and cancel_check():
+            cancel_ev.set()
+            return True
+        return False
+
+    # 2. 并发新建文件（5 字段数组直接带上无损迁移的译文与 stage，真实平台实测原生保留）
     to_create = [fp for fp in plan.file_plans if fp.action == "create"]
-    for i, fp in enumerate(to_create, 1):
-        if cancel_check and cancel_check():
-            cancelled = True
-            _log("收到取消信号，停止后续新建文件", "warn")
-            break
-        rows_payload = []
-        for e in fp.entries:
-            mig = fp.migrated.get(e["key"])
-            if mig:
-                rows_payload.append({
-                    **e,
-                    "translation": mig["translation"],
-                    "stage": mig["stage"],
-                })
-            else:
-                rows_payload.append(e)
-        blob = export_paratranz_array(rows_payload)
-        try:
-            fobj = client.create_file(fp.filename, blob, path=fp.target_dir)
-            created_files.append({
-                "id": fobj.id,
-                "name": fobj.name,
-                "entries": len(fp.entries),
-                "migrated": len(fp.migrated),
-            })
-            migrated_written += len(fp.migrated)
-            if i == 1 or i % 10 == 0 or i == len(to_create):
-                _log(f"新建文件 {i}/{len(to_create)}：{fobj.name}（{len(fp.entries)} 条，迁移 {len(fp.migrated)} 条）")
-        except Exception as exc:  # noqa: BLE001 - 单文件失败记入报告，不阻断其余文件
-            failed_files.append({"file": fp.full_name, "action": "create", "error": str(exc)})
-            _log(f"新建文件失败 {fp.full_name}：{exc}", "error")
-
-    # 3. 更新共有文件（增/改/按模式减量 + 迁移回填 + 原文变更策略落地）
-    to_update = [fp for fp in plan.file_plans if fp.action == "update"]
-    inc_flag = plan.mode == "incremental"
-    for i, fp in enumerate(to_update, 1):
-        if cancel_check and cancel_check():
-            cancelled = True
-            _log("收到取消信号，停止后续更新文件", "warn")
-            break
-        assert fp.file_id is not None
-        blob = export_paratranz_array(fp.entries)
-        try:
-            res = client.update_file_raw(
-                fp.file_id,
-                fp.filename,
-                blob,
-                incremental=inc_flag,
-                # 只要本文件存在计划内变更，强制 skip_hash=True，防止先 incremental 后 sync 被哈希短路
-                skip_hash=True,
-            )
-            rev = res.get("revision") or {}
-            file_migrated = 0
-            file_policy_edits = 0
-            file_extra_deleted = 0
-
-            # 需要回填迁移译文、应用原文变更策略、或在 sync 模式下核对删减时，回读该文件词条
-            need_post = bool(
-                fp.migrated
-                or (fp.changed_originals and plan.original_change_policy != "keep_untranslated")
-                or (plan.mode == "sync" and fp.removed_keys)
-            )
-            if need_post:
-                after_rows = client.get_file_strings(fp.file_id)
-                after_by_key = {s.key: s for s in after_rows}
-                edits: list[dict[str, Any]] = []
-                ledger_entries: list[tuple[int, str, str]] = []
-
-                # 3a. 回填无损迁移的译文（仅写空译文/stage=0，绝不覆盖并发人工译文）
-                for k, mig in fp.migrated.items():
-                    cur = after_by_key.get(k)
-                    if cur is None:
-                        continue
-                    if (cur.translation or "").strip() or int(cur.stage) != 0:
-                        continue
-                    edits.append({
-                        "id": cur.id,
+    if to_create:
+        def _create_one(fp: FileSyncPlan) -> tuple[FileSyncPlan, FileItem | None, Exception | None, bool]:
+            if _is_cancelled():
+                return fp, None, None, True
+            rows_payload = []
+            for e in fp.entries:
+                mig = fp.migrated.get(e["key"])
+                if mig:
+                    rows_payload.append({
+                        **e,
                         "translation": mig["translation"],
                         "stage": mig["stage"],
                     })
-                    ledger_entries.append((cur.id, "migrated", f"{mig['source']}:{k}"))
-                    file_migrated += 1
+                else:
+                    rows_payload.append(e)
+            blob = export_paratranz_array(rows_payload)
+            try:
+                fobj = client.create_file(fp.filename, blob, path=fp.target_dir)
+                return fp, fobj, None, False
+            except Exception as exc:  # noqa: BLE001 - 单文件失败记入报告，不阻断其余文件
+                return fp, None, exc, False
 
-                # 3b. 原文变更后的阶段/译文策略
-                if plan.original_change_policy != "keep_untranslated":
-                    for ch in fp.changed_originals:
-                        if not ch["had_translation"]:
-                            continue
-                        cur = after_by_key.get(ch["key"])
+        c_workers = max(1, min(6, len(to_create)))
+        done_c = 0
+        with ThreadPoolExecutor(max_workers=c_workers) as pool:
+            futs = [pool.submit(_create_one, fp) for fp in to_create]
+            for fut in as_completed(futs):
+                fp, fobj, exc, was_cancelled = fut.result()
+                if was_cancelled:
+                    cancelled = True
+                    continue
+                done_c += 1
+                if exc is not None:
+                    failed_files.append({"file": fp.full_name, "action": "create", "error": str(exc)})
+                    _log(f"新建文件失败 {fp.full_name}：{exc}", "error")
+                elif fobj is not None:
+                    mutated_fids.append(int(fobj.id))
+                    created_files.append({
+                        "id": fobj.id,
+                        "name": fobj.name,
+                        "entries": len(fp.entries),
+                        "migrated": len(fp.migrated),
+                    })
+                    migrated_written += len(fp.migrated)
+                    if done_c == 1 or done_c % 10 == 0 or done_c == len(to_create):
+                        _log(
+                            f"新建文件 {done_c}/{len(to_create)}：{fobj.name}"
+                            f"（{len(fp.entries)} 条，迁移 {len(fp.migrated)} 条）"
+                        )
+        if cancelled:
+            _log("收到取消信号，已停止后续新建文件", "warn")
+
+    # 3. 并发更新共有文件（增/改/按模式减量 + 迁移回填 + 原文变更策略落地）
+    to_update = [fp for fp in plan.file_plans if fp.action == "update"]
+    inc_flag = plan.mode == "incremental"
+    if to_update and not cancelled and not _is_cancelled():
+        def _update_one(fp: FileSyncPlan) -> dict[str, Any]:
+            if _is_cancelled():
+                return {"cancelled": True, "fp": fp}
+            assert fp.file_id is not None
+            blob = export_paratranz_array(fp.entries)
+            try:
+                res = client.update_file_raw(
+                    fp.file_id,
+                    fp.filename,
+                    blob,
+                    incremental=inc_flag,
+                    # 只要本文件存在计划内变更，强制 skip_hash=True，防止先 incremental 后 sync 被哈希短路
+                    skip_hash=True,
+                )
+                rev = res.get("revision") or {}
+                file_migrated = 0
+                file_policy_edits = 0
+                file_extra_deleted = 0
+
+                # 需要回填迁移译文、应用原文变更策略、或在 sync 模式下核对删减时，回读该文件词条
+                need_post = bool(
+                    fp.migrated
+                    or (fp.changed_originals and plan.original_change_policy != "keep_untranslated")
+                    or (plan.mode == "sync" and fp.removed_keys)
+                )
+                if need_post:
+                    after_rows = client.get_file_strings(fp.file_id)
+                    after_by_key = {s.key: s for s in after_rows}
+                    edits: list[dict[str, Any]] = []
+                    ledger_entries: list[tuple[int, str, str]] = []
+
+                    # 3a. 回填无损迁移的译文（仅写空译文/stage=0，绝不覆盖并发人工译文）
+                    for k, mig in fp.migrated.items():
+                        cur = after_by_key.get(k)
                         if cur is None:
                             continue
-                        if plan.original_change_policy == "keep_disputed":
-                            edits.append({
-                                "id": cur.id,
-                                "translation": ch["old_translation"],
-                                "stage": int(Stage.DISPUTED),
-                            })
-                            ledger_entries.append((cur.id, "orig_changed_disputed", ch["key"]))
-                            file_policy_edits += 1
-                        elif plan.original_change_policy == "reset_untranslated":
-                            edits.append({
-                                "id": cur.id,
-                                "translation": "",
-                                "stage": int(Stage.UNTRANSLATED),
-                            })
-                            ledger_entries.append((cur.id, "orig_changed_reset", ch["key"]))
-                            file_policy_edits += 1
+                        if (cur.translation or "").strip() or int(cur.stage) != 0:
+                            continue
+                        edits.append({
+                            "id": cur.id,
+                            "translation": mig["translation"],
+                            "stage": mig["stage"],
+                        })
+                        ledger_entries.append((cur.id, "migrated", f"{mig['source']}:{k}"))
+                        file_migrated += 1
 
-                if edits:
-                    client.batch_edit_strings(edits)
-                    migrated_written += file_migrated
-                    original_policy_applied += file_policy_edits
-                    if store is not None:
-                        for sid, act, det in ledger_entries:
-                            store.ledger_mark(
-                                "version_sync",
-                                str(sid),
-                                act,
-                                det,
-                                replace=True,
-                                project=client.project_id,
-                                file_id=fp.file_id,
-                            )
+                    # 3b. 原文变更后的阶段/译文策略
+                    if plan.original_change_policy != "keep_untranslated":
+                        for ch in fp.changed_originals:
+                            if not ch["had_translation"]:
+                                continue
+                            cur = after_by_key.get(ch["key"])
+                            if cur is None:
+                                continue
+                            if plan.original_change_policy == "keep_disputed":
+                                edits.append({
+                                    "id": cur.id,
+                                    "translation": ch["old_translation"],
+                                    "stage": int(Stage.DISPUTED),
+                                })
+                                ledger_entries.append((cur.id, "orig_changed_disputed", ch["key"]))
+                                file_policy_edits += 1
+                            elif plan.original_change_policy == "reset_untranslated":
+                                edits.append({
+                                    "id": cur.id,
+                                    "translation": "",
+                                    "stage": int(Stage.UNTRANSLATED),
+                                })
+                                ledger_entries.append((cur.id, "orig_changed_reset", ch["key"]))
+                                file_policy_edits += 1
 
-                # 3c. sync 模式兜底：若平台 update_file 后仍有计划删除的旧 key 残留，显式批量删除
-                # 删减计数以回读实证为准（平台 revision.remove 在 incremental=true 时也可能报非零，不可轻信）
-                file_removed_actual = 0
-                if plan.mode == "sync" and fp.removed_keys:
-                    removed_set = set(fp.removed_keys)
-                    leftover_ids = [s.id for s in after_rows if s.key in removed_set]
-                    if leftover_ids:
-                        file_extra_deleted = client.batch_delete_strings(leftover_ids)
-                    file_removed_actual = max(0, len(fp.removed_keys) - len(leftover_ids)) + file_extra_deleted
-                    strings_removed_actual += file_removed_actual
-            else:
-                file_removed_actual = 0
+                    if edits:
+                        client.batch_edit_strings(edits)
+                        if store is not None:
+                            for sid, act, det in ledger_entries:
+                                store.ledger_mark(
+                                    "version_sync",
+                                    str(sid),
+                                    act,
+                                    det,
+                                    replace=True,
+                                    project=client.project_id,
+                                    file_id=fp.file_id,
+                                )
 
-            updated_files.append({
-                "id": fp.file_id,
-                "name": fp.full_name,
-                "status": res.get("status"),
-                "added": len(fp.added_keys),
-                "changed_original": len(fp.changed_originals),
-                "removed": file_removed_actual,
-                "migrated": file_migrated,
-                "policy_edits": file_policy_edits,
-                "revision": rev,
-            })
-            if i == 1 or i % 10 == 0 or i == len(to_update):
-                _log(
-                    f"更新文件 {i}/{len(to_update)}：{fp.full_name}"
-                    f"（+{len(fp.added_keys)} / 改{len(fp.changed_originals)}"
-                    + (f" / 删{len(fp.removed_keys)}" if plan.mode == "sync" and fp.removed_keys else "")
-                    + (f" / 迁移{file_migrated}" if file_migrated else "")
-                    + "）"
-                )
-        except Exception as exc:  # noqa: BLE001
-            failed_files.append({"file": fp.full_name, "action": "update", "error": str(exc)})
-            _log(f"更新文件失败 {fp.full_name}：{exc}", "error")
+                    # 3c. sync 模式兜底：若平台 update_file 后仍有计划删除的旧 key 残留，显式批量删除
+                    # 删减计数以回读实证为准（平台 revision.remove 在 incremental=true 时也可能报非零，不可轻信）
+                    file_removed_actual = 0
+                    if plan.mode == "sync" and fp.removed_keys:
+                        removed_set = set(fp.removed_keys)
+                        leftover_ids = [s.id for s in after_rows if s.key in removed_set]
+                        if leftover_ids:
+                            file_extra_deleted = client.batch_delete_strings(leftover_ids)
+                        file_removed_actual = max(0, len(fp.removed_keys) - len(leftover_ids)) + file_extra_deleted
+                else:
+                    file_removed_actual = 0
 
-    # 4. 删除已移除的平台文件（仅当用户显式开启 delete_removed_files）
+                return {
+                    "ok": True,
+                    "fp": fp,
+                    "record": {
+                        "id": fp.file_id,
+                        "name": fp.full_name,
+                        "status": res.get("status"),
+                        "added": len(fp.added_keys),
+                        "changed_original": len(fp.changed_originals),
+                        "removed": file_removed_actual,
+                        "migrated": file_migrated,
+                        "policy_edits": file_policy_edits,
+                        "revision": rev,
+                    },
+                    "file_migrated": file_migrated,
+                    "file_policy_edits": file_policy_edits,
+                    "file_removed_actual": file_removed_actual,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "fp": fp, "error": str(exc)}
+
+        u_workers = max(1, min(4, len(to_update)))
+        done_u = 0
+        with ThreadPoolExecutor(max_workers=u_workers) as pool:
+            futs = [pool.submit(_update_one, fp) for fp in to_update]
+            for fut in as_completed(futs):
+                item = fut.result()
+                fp = item["fp"]
+                if item.get("cancelled"):
+                    cancelled = True
+                    continue
+                done_u += 1
+                if item.get("ok"):
+                    with res_lock:
+                        if fp.file_id is not None:
+                            mutated_fids.append(int(fp.file_id))
+                        updated_files.append(item["record"])
+                        migrated_written += int(item["file_migrated"])
+                        original_policy_applied += int(item["file_policy_edits"])
+                        strings_removed_actual += int(item["file_removed_actual"])
+                    if done_u == 1 or done_u % 10 == 0 or done_u == len(to_update):
+                        _log(
+                            f"更新文件 {done_u}/{len(to_update)}：{fp.full_name}"
+                            f"（+{len(fp.added_keys)} / 改{len(fp.changed_originals)}"
+                            + (f" / 删{len(fp.removed_keys)}" if plan.mode == "sync" and fp.removed_keys else "")
+                            + (f" / 迁移{item['file_migrated']}" if item["file_migrated"] else "")
+                            + "）"
+                        )
+                else:
+                    with res_lock:
+                        failed_files.append({"file": fp.full_name, "action": "update", "error": item["error"]})
+                    _log(f"更新文件失败 {fp.full_name}：{item['error']}", "error")
+        if cancelled:
+            _log("收到取消信号，已停止后续更新文件", "warn")
+
+    # 4. 并发删除已移除的平台文件（仅当用户显式开启 delete_removed_files）
     to_remove = [fp for fp in plan.file_plans if fp.action == "remove"]
-    if plan.delete_removed_files and to_remove and not cancelled:
-        for i, fp in enumerate(to_remove, 1):
-            if cancel_check and cancel_check():
-                cancelled = True
-                _log("收到取消信号，停止后续文件删除", "warn")
-                break
+    if plan.delete_removed_files and to_remove and not cancelled and not _is_cancelled():
+        def _delete_one(fp: FileSyncPlan) -> tuple[FileSyncPlan, Exception | None, bool]:
+            if _is_cancelled():
+                return fp, None, True
             assert fp.file_id is not None
             try:
                 client.delete_file(fp.file_id)
-                deleted_files.append({
-                    "id": fp.file_id,
-                    "name": fp.full_name,
-                    "strings": fp.existing_count,
-                })
-                strings_removed_actual += fp.existing_count
-                _log(f"已删除移除文件 {i}/{len(to_remove)}：{fp.full_name}（{fp.existing_count} 条）", "warn")
+                return fp, None, False
             except Exception as exc:  # noqa: BLE001
-                failed_files.append({"file": fp.full_name, "action": "delete", "error": str(exc)})
-                _log(f"删除文件失败 {fp.full_name}：{exc}", "error")
+                return fp, exc, False
+
+        d_workers = max(1, min(4, len(to_remove)))
+        done_d = 0
+        with ThreadPoolExecutor(max_workers=d_workers) as pool:
+            futs = [pool.submit(_delete_one, fp) for fp in to_remove]
+            for fut in as_completed(futs):
+                fp, exc, was_cancelled = fut.result()
+                if was_cancelled:
+                    cancelled = True
+                    continue
+                done_d += 1
+                if exc is not None:
+                    failed_files.append({"file": fp.full_name, "action": "delete", "error": str(exc)})
+                    _log(f"删除文件失败 {fp.full_name}：{exc}", "error")
+                else:
+                    assert fp.file_id is not None
+                    mutated_fids.append(int(fp.file_id))
+                    deleted_files.append({
+                        "id": fp.file_id,
+                        "name": fp.full_name,
+                        "strings": fp.existing_count,
+                    })
+                    strings_removed_actual += fp.existing_count
+                    _log(f"已删除移除文件 {done_d}/{len(to_remove)}：{fp.full_name}（{fp.existing_count} 条）", "warn")
+        if cancelled:
+            _log("收到取消信号，已停止后续文件删除", "warn")
+
+    # 写操作后立即失效受影响文件的快照缓存，避免紧接下一次预览读到旧状态
+    if mutated_fids:
+        invalidate_sync_cache(client, mutated_fids)
 
     # 5. 同步版本号：仅在全部文件无失败且未取消时才写入平台项目设置
     version_update: dict[str, Any] = {
@@ -1097,6 +1602,11 @@ def execute_version_sync(
         "mode": plan.mode,
         "layout": plan.layout,
         "path": plan.path_prefix,
+        "scope_dir": plan.scope_dir,
+        "include_subdirs": plan.include_subdirs,
+        "only_files": list(plan.only_files),
+        "skipped_out_of_scope_files": plan.skipped_out_of_scope_files,
+        "perf": dict(plan.perf),
         "file_id": plan.file_id,
         "migrate_translations": plan.migrate_translations,
         "migrated_stage": plan.migrated_stage,

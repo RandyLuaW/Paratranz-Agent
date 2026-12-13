@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from ..deps import Deps
 from ..params import as_bool, as_int
+
+
+def _busy_wb_ids(runner) -> set[str]:
+    busy: set[str] = set()
+    for j in runner.list_jobs(limit=200):
+        if j.get("status") not in ("queued", "running"):
+            continue
+        args = j.get("args") if isinstance(j.get("args"), dict) else {}
+        eid = str(args.get("extraction_id") or "").strip()
+        if eid:
+            busy.add(eid)
+    return busy
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -166,3 +178,87 @@ def register(app: FastAPI, d: Deps) -> None:
             source="writeback",
         )
         return {"ok": True, "job": job.as_dict(), "job_id": job.id}
+
+    @app.get("/api/writeback/storage")
+    def get_writeback_storage() -> dict:
+        """查看所有回写本地存储（报告、问题明细、诊断分析、原地备份与孤儿目录）及磁盘占用。"""
+        from ..writeback_store import list_writeback_storage
+
+        return {"ok": True, **list_writeback_storage(ctx.state_dir)}
+
+    @app.delete("/api/extractions/{jid}/writeback")
+    def delete_writeback_storage_api(
+        jid: str,
+        scope: str = Query("all", description="清理范围：all 全部 / reports 仅报告 / backups 仅备份"),
+    ) -> dict:
+        """清理指定提取记录的回写本地存储（报告/分析或原地备份）。"""
+        from ..extraction import ExtractionError
+        from ..writeback_store import delete_writeback_storage
+
+        if jid in _busy_wb_ids(runner):
+            raise HTTPException(409, f"提取记录 {jid} 正有回写或同步任务运行中，请稍后再清理")
+        try:
+            res = delete_writeback_storage(ctx.state_dir, jid, scope=scope)
+        except (ExtractionError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if res["existed"]:
+            ctx.logs.add(
+                f"清理回写存储：{jid}（范围={res['scope']}，释放 {res['freed_bytes']} B）",
+                level="warn",
+                source="writeback",
+            )
+        return {"ok": True, **res}
+
+    @app.delete("/api/extractions/{jid}/writeback/backups/{backup_name}")
+    def delete_writeback_backup_api(jid: str, backup_name: str) -> dict:
+        """精准删除某条提取记录下的单份原地备份目录。"""
+        from ..extraction import ExtractionError
+        from ..writeback_store import delete_writeback_backup
+
+        if jid in _busy_wb_ids(runner):
+            raise HTTPException(409, f"提取记录 {jid} 正有回写任务运行中，请稍后再删除备份")
+        try:
+            res = delete_writeback_backup(ctx.state_dir, jid, backup_name)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (ExtractionError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ctx.logs.add(
+            f"删除回写原地备份：{jid}/{backup_name}（释放 {res['freed_bytes']} B）",
+            level="warn",
+            source="writeback",
+        )
+        return {"ok": True, **res}
+
+    @app.post("/api/writeback/storage/cleanup")
+    def cleanup_writeback_storage_api(body: dict) -> dict:
+        """批量清理回写存储或一键清理全部孤儿回写存储（对应提取记录已删）。"""
+        from ..extraction import ExtractionError
+        from ..writeback_store import cleanup_writeback_storage
+
+        body = body or {}
+        orphans_only = as_bool(body.get("orphans_only"), name="orphans_only")
+        scope = str(body.get("scope") or "all").strip().lower()
+        raw_ids = body.get("ids")
+        if not orphans_only:
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise HTTPException(400, "请指定要清理的记录（ids 必须是非空数组）或启用 orphans_only")
+            if len(raw_ids) > 200:
+                raise HTTPException(400, "单次最多批量清理 200 项回写存储")
+        try:
+            res = cleanup_writeback_storage(
+                ctx.state_dir,
+                ids=(None if orphans_only else [str(x) for x in raw_ids]),
+                orphans_only=orphans_only,
+                scope=scope,
+                skip_ids=_busy_wb_ids(runner),
+            )
+        except (ExtractionError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if res["cleaned_count"]:
+            ctx.logs.add(
+                f"清理回写存储 {res['cleaned_count']} 项（范围={res['scope']}，释放 {res['freed_bytes']} B）",
+                level="warn",
+                source="writeback",
+            )
+        return {"ok": True, **res}

@@ -231,6 +231,14 @@ function fmtNum(n) {
   return String(n);
 }
 
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function setConn(ok, text) {
   const el = $('#connState');
   el.className = 'pill ' + (ok ? 'ok' : 'err');
@@ -4439,33 +4447,179 @@ async function loadExtractJobs() {
   } catch { state.extractJobs = []; }
 }
 
+function confirmDeleteExtractionDialog(title, detail) {
+  return new Promise((resolve) => {
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.innerHTML = `
+      <div class="modal-box" style="width:min(480px,92vw)">
+        <div class="modal-head" style="color:var(--err)">
+          <b>${esc(title)}</b>
+        </div>
+        <div class="modal-body">
+          <div style="font-size:12.5px;line-height:1.6">${esc(detail)}</div>
+          <label class="switch" style="margin-top:12px">
+            <input type="checkbox" id="dx_with_wb" checked>
+            <span>${t('同时删除关联的回写报告、问题明细与本地原地备份')}</span>
+          </label>
+          <div class="dim" style="font-size:11px;margin-top:6px">
+            ${t('提示：这仅删除本软件状态目录中的本地缓存与备份，不会改动游戏目录或 ParaTranz 平台数据。')}
+          </div>
+        </div>
+        <div class="modal-foot">
+          <div class="spacer"></div>
+          <button class="btn" id="dx_cancel">${t('取消')}</button>
+          <button class="btn danger" id="dx_ok">${t('确认删除')}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(el);
+    const close = (val) => { el.remove(); resolve(val); };
+    el.onclick = (ev) => { if (ev.target === el) close(null); };
+    $('#dx_cancel', el).onclick = () => close(null);
+    $('#dx_ok', el).onclick = () => close({
+      confirmed: true,
+      with_writeback: !!$('#dx_with_wb', el).checked,
+    });
+  });
+}
+
 function extractJobsView(jobs) {
   if (!jobs.length) {
     return `<div class="card"><div class="empty">还没有提取记录</div></div>`;
   }
-  return `<div class="card tight"><table>
-    <thead><tr><th>时间</th><th>提取器</th><th class="num">词条</th>
-      <th class="num">耗时</th><th>状态</th><th></th></tr></thead>
-    <tbody>
-      ${jobs.map((j) => `<tr>
-        <td class="mono">${esc(String(j.job_id).slice(0, 15))}</td>
-        <td>${esc((j.extractor || {}).name || j.extractor_id)}</td>
-        <td class="num">${j.entries || 0}</td>
-        <td class="num">${j.duration_ms || 0}ms</td>
-        <td>${j.status === 'done'
-          ? '<span class="status done">完成</span>'
-          : `<span class="status failed" title="${esc(j.error || '')}">失败</span>`}</td>
-        <td style="text-align:right;white-space:nowrap">
-          <button class="btn sm j_view" data-jid="${esc(j.job_id)}">查看</button>
-          ${j.status === 'done'
-            ? `<button class="btn sm wb_open" data-jid="${esc(j.job_id)}">回写译文</button>`
-            : '<button class="btn sm" disabled title="提取未成功，没有可回写的 key">回写译文</button>'}</td>
-      </tr>`).join('')}
-    </tbody>
-  </table></div>`;
+  const totalBytes = jobs.reduce((acc, j) => acc + (Number(j.storage_bytes) || 0), 0);
+  const failedCount = jobs.filter((j) => j.status !== 'done').length;
+  return `<div class="card tight">
+    <div class="row" style="padding:10px 12px;border-bottom:1px solid var(--border);gap:8px;flex-wrap:wrap">
+      <span class="dim" style="font-size:12px">
+        ${t('共')} <b>${jobs.length}</b> ${t('条记录')}
+        ${totalBytes ? ` · ${t('本地占用')} <b>${esc(fmtBytes(totalBytes))}</b>` : ''}
+      </span>
+      <span class="dim" id="xj_sel_info" style="font-size:11.5px"></span>
+      <div class="spacer"></div>
+      <button class="btn sm danger" id="xj_batch_del" disabled>${t('删除所选')}</button>
+      ${failedCount ? `<button class="btn sm" id="xj_clean_failed">${t('清理失败记录')} (${failedCount})</button>` : ''}
+      <button class="btn sm" id="xj_refresh">${t('刷新')}</button>
+    </div>
+    <table>
+      <thead><tr>
+        <th style="width:28px"><input type="checkbox" id="xj_chk_all" title="${t('全选 / 取消全选')}"></th>
+        <th>时间</th><th>提取器</th><th class="num">词条</th>
+        <th class="num">${t('占用')}</th><th class="num">耗时</th><th>状态</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${jobs.map((j, idx) => `<tr>
+          <td><input type="checkbox" class="xj_chk" data-jid="${esc(j.job_id)}" data-idx="${idx}"></td>
+          <td class="mono">${esc(String(j.job_id).slice(0, 15))}</td>
+          <td>${esc((j.extractor || {}).name || j.extractor_id)}</td>
+          <td class="num">${j.entries || 0}</td>
+          <td class="num dim" style="font-size:11.5px">${j.storage_bytes != null ? esc(fmtBytes(j.storage_bytes)) : '—'}</td>
+          <td class="num">${j.duration_ms || 0}ms</td>
+          <td>${j.status === 'done'
+            ? '<span class="status done">完成</span>'
+            : `<span class="status failed" title="${esc(j.error || '')}">失败</span>`}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn sm j_view" data-jid="${esc(j.job_id)}">查看</button>
+            ${j.status === 'done'
+              ? `<button class="btn sm wb_open" data-jid="${esc(j.job_id)}">回写译文</button>`
+              : '<button class="btn sm" disabled title="提取未成功，没有可回写的 key">回写译文</button>'}
+            <button class="btn sm danger j_del" data-jid="${esc(j.job_id)}">${t('删除')}</button>
+          </td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  </div>`;
 }
 
 function bindExtractJobs(main) {
+  const chks = Array.from(main.querySelectorAll('.xj_chk'));
+  const allChk = $('#xj_chk_all');
+  const delBatchBtn = $('#xj_batch_del');
+  const selInfo = $('#xj_sel_info');
+  let lastIdx = -1;
+
+  const syncSel = () => {
+    const picked = chks.filter((c) => c.checked).map((c) => c.dataset.jid);
+    if (delBatchBtn) delBatchBtn.disabled = picked.length === 0;
+    if (selInfo) selInfo.textContent = picked.length ? `${t('已选')} ${picked.length} ${t('条')}` : '';
+    if (allChk) {
+      allChk.checked = chks.length > 0 && picked.length === chks.length;
+      allChk.indeterminate = picked.length > 0 && picked.length < chks.length;
+    }
+    return picked;
+  };
+
+  if (allChk) {
+    allChk.onchange = () => {
+      chks.forEach((c) => { c.checked = !!allChk.checked; });
+      syncSel();
+    };
+  }
+  chks.forEach((c, idx) => {
+    c.onclick = (ev) => {
+      if (ev.shiftKey && lastIdx >= 0 && lastIdx !== idx) {
+        const lo = Math.min(lastIdx, idx);
+        const hi = Math.max(lastIdx, idx);
+        for (let i = lo; i <= hi; i += 1) chks[i].checked = c.checked;
+      }
+      lastIdx = idx;
+      syncSel();
+    };
+  });
+
+  const reloadJobs = async () => {
+    await loadExtractJobs();
+    renderExtract(main);
+  };
+
+  const refBtn = $('#xj_refresh');
+  if (refBtn) refBtn.onclick = reloadJobs;
+
+  if (delBatchBtn) {
+    delBatchBtn.onclick = async () => {
+      const picked = syncSel();
+      if (!picked.length) return;
+      const ans = await confirmDeleteExtractionDialog(
+        t('批量删除提取记录'),
+        isEn()
+          ? `Delete ${picked.length} selected extraction record(s) from local disk?`
+          : `确认从本地磁盘删除选中的 ${picked.length} 条提取记录？`
+      );
+      if (!ans || !ans.confirmed) return;
+      try {
+        const r = await api('POST', '/api/extractions/batch-delete', {
+          ids: picked,
+          with_writeback: ans.with_writeback,
+        });
+        const freed = fmtBytes(r.freed_bytes || 0);
+        const busyNote = (r.skipped_busy && r.skipped_busy.length)
+          ? `（${t('跳过运行中')} ${r.skipped_busy.length}）` : '';
+        toast(`${t('已删除')} ${r.deleted_count || 0} ${t('条记录')} · ${t('释放')} ${freed}${busyNote}`);
+        if (picked.includes(state.wbSel)) state.wbSel = '';
+        await reloadJobs();
+      } catch (e) { toast(e.message, true); }
+    };
+  }
+
+  const cleanFailBtn = $('#xj_clean_failed');
+  if (cleanFailBtn) {
+    cleanFailBtn.onclick = async () => {
+      const ans = await confirmDeleteExtractionDialog(
+        t('清理失败的提取记录'),
+        t('将删除全部状态为「失败」的旧提取记录，释放磁盘空间。')
+      );
+      if (!ans || !ans.confirmed) return;
+      try {
+        const r = await api('POST', '/api/extractions/batch-delete', {
+          failed_only: true,
+          with_writeback: ans.with_writeback,
+        });
+        toast(`${t('已清理')} ${r.deleted_count || 0} ${t('条失败记录')} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+        await reloadJobs();
+      } catch (e) { toast(e.message, true); }
+    };
+  }
+
   main.querySelectorAll('.j_view').forEach((b) => {
     b.onclick = () => showExtractionDetail(main, b.dataset.jid);
   });
@@ -4474,6 +4628,27 @@ function bindExtractJobs(main) {
     b.onclick = () => {
       state.wbSel = b.dataset.jid;
       switchView('writeback');
+    };
+  });
+  main.querySelectorAll('.j_del').forEach((b) => {
+    b.onclick = async () => {
+      const jid = b.dataset.jid;
+      const ans = await confirmDeleteExtractionDialog(
+        t('删除提取记录'),
+        isEn()
+          ? `Delete extraction record "${jid}" from local disk?`
+          : `确认删除本地提取记录「${jid}」？`
+      );
+      if (!ans || !ans.confirmed) return;
+      try {
+        const r = await api(
+          'DELETE',
+          `/api/extractions/${encodeURIComponent(jid)}?with_writeback=${ans.with_writeback ? 'true' : 'false'}`
+        );
+        toast(`${t('已删除')} ${jid} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+        if (state.wbSel === jid) state.wbSel = '';
+        await reloadJobs();
+      } catch (e) { toast(e.message, true); }
     };
   });
 }
@@ -4515,6 +4690,8 @@ async function showExtractionDetail(main, jid) {
                     title="游戏版本更新或提取器重构后，与平台增/减量对齐、无损迁移译文并可选更新项目版本号">版本同步</button>
             <button class="btn sm" id="x_writeback"
                     title="把平台上已达门槛的译文按这些 key 写回游戏文件">回写译文</button>
+            <button class="btn sm danger" id="x_del_job"
+                    title="从本地删除这条提取记录以释放空间">${t('删除记录')}</button>
           </div>
         </div>
 
@@ -4557,6 +4734,30 @@ async function showExtractionDetail(main, jid) {
 
     const wbBtn = $('#x_writeback');
     if (wbBtn) wbBtn.onclick = () => openWritebackDialog(jid);
+
+    const delJobBtn = $('#x_del_job');
+    if (delJobBtn) {
+      delJobBtn.onclick = async () => {
+        const ans = await confirmDeleteExtractionDialog(
+          t('删除提取记录'),
+          isEn()
+            ? `Delete extraction record "${jid}" from local disk?`
+            : `确认删除本地提取记录「${jid}」？`
+        );
+        if (!ans || !ans.confirmed) return;
+        try {
+          const r = await api(
+            'DELETE',
+            `/api/extractions/${encodeURIComponent(jid)}?with_writeback=${ans.with_writeback ? 'true' : 'false'}`
+          );
+          toast(`${t('已删除')} ${jid} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+          if (state.wbSel === jid) state.wbSel = '';
+          out.innerHTML = '';
+          await loadExtractJobs();
+          if (state.extractTab === 'jobs') renderExtract(main);
+        } catch (e) { toast(e.message, true); }
+      };
+    }
 
     const syncBtn = $('#x_sync');
     if (syncBtn) syncBtn.onclick = () => openVersionSyncDialog(jid, files);
@@ -4957,11 +5158,23 @@ function confirmSyncRisk(summaryText) {
 
 function openVersionSyncDialog(jid, files) {
   const curProj = (state.project && state.project.project) || {};
+  const extractDirs = (list) => {
+    const dirs = new Set();
+    (list || []).forEach((f) => {
+      const n = String(f.name || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const parts = n.split('/');
+      for (let i = 1; i < parts.length; i += 1) {
+        dirs.add(parts.slice(0, i).join('/'));
+      }
+    });
+    return Array.from(dirs).sort();
+  };
   const fileOpts = (files || []).map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join('');
+  const dirOpts = extractDirs(files).map((d) => `<option value="${esc(d)}"></option>`).join('');
   const el = document.createElement('div');
   el.className = 'modal';
   el.innerHTML = `
-    <div class="modal-box" style="width:min(720px,95vw)">
+    <div class="modal-box" style="width:min(740px,95vw)">
       <div class="modal-head">
         <b>${t('游戏版本更新同步')}</b>
         <span class="mono dim">${esc(jid)}</span>
@@ -4979,8 +5192,28 @@ function openVersionSyncDialog(jid, files) {
               <option value="single">${t('单文件对齐（指定平台文件）')}</option>
             </select></div>
         </div>
-        <div class="formrow" id="vs_path_row"><label class="lbl">${t('平台目录前缀（可选，限定同步范围）')}</label>
-          <input class="field" id="vs_path" placeholder="${t('留空 = 整个项目根目录')}"></div>
+        <div id="vs_mirror_scope">
+          <div class="row" style="gap:10px;flex-wrap:wrap">
+            <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('同步范围')}</label>
+              <select class="field" id="vs_scope_mode">
+                <option value="all">${t('全部目录（含子目录）')}</option>
+                <option value="root_only">${t('仅根目录直属文件（不含任何子目录）')}</option>
+                <option value="dir_recursive">${t('指定目录（含子目录）')}</option>
+                <option value="dir_only">${t('仅指定目录当前层（不含子目录）')}</option>
+              </select></div>
+            <div class="formrow" id="vs_scope_dir_wrap" style="flex:1;min-width:220px;display:none">
+              <label class="lbl">${t('限定范围目录')}</label>
+              <input class="field" id="vs_scope_dir" list="vs_scope_dirs" placeholder="${t('例如 data 或 js/addons')}">
+              <datalist id="vs_scope_dirs">${dirOpts}</datalist>
+            </div>
+          </div>
+          <div class="row" style="gap:10px;flex-wrap:wrap">
+            <div class="formrow" style="flex:1;min-width:220px"><label class="lbl">${t('限定具体文件（可选）')}</label>
+              <input class="field" id="vs_only_files" placeholder="${t('留空 = 范围内全部；逗号分隔如 index.html, data/ui.json')}"></div>
+            <div class="formrow" id="vs_path_row" style="flex:1;min-width:220px"><label class="lbl">${t('平台目标目录前缀（写入时附加，可选）')}</label>
+              <input class="field" id="vs_path" placeholder="${t('留空 = 直接对齐平台根目录')}"></div>
+          </div>
+        </div>
         <div class="formrow" id="vs_file_row" style="display:none"><label class="lbl">${t('目标平台文件')}</label>
           <select class="field" id="vs_file">${fileOpts || '<option value="">（无文件，请先刷新文件列表）</option>'}</select></div>
 
@@ -5020,7 +5253,7 @@ function openVersionSyncDialog(jid, files) {
         </div>
 
         <div class="notice" style="font-size:11.5px;margin-top:8px">
-          ${t('建议先点「分析差异（仅预览）」核对增删与迁移数量。所有被删减或变更的旧译文在落盘前都会自动沉淀到本地 TM，且仅当全部文件同步成功时才更新项目版本号。')}
+          ${t('建议先点「分析差异（仅预览）」核对增删与迁移数量（预览后紧接「开始同步」会自动复用平台快照缓存提速）。所有被删减或变更的旧译文在落盘前都会自动沉淀到本地 TM，且仅当全部文件同步成功时才更新项目版本号。')}
         </div>
         <div id="vs_preview"></div>
       </div>
@@ -5036,16 +5269,23 @@ function openVersionSyncDialog(jid, files) {
   el.onclick = (ev) => { if (ev.target === el) el.remove(); };
   $('#vs_cancel', el).onclick = () => el.remove();
 
+  const syncScopeUi = () => {
+    const sm = $('#vs_scope_mode', el).value;
+    const needDir = sm === 'dir_recursive' || sm === 'dir_only';
+    $('#vs_scope_dir_wrap', el).style.display = needDir ? '' : 'none';
+  };
   const syncLayout = () => {
     const isSingle = $('#vs_layout', el).value === 'single';
-    $('#vs_path_row', el).style.display = isSingle ? 'none' : '';
+    $('#vs_mirror_scope', el).style.display = isSingle ? 'none' : '';
     $('#vs_file_row', el).style.display = isSingle ? '' : 'none';
     $('#vs_del_wrap', el).style.display = isSingle ? 'none' : '';
+    if (!isSingle) syncScopeUi();
   };
   $('#vs_layout', el).onchange = syncLayout;
+  $('#vs_scope_mode', el).onchange = syncScopeUi;
   syncLayout();
 
-  // 冷启动兜底：用户未先访问「文件」页时，按需拉取平台文件列表供单文件模式选择
+  // 冷启动兜底：用户未先访问「文件」页时，按需拉取平台文件列表供单文件与目录补全使用
   if (!(files && files.length)) {
     api('GET', '/api/files').then((r) => {
       const list = (r && r.files) || [];
@@ -5054,15 +5294,38 @@ function openVersionSyncDialog(jid, files) {
       if (sel && el.isConnected && list.length) {
         sel.innerHTML = list.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join('');
       }
+      const dl = $('#vs_scope_dirs', el);
+      if (dl && el.isConnected && list.length) {
+        dl.innerHTML = extractDirs(list).map((d) => `<option value="${esc(d)}"></option>`).join('');
+      }
     }).catch(() => {});
   }
 
   const payload = () => {
     const isSingle = $('#vs_layout', el).value === 'single';
+    const sm = $('#vs_scope_mode', el).value || 'all';
+    let scopeDir = '';
+    let includeSubdirs = true;
+    if (!isSingle) {
+      if (sm === 'root_only') {
+        scopeDir = '';
+        includeSubdirs = false;
+      } else if (sm === 'dir_recursive') {
+        scopeDir = $('#vs_scope_dir', el).value.trim();
+        includeSubdirs = true;
+      } else if (sm === 'dir_only') {
+        scopeDir = $('#vs_scope_dir', el).value.trim();
+        includeSubdirs = false;
+      }
+    }
+    const onlyFiles = isSingle ? '' : $('#vs_only_files', el).value.trim();
     return {
       mode: $('#vs_mode', el).value || 'incremental',
       layout: $('#vs_layout', el).value || 'mirror',
       path: isSingle ? '' : $('#vs_path', el).value.trim(),
+      scope_dir: scopeDir,
+      include_subdirs: includeSubdirs,
+      only_files: onlyFiles || null,
       file_id: isSingle ? (Number($('#vs_file', el).value) || null) : null,
       migrate_translations: $('#vs_mig', el).value || 'cross_file',
       migrated_stage: $('#vs_mstage', el).value || 'preserve',
@@ -5074,8 +5337,16 @@ function openVersionSyncDialog(jid, files) {
     };
   };
 
-  $('#vs_preview_btn', el).onclick = async () => {
+  $('#vs_preview_btn', el).onclick = async (ev) => {
+    const pbtn = ev.currentTarget;
+    if (pbtn.disabled) return;
+    const sm = $('#vs_scope_mode', el).value;
+    if ($('#vs_layout', el).value !== 'single' && (sm === 'dir_recursive' || sm === 'dir_only') && !$('#vs_scope_dir', el).value.trim()) {
+      toast(t('请填写要限定的目录路径'), true);
+      return;
+    }
     const box = $('#vs_preview', el);
+    pbtn.disabled = true;
     box.innerHTML = `<div class="dim" style="font-size:11.5px;margin-top:8px">${t('正在拉取平台现状并计算差异…')}</div>`;
     try {
       const r = await api('POST', `/api/extractions/${jid}/sync`, { ...payload(), dry_run: true });
@@ -5086,6 +5357,18 @@ function openVersionSyncDialog(jid, files) {
         $('#vs_ver_hint', el).textContent = `${t('从游戏目录探测到版本号：')}${dv.version}（${dv.source || ''}）`;
       }
       const tot = r.totals || {};
+      const perf = r.perf || {};
+      const stratMap = {
+        cache: t('缓存命中'),
+        bulk_pages: t('批量并发分页'),
+        per_file: t('并发逐文件'),
+        none: t('免拉取'),
+      };
+      const perfBits = [];
+      if (perf.elapsed_seconds != null) perfBits.push(`${perf.elapsed_seconds}s`);
+      if (perf.fetch_strategy && stratMap[perf.fetch_strategy]) perfBits.push(stratMap[perf.fetch_strategy]);
+      if (perf.hash_skipped) perfBits.push(`${t('哈希跳过')} ${perf.hash_skipped}`);
+      if (perf.cache_hits) perfBits.push(`${t('缓存')} ${perf.cache_hits}`);
       const flist = (r.files || []).slice(0, 40).map((f) => {
         const act = ({ create: '[新建]', update: '[更新]', remove: '[已移除]', unchanged: '[无变化]' })[f.action] || f.action;
         return `${act} ${f.full_name}  (+${f.added} / 改${f.changed_original} / 失${f.removed} / 迁${f.migrated}${f.ambiguous ? ' / 歧义' + f.ambiguous : ''})`;
@@ -5105,6 +5388,7 @@ function openVersionSyncDialog(jid, files) {
         <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
           <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px">
             <b style="font-size:12.5px">${t('差异分析结果')}</b>
+            ${perfBits.length ? `<span class="dim" style="font-size:11px">(${esc(perfBits.join(' · '))})</span>` : ''}
             <span class="tag ok">${t('新建文件')} ${tot.files_create || 0}</span>
             <span class="tag">${t('更新文件')} ${tot.files_update || 0}</span>
             <span class="tag ${tot.files_removed ? 'w' : ''}">${t('已移除文件')} ${tot.files_removed || 0}</span>
@@ -5114,6 +5398,7 @@ function openVersionSyncDialog(jid, files) {
             <span class="tag ok">${t('无损迁移')} ${tot.strings_migrated || 0}</span>
             ${tot.strings_ambiguous ? `<span class="tag w">${t('歧义跳过')} ${tot.strings_ambiguous}</span>` : ''}
             ${tot.tm_backup_candidates ? `<span class="tag">${t('将入 TM 备份')} ${tot.tm_backup_candidates}</span>` : ''}
+            ${r.skipped_out_of_scope_files ? `<span class="tag">${t('范围外跳过')} ${r.skipped_out_of_scope_files}</span>` : ''}
           </div>
           <pre class="result" style="max-height:170px;overflow:auto">${esc(flist || t('没有任何变化'))}</pre>
           ${migList ? `<details style="margin-top:6px"><summary style="font-size:11.5px;cursor:pointer;color:var(--ok)">${t('无损译文迁移样例')} (${(smp.migrated || []).length})</summary><pre class="result" style="max-height:130px;overflow:auto">${esc(migList)}</pre></details>` : ''}
@@ -5122,12 +5407,19 @@ function openVersionSyncDialog(jid, files) {
         </div>`;
     } catch (e) {
       box.innerHTML = `<div style="color:var(--err);font-size:11.5px;margin-top:8px">${esc(e.message)}</div>`;
+    } finally {
+      if (pbtn.isConnected) pbtn.disabled = false;
     }
   };
 
   $('#vs_do', el).onclick = async (ev) => {
     const btn = ev.currentTarget;
     if (btn.disabled) return;
+    const sm = $('#vs_scope_mode', el).value;
+    if ($('#vs_layout', el).value !== 'single' && (sm === 'dir_recursive' || sm === 'dir_only') && !$('#vs_scope_dir', el).value.trim()) {
+      toast(t('请填写要限定的目录路径'), true);
+      return;
+    }
     const p = payload();
     const isDryGlobal = !!(state.settings && state.settings.dry_run);
     let acceptRisk = false;
@@ -5250,6 +5542,8 @@ function wbReportHtml(r) {
         <div class="spacer"></div>
         <button class="btn sm${notWritten || errors.length ? ' primary' : ''}" id="wb_analyze_btn"
                 title="让 Agent 只读查阅游戏源码与词条文件，分析未写入原因并给出可审批修复方案">Agent 分析回写报告</button>
+        <button class="btn sm" id="wb_clear_report_btn"
+                title="${t('仅清除这条记录缓存的回写报告、问题明细与分析报告（不删原地备份）')}">${t('清除报告')}</button>
       </div>
       <table>
         <thead><tr>
@@ -5722,6 +6016,21 @@ function wbWire(scope, opts) {
   }
 
   function wireReportButtons() {
+    const clearBtn = inEl('#wb_clear_report_btn');
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        if (busy || stopped) return;
+        if (!(await askConfirm(t('清除这条记录的回写报告与诊断缓存？（保留原地备份）')))) return;
+        try {
+          const r = await api('DELETE', `/api/extractions/${encodeURIComponent(jid)}/writeback?scope=reports`);
+          report.innerHTML = '';
+          if (analysisBox) analysisBox.innerHTML = '';
+          currentAnalysis = null;
+          toast(`${t('已清除回写报告')} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+          if (typeof o.onStorageChanged === 'function') o.onStorageChanged();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
     const ab = inEl('#wb_analyze_btn');
     if (!ab) return;
     ab.onclick = async () => {
@@ -5894,26 +6203,119 @@ function wbJobStamp(jobId) {
   return m ? `${m[2]}-${m[3]} ${m[4]}:${m[5]}` : String(jobId || '').slice(0, 15);
 }
 
-function wbJobsTable(jobs, sel) {
+function wbJobsTable(jobs, sel, storageMap) {
   const cur = sel ? sel.job_id : '';
+  const stMap = storageMap || {};
   return `<div class="card tight" id="wbTable"><table>
     <thead><tr><th>记录</th><th>提取器</th><th>游戏目录</th>
-      <th class="num">词条</th><th>时间</th><th>状态</th><th></th></tr></thead>
-    <tbody>${jobs.map((j) => `<tr>
+      <th class="num">词条</th><th class="num">${t('占用')}</th><th>时间</th><th>状态</th><th></th></tr></thead>
+    <tbody>${jobs.map((j) => {
+      const wbSt = stMap[j.job_id] || null;
+      const extB = Number(j.storage_bytes) || 0;
+      const wbB = wbSt ? (Number(wbSt.total_bytes) || 0) : 0;
+      const totB = extB + wbB;
+      const szTitle = wbSt
+        ? `${t('提取')} ${fmtBytes(extB)} + ${t('回写')} ${fmtBytes(wbB)}（${t('备份')} ${wbSt.backup_count || 0}）`
+        : `${t('提取')} ${fmtBytes(extB)}`;
+      return `<tr>
         <td class="mono" style="font-size:11px">${esc(String(j.job_id).slice(0, 15))}</td>
         <td>${esc((j.extractor || {}).name || j.extractor_id || '')}</td>
         <td class="mono dim" style="font-size:11px" title="${esc(j.game_dir)}">${
           esc(wbShortDir(j.game_dir))}</td>
         <td class="num">${j.entries || 0}</td>
+        <td class="num dim" style="font-size:11px" title="${esc(szTitle)}">${
+          totB ? esc(fmtBytes(totB)) : '—'}${wbSt && wbSt.backup_count ? ` <span class="tag">${t('备份')} ${wbSt.backup_count}</span>` : ''}</td>
         <td class="mono" style="font-size:11.5px">${esc(wbJobStamp(j.job_id))}</td>
         <td>${j.status === 'done'
           ? '<span class="status done">完成</span>'
           : `<span class="status failed" title="${esc(j.error || '')}">失败</span>`}</td>
-        <td style="text-align:right"><button class="btn sm${j.job_id === cur ? ' primary' : ''}"
-          data-jid="${esc(j.job_id)}"
-          title="${j.job_id === cur ? '当前正显示这条记录' : '选中并回写这条记录'}">回写</button></td>
-      </tr>`).join('')}</tbody>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn sm${j.job_id === cur ? ' primary' : ''}"
+            data-jid="${esc(j.job_id)}"
+            title="${j.job_id === cur ? '当前正显示这条记录' : '选中并回写这条记录'}">回写</button>
+          <button class="btn sm danger" data-del-jid="${esc(j.job_id)}"
+            title="${t('删除这条提取记录（可选同时删除关联回写报告与备份）')}">${t('删除')}</button>
+        </td>
+      </tr>`;
+    }).join('')}</tbody>
   </table></div>`;
+}
+
+function wbStorageCard(storage) {
+  const st = storage || {};
+  const items = Array.isArray(st.items) ? st.items : [];
+  if (!items.length) return '';
+  const totalBytes = Number(st.total_bytes) || 0;
+  const backupBytes = Number(st.backup_bytes) || 0;
+  const totalBackups = Number(st.total_backups) || 0;
+  const orphanCount = Number(st.orphan_count) || 0;
+  return `<div class="card" id="wb_storage_card" style="margin-top:14px">
+    <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <b>${t('本地回写存储与原地备份')}</b>
+        <span class="tag">${t('共')} ${items.length} ${t('组')}</span>
+        <span class="tag">${t('总占用')} ${esc(fmtBytes(totalBytes))}</span>
+        ${totalBackups ? `<span class="tag">${t('原地备份')} ${totalBackups} (${esc(fmtBytes(backupBytes))})</span>` : ''}
+        ${orphanCount ? `<span class="tag w">${t('孤儿存储')} ${orphanCount}</span>` : ''}
+      </div>
+      <div class="row" style="gap:6px">
+        ${orphanCount ? `<button class="btn sm danger" id="wbCleanOrphans">${t('清理孤儿存储')} (${orphanCount})</button>` : ''}
+      </div>
+    </div>
+    <div class="dim" style="font-size:11.5px;margin-bottom:8px">
+      ${t('这里管理 .ptz-state/writeback/ 下的回写报告、问题明细、诊断分析与原地覆盖备份；清理后可释放本地硬盘空间，不影响游戏目录与平台。')}
+    </div>
+    <div style="overflow:auto">
+      <table>
+        <thead><tr>
+          <th>${t('关联提取记录')}</th>
+          <th>${t('内容')}</th>
+          <th class="num">${t('报告占用')}</th>
+          <th class="num">${t('备份占用')}</th>
+          <th class="num">${t('合计')}</th>
+          <th></th>
+        </tr></thead>
+        <tbody>
+          ${items.map((it) => {
+            const eid = it.extraction_id;
+            const tags = [];
+            if (!it.extraction_exists) tags.push(`<span class="tag w">${t('孤儿（提取记录已删）')}</span>`);
+            if (it.has_report) tags.push(`<span class="tag">${t('报告')}</span>`);
+            if (it.has_issues) tags.push(`<span class="tag">${t('明细')}</span>`);
+            if (it.has_analysis) tags.push(`<span class="tag">${t('诊断')}</span>`);
+            if (it.backup_count) tags.push(`<span class="tag ok">${t('备份')} ×${it.backup_count}</span>`);
+            const bList = Array.isArray(it.backups) ? it.backups : [];
+            const backupsDetail = bList.length ? `
+              <details style="margin-top:4px">
+                <summary class="dim" style="font-size:11px;cursor:pointer">${t('展开逐份管理备份')} (${bList.length})</summary>
+                <div style="margin-top:4px;display:flex;flex-direction:column;gap:4px">
+                  ${bList.map((b) => `<div class="row" style="gap:8px;font-size:11px">
+                    <span class="mono">${esc(b.name)}</span>
+                    <span class="dim">${b.files || 0} ${t('文件')} · ${esc(fmtBytes(b.size_bytes || 0))}</span>
+                    <button class="btn sm danger wb_del_bak"
+                      data-eid="${esc(eid)}" data-bname="${esc(b.name)}">${t('删此备份')}</button>
+                  </div>`).join('')}
+                </div>
+              </details>` : '';
+            return `<tr>
+              <td class="mono" style="font-size:11px;vertical-align:top">${esc(eid)}</td>
+              <td style="vertical-align:top"><div class="row" style="gap:4px;flex-wrap:wrap">${tags.join('')}</div>${backupsDetail}</td>
+              <td class="num dim" style="font-size:11.5px;vertical-align:top">${it.report_bytes ? esc(fmtBytes(it.report_bytes)) : '—'}</td>
+              <td class="num dim" style="font-size:11.5px;vertical-align:top">${it.backup_bytes ? esc(fmtBytes(it.backup_bytes)) : '—'}</td>
+              <td class="num" style="font-size:11.5px;vertical-align:top">${esc(fmtBytes(it.total_bytes || 0))}</td>
+              <td style="text-align:right;white-space:nowrap;vertical-align:top">
+                ${(it.has_report || it.has_issues || it.has_analysis)
+                  ? `<button class="btn sm wb_clean_one" data-eid="${esc(eid)}" data-scope="reports">${t('清报告')}</button>` : ''}
+                ${it.backup_count
+                  ? `<button class="btn sm wb_clean_one" data-eid="${esc(eid)}" data-scope="backups">${t('清备份')}</button>` : ''}
+                <button class="btn sm danger wb_clean_one" data-eid="${esc(eid)}" data-scope="all">${t('删除')}</button>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
 }
 
 function wbPanel(sel) {
@@ -5941,8 +6343,14 @@ async function renderWriteback(main) {
   const ep = renderEpoch;
   if (state._wbStop) { state._wbStop(); state._wbStop = null; }   // 换记录前停掉旧轮询
   let rows;
+  let storage = { items: [], total_bytes: 0, backup_bytes: 0, total_backups: 0, orphan_count: 0 };
   try {
-    rows = (await api('GET', '/api/extractions?limit=50')).rows || [];
+    const [extRes, stRes] = await Promise.all([
+      api('GET', '/api/extractions?limit=50'),
+      api('GET', '/api/writeback/storage').catch(() => ({})),
+    ]);
+    rows = (extRes && extRes.rows) || [];
+    if (stRes && Array.isArray(stRes.items)) storage = stRes;
   } catch (e) {
     if (ep !== renderEpoch) return;
     main.innerHTML = pageHead('回写', '读取提取记录失败') +
@@ -5950,6 +6358,9 @@ async function renderWriteback(main) {
     return;
   }
   if (ep !== renderEpoch) return;
+
+  const storageMap = {};
+  (storage.items || []).forEach((it) => { storageMap[it.extraction_id] = it; });
 
   // 只有「跑成功 + 有游戏目录」的记录能回写（后端也是这么卡）
   const jobs = rows.filter((x) => x.status === 'done' && x.game_dir);
@@ -5979,32 +6390,109 @@ async function renderWriteback(main) {
         `<span class="mono" style="font-size:12.5px;font-weight:400">${
           esc(def.out || '<游戏目录>_cn')}</span>`, { ico: '▤' })}
     </div>
-    ${jobs.length ? wbJobsTable(jobs, sel) : `
+    ${jobs.length ? wbJobsTable(jobs, sel, storageMap) : `
       <div class="card"><div class="empty">
         ${t('还没有可回写的提取记录：先去「提取」页扫一遍游戏目录、把词条导入平台，等平台上的译文过了门槛，再回来这里回写成品。')}
         <div style="margin-top:10px">
           <button class="btn" id="wbGoExtract">去提取页</button>
         </div>
       </div></div>`}
-    ${sel ? wbPanel(sel) : ''}`;
+    ${sel ? wbPanel(sel) : ''}
+    ${wbStorageCard(storage)}`;
 
   $('#wbRefresh').onclick = () => renderWriteback(main);
+
+  // 绑定本地回写存储与原地备份清理按钮（无论是否还有提取记录，孤儿存储都应可清理）
+  const cleanOrphansBtn = $('#wbCleanOrphans');
+  if (cleanOrphansBtn) {
+    cleanOrphansBtn.onclick = async () => {
+      if (!(await askConfirm(t('确认清理全部孤儿回写存储（对应提取记录已删除的报告与备份）？')))) return;
+      try {
+        const r = await api('POST', '/api/writeback/storage/cleanup', { orphans_only: true, scope: 'all' });
+        toast(`${t('已清理孤儿存储')} ${r.cleaned_count || 0} ${t('组')} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+        renderWriteback(main);
+      } catch (e) { toast(e.message, true); }
+    };
+  }
+  main.querySelectorAll('.wb_clean_one').forEach((b) => {
+    b.onclick = async () => {
+      const eid = b.dataset.eid;
+      const scope = b.dataset.scope || 'all';
+      const msgMap = {
+        reports: t('确认清除这条记录的回写报告、问题明细与诊断缓存？（保留原地备份）'),
+        backups: t('确认删除这条记录的全部原地覆盖备份？删除后将无法通过这些备份回滚游戏文件。'),
+        all: t('确认彻底删除这条记录的全部回写存储（含报告与全部原地备份）？'),
+      };
+      if (!(await askConfirm(`${msgMap[scope] || msgMap.all}\n\n${eid}`))) return;
+      try {
+        const r = await api('DELETE', `/api/extractions/${encodeURIComponent(eid)}/writeback?scope=${encodeURIComponent(scope)}`);
+        toast(`${t('已清理')} ${eid} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+        renderWriteback(main);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  main.querySelectorAll('.wb_del_bak').forEach((b) => {
+    b.onclick = async () => {
+      const eid = b.dataset.eid;
+      const bname = b.dataset.bname;
+      if (!(await askConfirm(isEn()
+        ? `Delete in-place backup "${bname}" for ${eid}?`
+        : `确认删除原地备份「${bname}」？（删除后不可恢复）`))) return;
+      try {
+        const r = await api(
+          'DELETE',
+          `/api/extractions/${encodeURIComponent(eid)}/writeback/backups/${encodeURIComponent(bname)}`
+        );
+        toast(`${t('已删除备份')} ${bname} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+        renderWriteback(main);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+
   if (!jobs.length) {
     $('#wbGoExtract').onclick = () => switchView('extract');
     return;
   }
 
-  // 记录表用事件委托：点哪一行就切到哪条记录（省得每次重绘都要重新绑一遍）
-  $('#wbTable').onclick = (ev) => {
-    const t = ev && ev.target;
-    const jid = t && t.dataset ? t.dataset.jid : '';
+  // 记录表用事件委托：点「回写」切记录，点「删除」删记录
+  $('#wbTable').onclick = async (ev) => {
+    const tgt = ev && ev.target;
+    const ds = (tgt && tgt.dataset) || {};
+    if (ds.delJid) {
+      const delJid = ds.delJid;
+      const ans = await confirmDeleteExtractionDialog(
+        t('删除提取记录'),
+        isEn()
+          ? `Delete extraction record "${delJid}" from local disk?`
+          : `确认删除本地提取记录「${delJid}」？`
+      );
+      if (!ans || !ans.confirmed) return undefined;
+      try {
+        const r = await api(
+          'DELETE',
+          `/api/extractions/${encodeURIComponent(delJid)}?with_writeback=${ans.with_writeback ? 'true' : 'false'}`
+        );
+        toast(`${t('已删除')} ${delJid} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}`);
+        if (state.wbSel === delJid) state.wbSel = '';
+        return renderWriteback(main);
+      } catch (e) {
+        toast(e.message, true);
+        return undefined;
+      }
+    }
+    const jid = ds.jid || '';
     if (!jid || jid === state.wbSel) return undefined;
     state.wbSel = jid;
     return renderWriteback(main);
   };
 
   if (sel) {
-    const ctrl = wbWire($('#wb_panel'), { jid: sel.job_id, ep, last });
+    const ctrl = wbWire($('#wb_panel'), {
+      jid: sel.job_id,
+      ep,
+      last,
+      onStorageChanged: () => renderWriteback(main),
+    });
     state._wbStop = ctrl.stop;
   }
 }

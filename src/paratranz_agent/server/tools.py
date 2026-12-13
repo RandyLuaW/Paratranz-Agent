@@ -1431,6 +1431,9 @@ def tool_extraction_sync(
     mode: str = "incremental",
     layout: str = "mirror",
     path: str = "",
+    scope_dir: str = "",
+    include_subdirs: Any = True,
+    only_files: Any = None,
     file_id: int | None = None,
     migrate_translations: str = "cross_file",
     migrated_stage: str = "preserve",
@@ -1439,6 +1442,7 @@ def tool_extraction_sync(
     game_version: str | None = None,
     project_version: str | None = None,
     force: Any = False,
+    use_cache: Any = True,
     accept_risk: Any = False,
     dry_run: Any = None,
     job=None,
@@ -1455,6 +1459,8 @@ def tool_extraction_sync(
     mode_clean = str(mode or "incremental").strip().lower()
     del_removed = as_bool(delete_removed_files, name="delete_removed_files")
     force_flag = as_bool(force, name="force")
+    inc_subdirs_flag = as_bool(True if include_subdirs is None else include_subdirs, name="include_subdirs", default=True)
+    use_cache_flag = as_bool(True if use_cache is None else use_cache, name="use_cache", default=True)
     fid = as_int(file_id, name="file_id") if file_id not in (None, "", 0, "0") else None
 
     # 工具层硬闸门：任何会真实删除平台词条或文件的同步，必须显式确认风险，
@@ -1479,6 +1485,9 @@ def tool_extraction_sync(
             mode=mode_clean,
             layout=str(layout or "mirror").strip().lower(),
             path=str(path or ""),
+            scope_dir=str(scope_dir or ""),
+            include_subdirs=inc_subdirs_flag,
+            only_files=only_files,
             file_id=fid,
             migrate_translations=str(migrate_translations or "cross_file").strip().lower(),
             migrated_stage=str(migrated_stage or "preserve").strip().lower(),
@@ -1487,6 +1496,7 @@ def tool_extraction_sync(
             game_version=game_version,
             project_version=project_version,
             force=force_flag,
+            use_cache=use_cache_flag,
             dry_run=dry,
             cancel_check=cancel_cb,
             log=log,
@@ -2055,7 +2065,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "extraction_id": "新版提取记录 id",
             "mode": "incremental 仅增改（安全默认）/ sync 全量增删对齐（需确认）",
             "layout": "mirror 按原目录 1:1 镜像 / single 单文件对齐",
-            "path": "镜像模式的平台目录前缀（可选）",
+            "path": "镜像模式的平台目标目录前缀（写入时附加前缀，可选）",
+            "scope_dir": "限定同步目录（留空=根目录；配合 include_subdirs=false 可仅同步根目录直属文件）",
+            "include_subdirs": "是否包含子目录（默认 true；false=仅当前目录直属文件，不含任何子目录）",
+            "only_files": "可选：只同步指定相对路径（逗号分隔或数组，如 index.html, data/Actors.json）",
             "file_id": "单文件模式的目标文件 id",
             "migrate_translations": "译文迁移：cross_file 跨文件 / same_file 同文件 / off 关闭",
             "migrated_stage": "迁移后状态：preserve 保留原阶段 / translated 降为已翻译",
