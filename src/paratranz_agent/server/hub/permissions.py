@@ -176,7 +176,7 @@ def classify_software_tool(tool_name: str, args: dict[str, Any] | None = None) -
             return "L1", f"演练调用 {t}（dry_run=true）"
         return "L2", f"批量修改/上传 ParaTranz 平台数据（{t}）"
 
-    if t in ("plan", "translate", "review", "blocked_review", "glossary", "styleguide", "run", "sync_progress"):
+    if t in ("plan", "translate", "review", "blocked_review", "glossary", "styleguide", "run", "sync_progress", "sync_tm"):
         return "L1", f"执行常规汉化流水线工具 {t}"
 
     # 未知工具一律按 L2 保守拦截

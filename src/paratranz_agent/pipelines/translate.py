@@ -42,6 +42,10 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 
 # 单批原文+上下文默认字符预算（0 = 不限，纯按 batch_size 切批）
 DEFAULT_BATCH_MAX_CHARS = 6000
+# 单批注入 Prompt 的 TM 参考默认总字符预算（0 = 不限）
+DEFAULT_TM_MAX_CHARS = 3000
+# 单批最多携带的 TM 参考条数硬上限
+MAX_PROMPT_REFS = 60
 
 
 def _chunk_batches(
@@ -424,26 +428,57 @@ class TranslatePipeline:
     def _build_messages(
         self, batch: list[StringItem], *, terms: dict[str, dict]
     ) -> list[dict]:
-        refs: list[dict] = []
-        seen: set[str] = set()
+        from ..store import TM_VERIFIED_QUALITY
+
+        max_chars = max(0, int(getattr(self.cfg.translate, "tm_max_chars", DEFAULT_TM_MAX_CHARS)))
+        primary: list[tuple[float, float, object]] = []
+        secondary: list[tuple[float, float, object]] = []
         for s in batch:
-            for hit in self.store.tm_search(
+            hits = self.store.tm_search(
                 s.original,
                 top_k=self.cfg.translate.tm_top_k,
                 min_score=self.cfg.translate.tm_min_score,
                 # 只在「本项目 + 通用池」里找：跨项目的机翻串味会直接写进平台
                 project=self.client.project_id,
-            ):
-                if hit.source in seen:
-                    continue
-                seen.add(hit.source)
-                refs.append({"source": hit.source, "target": hit.target, "score": round(hit.score, 2)})
+            )
+            for idx, hit in enumerate(hits):
+                qual = float(getattr(hit, "quality", 0.5) or 0.0)
+                rank = float(hit.score) * (0.85 + 0.30 * max(0.0, min(1.0, qual)))
+                bucket = primary if idx == 0 else secondary
+                bucket.append((rank, qual, hit))
+
+        # 两轮装填：先保底每条词条的最佳命中（避免首条吃满预算），再按质量加权分补充次优参考
+        primary.sort(key=lambda x: (x[0], x[1], x[2].score), reverse=True)
+        secondary.sort(key=lambda x: (x[0], x[1], x[2].score), reverse=True)
+
+        refs: list[dict] = []
+        seen: set[str] = set()
+        used_chars = 0
+        for _, qual, hit in (*primary, *secondary):
+            if len(refs) >= MAX_PROMPT_REFS:
+                break
+            if hit.source in seen:
+                continue
+            cost = len(hit.source) + len(hit.target)
+            if max_chars > 0 and refs and used_chars + cost > max_chars:
+                continue
+            seen.add(hit.source)
+            used_chars += cost
+            entry: dict[str, object] = {
+                "source": hit.source,
+                "target": hit.target,
+                "score": round(hit.score, 2),
+            }
+            if qual >= TM_VERIFIED_QUALITY:
+                entry["verified"] = True
+            refs.append(entry)
+
         payload = {
             "style": self.cfg.project.style,
             "source_lang": self.cfg.project.source_lang,
             "target_lang": self.cfg.project.target_lang,
             "glossary": self._glossary_for([s.original for s in batch], terms=terms),
-            "references": refs[:60],
+            "references": refs,
             "items": [
                 {
                     "id": s.id,

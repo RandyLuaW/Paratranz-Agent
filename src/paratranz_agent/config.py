@@ -85,6 +85,8 @@ class TranslateCfg(_Strict):
     tm_top_k: int = 5
     # 低于该相似度的 TM 不作为参考
     tm_min_score: float = 0.45
+    # 单批注入 Prompt 的 TM 参考总字符上限（0 = 不限；避免 FTS5 高召回撑爆单批上下文）
+    tm_max_chars: int = 3000
     # 术语表命中时是否强制替换
     enforce_terms: bool = True
     # 是否调用平台 suggestions 接口补充参考（串行，慢）

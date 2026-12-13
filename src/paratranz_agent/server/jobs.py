@@ -44,6 +44,7 @@ DEFAULT_TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
     "extraction_sync": ("project", "strings"),
     "project_version": ("project",),
     "sync_progress": (),
+    "sync_tm": (),
     "glossary": ("glossary",),
     "styleguide": ("styleguide",),
     "writeback": ("writeback",),

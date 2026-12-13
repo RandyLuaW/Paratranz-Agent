@@ -71,6 +71,50 @@ def register(app: FastAPI, d: Deps) -> None:
         ctx.logs.add(f"提交修复文件进度任务（job {job.id}）", source="project")
         return {"ok": True, "job": job.as_dict(), "job_id": job.id}
 
+    @app.get("/api/tm/stats")
+    def tm_stats_api() -> dict:
+        """读取本地 FTS5 翻译记忆统计（当前项目总量、高质条数与全库总量）。"""
+        pid = int(ctx.settings.project_id or (ctx.client.project_id if ctx.mock else 0))
+        stats = ctx.store.tm_stats(project=pid if pid > 0 else None)
+        return {
+            "ok": True,
+            "project_id": pid,
+            "total_all": ctx.store.tm_size(),
+            **stats,
+        }
+
+    @app.post("/api/tm/sync")
+    def sync_tm_api(body: dict | None = None) -> dict:
+        """从 ParaTranz 平台拉取高质量译文预热本地 FTS5 翻译记忆。"""
+        body = body or {}
+        args: dict[str, object] = {}
+        if "min_stage" in body and body.get("min_stage") is not None:
+            try:
+                ms = int(body.get("min_stage"))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, "min_stage 必须是 1 / 3 / 5") from exc
+            if ms not in (1, 3, 5):
+                raise HTTPException(400, "min_stage 只能是 1（已翻译）、3（已检查）或 5（已审核）")
+            args["min_stage"] = ms
+        if body.get("files") is not None:
+            args["files"] = body.get("files")
+        if body.get("max_items") is not None:
+            args["max_items"] = body.get("max_items")
+        if body.get("placeholder_mode") is not None:
+            args["placeholder_mode"] = body.get("placeholder_mode")
+        if "dry_run" in body and body.get("dry_run") is not None:
+            args["dry_run"] = as_bool(body.get("dry_run"), name="dry_run")
+        try:
+            ctx.guard()
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        job = runner.submit("sync_tm", args)
+        ctx.logs.add(
+            f"提交同步高质 TM 任务（job {job.id}，min_stage={args.get('min_stage', 3)}）",
+            source="project",
+        )
+        return {"ok": True, "job": job.as_dict(), "job_id": job.id}
+
     @app.get("/api/tasks")
     def tasks() -> dict:
         try:

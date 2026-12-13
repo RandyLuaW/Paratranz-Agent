@@ -486,7 +486,8 @@ def test_ledger_v7_migration_and_file_batch_drilldown(tmp_path: Path):
     st = Store(db_path)
     try:
         ver = st.db.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == SCHEMA_VERSION == 7
+        assert ver == SCHEMA_VERSION
+        assert ver >= 7
         st.ledger_mark("translate", "101", "write", "mt", project=6896, job="job-x", file_id=10)
         rows = st.ledger_items_for_job("job-x", project=6896)
         assert rows[0]["file_id"] == 10

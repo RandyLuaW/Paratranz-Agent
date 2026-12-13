@@ -530,6 +530,7 @@ def tool_status(ctx: AppContext, *, job=None, runner=None, **_: Any) -> dict:
         "task_summary": _task_summary(tasks),
         "terms": terms,
         "local_tm": ctx.store.tm_size(),
+        "local_tm_stats": ctx.store.tm_stats(project=ctx.client.project_id),
         # 读不到就说读不到：0 和「没读出来」必须能区分
         "tasks_error": tasks_error,
         "terms_error": terms_error,
@@ -1716,6 +1717,56 @@ def tool_sync_progress(
     return {"ok": not res.get("failed"), **res}
 
 
+def tool_sync_tm(
+    ctx: AppContext,
+    *,
+    min_stage: Any = 3,
+    files: Any = None,
+    max_items: Any = 50000,
+    placeholder_mode: Any = None,
+    dry_run: Any = False,
+    job=None,
+    runner=None,
+    **_: Any,
+) -> dict:
+    """从 ParaTranz 拉取高质量译文预热本地 FTS5 翻译记忆（只读平台、只写本地 agent.db）。"""
+    from ..pipelines.tm_sync import sync_tm_from_platform
+
+    _guard(ctx)
+    st_min = 3 if min_stage in (None, "") else as_int(min_stage, name="min_stage")
+    cap = 50000 if max_items in (None, "") else as_int(max_items, name="max_items")
+    dry = False if dry_run is None else as_bool(dry_run, name="dry_run")
+
+    file_list: list[str] | None = None
+    if isinstance(files, str) and files.strip():
+        file_list = [x.strip() for x in files.split(",") if x.strip()]
+    elif isinstance(files, (list, tuple)):
+        file_list = [str(x).strip() for x in files if str(x).strip()]
+
+    ph_mode = str(
+        placeholder_mode if placeholder_mode not in (None, "")
+        else (ctx.settings.writeback_placeholder_mode or "safe")
+    ).strip().lower()
+
+    def log(msg: str) -> None:
+        if job and runner:
+            runner.log(job, msg)
+
+    cancel = (lambda: runner.is_cancelled(job.id)) if (job and runner) else None
+    stats = sync_tm_from_platform(
+        ctx.client,
+        ctx.store,
+        min_stage=st_min,
+        files=file_list,
+        max_items=cap,
+        dry_run=dry,
+        placeholder_mode=ph_mode,
+        log=log,
+        cancel_check=cancel,
+    )
+    return {"ok": True, **stats.as_dict()}
+
+
 def tool_writeback_analyze(
     ctx: AppContext,
     *,
@@ -1870,6 +1921,7 @@ def build_registry(ctx: AppContext) -> dict[str, Callable[..., dict]]:
         "extraction_sync": bind("extraction_sync", tool_extraction_sync),
         "project_version": bind("project_version", tool_project_version),
         "sync_progress": bind("sync_progress", tool_sync_progress),
+        "sync_tm": bind("sync_tm", tool_sync_tm),
         "writeback": bind("writeback", tool_writeback),
         "writeback_analyze": bind("writeback_analyze", tool_writeback_analyze),
         "writeback_apply": bind("writeback_apply", tool_writeback_apply),
@@ -2127,6 +2179,23 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "writes": False,
         "agent": "allow",
         "endpoint": "POST /projects/{id}/files/{fid}/translation",
+    },
+    {
+        "name": "sync_tm",
+        "label": "同步高质 TM",
+        "label_en": "Sync verified TM",
+        "description": "从 ParaTranz 拉取已检查/已审核（或已翻译）译文预热本地 FTS5 翻译记忆库（只读平台、自动过滤占位符异常译文）",
+        "description_en": "Pull checked/reviewed (or translated) strings from ParaTranz to warm up the local FTS5 fuzzy TM (read-only on platform)",
+        "params": {
+            "min_stage": "最低阶段门槛：3 已检查（默认）/ 5 仅已审核 / 1 含已翻译",
+            "files": "可选：只同步这些文件或目录前缀（逗号分隔或数组）",
+            "max_items": "单次拉取上限（默认 50000）",
+            "placeholder_mode": "占位符校验：safe（默认）/ strict / off",
+            "dry_run": "仅统计不写本地 TM（默认 false）",
+        },
+        "writes": False,
+        "agent": "allow",
+        "endpoint": "GET /projects/{id}/strings",
     },
     {
         "name": "writeback_analyze",

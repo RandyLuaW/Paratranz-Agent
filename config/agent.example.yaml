@@ -32,6 +32,7 @@ translate:
   blocked_mode: queue        # 被拦译文处理：queue=仅存本地待复核队列 / dispute=同时写入平台「有疑问」stage=2
   tm_top_k: 5                # 每批塞几条 TM 参考
   tm_min_score: 0.45
+  tm_max_chars: 3000         # 单批注入 Prompt 的 TM 参考字符上限（0 = 不限）
   enforce_terms: true
   use_platform_suggestions: false   # 平台 suggestions 接口必须串行，慢；默认关
   force_overwrite: false     # true 会覆盖人工译文，慎用

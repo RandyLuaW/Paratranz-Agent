@@ -266,6 +266,7 @@ class RuntimeSettings(BaseModel):
     style: str = "简体中文，口语自然，保留角色语气与口癖；专有名词严格遵循术语表"
     batch_size: int = 40
     batch_max_chars: int = 6000
+    tm_max_chars: int = 3000
     blocked_mode: str = "queue"
     review_pass_stage: int = 3
     review_block_on: str = "error"
@@ -572,6 +573,7 @@ class RuntimeSettings(BaseModel):
                 "translate": {
                     "batch_size": self.batch_size,
                     "batch_max_chars": self.batch_max_chars,
+                    "tm_max_chars": self.tm_max_chars,
                     "blocked_mode": "dispute" if self.blocked_mode == "dispute" else "queue",
                 },
                 "review": {

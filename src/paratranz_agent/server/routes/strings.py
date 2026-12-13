@@ -293,6 +293,20 @@ def register(app: FastAPI, d: Deps) -> None:
                 project=ctx.settings.project_id,
                 file_id=(fresh.file_id or 0) if fresh is not None else 0,
             )
+            # 人工修改非空译文时自动回流高质 TM（quality=0.98）
+            if (
+                has_tr
+                and fresh is not None
+                and (fresh.original or "").strip()
+                and (fresh.translation or "").strip()
+            ):
+                ctx.store.tm_add(
+                    fresh.original,
+                    fresh.translation,
+                    project=int(getattr(client, "project_id", 0) or ctx.settings.project_id or 0),
+                    origin="human",
+                    quality=0.98,
+                )
             if fresh is not None and fresh.file_id and hasattr(client, "sync_file_progress"):
                 client.sync_file_progress([int(fresh.file_id)])
         except Exception:  # noqa: BLE001 - 记账或进度刷新失败不该让写回报错

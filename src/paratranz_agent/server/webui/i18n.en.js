@@ -1134,4 +1134,26 @@ Object.assign(window.I18N.en, {
   "确认彻底删除这条记录的全部回写存储（含报告与全部原地备份）？":
     "Delete all writeback storage (reports and all in-place backups) for this record?",
   "已删除备份": "Deleted backup",
+  "同步 TM": "Sync TM",
+  "从 ParaTranz 拉取已检查/已审核的高质量译文预热本地 FTS5 模糊翻译记忆":
+    "Pull checked/reviewed translations from ParaTranz to warm up the local FTS5 fuzzy TM",
+  "单批 TM 参考字符上限": "Max TM reference chars per batch",
+  "0 = 不限；限制每批注入提示词的模糊翻译记忆总长度，优先保留高质已校对译文。":
+    "0 = unlimited; caps total fuzzy TM reference length per batch, prioritizing verified translations.",
+  "从平台同步高质量 TM": "Sync verified TM from platform",
+  "最低同步阶段": "Minimum stage",
+  "3 已检查及以上（推荐：已检查 + 已审核）": "3 Checked & above (recommended: checked + reviewed)",
+  "5 仅已审核（最高纯度）": "5 Reviewed only (highest purity)",
+  "1 含已翻译（全量预热，权重按阶段分层）": "1 Include translated (full warm-up, weighted by stage)",
+  "限定目录或文件（可选，逗号分隔）": "Limit to folders/files (optional, comma-separated)",
+  "留空 = 同步全项目": "Blank = entire project",
+  "仅只读拉取平台译文并写入本地 agent.db 的 FTS5 模糊翻译记忆库，绝不改动平台数据；同步前自动过滤占位符异常译文。":
+    "Read-only pull from ParaTranz into local agent.db FTS5 fuzzy TM; platform data is untouched and placeholder-broken strings are filtered out.",
+  "开始同步": "Start sync",
+  "同步中…": "Syncing…",
+  "已提交同步 TM 任务，等待完成…": "TM sync job submitted, waiting for completion…",
+  "TM 同步完成": "TM sync complete",
+  "条入库": "stored",
+  "高质": "verified",
+  "同步 TM 失败": "TM sync failed",
 });

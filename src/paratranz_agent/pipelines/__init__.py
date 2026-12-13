@@ -14,6 +14,7 @@ from .review import ReviewPipeline, ReviewStats
 from .blocked_review import BlockedReviewPipeline, BlockedReviewStats
 from .glossary import GlossaryPipeline, TermCandidate
 from .styleguide import StyleGuidePipeline
+from .tm_sync import TMSyncStats, sync_tm_from_platform
 
 __all__ = [
     "PlanPipeline",
@@ -27,4 +28,6 @@ __all__ = [
     "GlossaryPipeline",
     "TermCandidate",
     "StyleGuidePipeline",
+    "TMSyncStats",
+    "sync_tm_from_platform",
 ]

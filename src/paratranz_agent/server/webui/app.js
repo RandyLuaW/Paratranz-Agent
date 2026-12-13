@@ -488,7 +488,7 @@ function renderOverview(main) {
           : `平台任务 ${esc(taskText)}`}${
           snapTs ? ` · 数据更新于 ${fmtTime(snapTs)}` : ''}${
           pendingMismatch ? ` · <b style="color:var(--warn)">目录汇总待翻译（${dirPendingSum}）与总览（${pending}）存在差异，请点刷新</b>` : ''}`,
-      '<button class="btn" id="syncProjProg" title="触发 ParaTranz 重算所有文件的已翻译/已检查统计进度">修复进度</button> <button class="btn" id="editProjVer">版本号</button> <button class="btn" id="refreshProj">刷新</button>'
+      '<button class="btn" id="syncTmBtn" title="从 ParaTranz 拉取已检查/已审核的高质量译文预热本地 FTS5 模糊翻译记忆">同步 TM</button> <button class="btn" id="syncProjProg" title="触发 ParaTranz 重算所有文件的已翻译/已检查统计进度">修复进度</button> <button class="btn" id="editProjVer">版本号</button> <button class="btn" id="refreshProj">刷新</button>'
     )}
 
     ${state.llmReady ? '' : `
@@ -507,7 +507,7 @@ function renderOverview(main) {
       ${metric('文件', g.files, { ico: '▦' })}
       ${metric('词数', fmtNum(g.words), { ico: '#' })}
       ${renderMetricOrError('术语', p.terms, p.terms_error, { ico: '≡' })}
-      ${metric('本地 TM', p.local_tm, { ico: '⧉' })}
+      ${metric('本地 TM', p.local_tm_stats ? `${p.local_tm_stats.total}<small>高质 ${p.local_tm_stats.verified}</small>` : p.local_tm, { ico: '⧉' })}
     </div>
 
     <div class="split">
@@ -553,7 +553,7 @@ function renderOverview(main) {
           <div class="kv"><span class="k">游戏版本</span><span class="v">${esc(p.project.game_version || '未设置')}</span></div>
           <div class="kv"><span class="k">项目版本</span><span class="v">${esc(p.project.project_version || '未设置')}</span></div>
           <div class="kv"><span class="k">平台任务</span><span class="v">${esc(taskText)}</span></div>
-          <div class="kv"><span class="k">本地 TM</span><span class="v">${p.local_tm} 条</span></div>
+          <div class="kv"><span class="k">本地 TM</span><span class="v">${p.local_tm_stats ? `${p.local_tm_stats.total} 条（高质 ${p.local_tm_stats.verified} 条${p.local_tm_stats.fts_ready ? ' · FTS5' : ''}）` : `${p.local_tm} 条`}</span></div>
           <div class="kv"><span class="k">术语</span><span class="v">${p.terms} 条</span></div>
           <div class="kv"><span class="k">目录</span><span class="v">${dirs.length} 个</span></div>
         </div>
@@ -562,6 +562,8 @@ function renderOverview(main) {
   `;
 
   $('#refreshProj').onclick = () => refreshAll();
+  const tmBtn = $('#syncTmBtn');
+  if (tmBtn) tmBtn.onclick = () => openSyncTmDialog(tmBtn);
   const spBtn = $('#syncProjProg');
   if (spBtn) spBtn.onclick = () => triggerSyncProgress(spBtn);
   const verBtn = $('#editProjVer');
@@ -2116,6 +2118,11 @@ function renderSettings(main) {
           <div class="muted" style="font-size:11.5px;margin-top:4px">
             0 = 不限；长对话密集时按字符预算提前切批，防止单批过大触发长尾超时。
           </div></div>
+        <div class="formrow"><label class="lbl">单批 TM 参考字符上限</label>
+          <input class="field" id="s_tm_chars" type="number" min="0" max="50000" value="${esc(s.tm_max_chars ?? 3000)}">
+          <div class="muted" style="font-size:11.5px;margin-top:4px">
+            0 = 不限；限制每批注入提示词的模糊翻译记忆总长度，优先保留高质已校对译文。
+          </div></div>
         <div class="formrow"><label class="lbl">被拦译文处理方式</label>
           <select class="field" id="s_blocked_mode">
             <option value="queue" ${(s.blocked_mode || 'queue') !== 'dispute' ? 'selected' : ''}>仅存本地待复核队列（推荐，不碰平台）</option>
@@ -2185,6 +2192,8 @@ function renderSettings(main) {
 async function saveSettings() {
   const rawChars = ($('#s_batch_chars')?.value ?? '').trim();
   const parsedChars = rawChars === '' ? 6000 : Number(rawChars);
+  const rawTmChars = ($('#s_tm_chars')?.value ?? '').trim();
+  const parsedTmChars = rawTmChars === '' ? 3000 : Number(rawTmChars);
   const body = {
     project_id: Number($('#s_project').value) || 0,
     base_url: $('#s_base').value.trim(),
@@ -2192,6 +2201,7 @@ async function saveSettings() {
     style: $('#s_style').value,
     batch_size: Number($('#s_batch').value) || 40,
     batch_max_chars: Number.isFinite(parsedChars) ? Math.max(0, Math.trunc(parsedChars)) : 6000,
+    tm_max_chars: Number.isFinite(parsedTmChars) ? Math.max(0, Math.trunc(parsedTmChars)) : 3000,
     blocked_mode: ($('#s_blocked_mode')?.value === 'dispute') ? 'dispute' : 'queue',
     per_run_limit: Number($('#s_limit').value) || 200,
     review_pass_stage: Number($('#s_pass').value),
@@ -5022,6 +5032,82 @@ async function showExtractionDetail(main, jid) {
   } catch (e) {
     out.innerHTML = `<div style="color:var(--err);margin-top:12px">${esc(e.message)}</div>`;
   }
+}
+
+/* ---- 同步平台高质量译文到本地 FTS5 TM ---- */
+function openSyncTmDialog(triggerBtn) {
+  const el = document.createElement('div');
+  el.className = 'modal';
+  el.innerHTML = `
+    <div class="modal-box" style="width:min(480px,92vw)">
+      <div class="modal-head"><b>${t('从平台同步高质量 TM')}</b></div>
+      <div class="modal-body">
+        <div class="formrow">
+          <label class="lbl">${t('最低同步阶段')}</label>
+          <select class="field" id="tm_sync_stage">
+            <option value="3" selected>${t('3 已检查及以上（推荐：已检查 + 已审核）')}</option>
+            <option value="5">${t('5 仅已审核（最高纯度）')}</option>
+            <option value="1">${t('1 含已翻译（全量预热，权重按阶段分层）')}</option>
+          </select>
+        </div>
+        <div class="formrow">
+          <label class="lbl">${t('限定目录或文件（可选，逗号分隔）')}</label>
+          <input class="field" id="tm_sync_files" placeholder="${t('留空 = 同步全项目')}">
+        </div>
+        <div class="dim" style="font-size:11.5px;margin-top:6px">
+          ${t('仅只读拉取平台译文并写入本地 agent.db 的 FTS5 模糊翻译记忆库，绝不改动平台数据；同步前自动过滤占位符异常译文。')}
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" id="tm_sync_cancel">${t('取消')}</button>
+        <button class="btn primary" id="tm_sync_go">${t('开始同步')}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  const close = () => el.remove();
+  $('#tm_sync_cancel', el).onclick = close;
+  el.onclick = (e) => { if (e.target === el) close(); };
+  $('#tm_sync_go', el).onclick = async () => {
+    const minStage = Number($('#tm_sync_stage', el).value) || 3;
+    const filesVal = ($('#tm_sync_files', el).value || '').trim();
+    close();
+    if (triggerBtn && triggerBtn.disabled) return;
+    const oldText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = t('同步中…');
+    }
+    try {
+      const payload = { min_stage: minStage };
+      if (filesVal) payload.files = filesVal;
+      const r = await api('POST', '/api/tm/sync', payload);
+      const jobId = r.job_id || (r.job && r.job.id);
+      toast(t('已提交同步 TM 任务，等待完成…'));
+      if (jobId) {
+        for (let i = 0; i < 300; i++) {
+          await new Promise((res) => setTimeout(res, 1000));
+          const j = (await api('GET', `/api/jobs/${encodeURIComponent(jobId)}`)).job;
+          if (j.status === 'done') {
+            const res = j.result || {};
+            toast(`${t('TM 同步完成')}：${res.stored || 0} ${t('条入库')}（${t('高质')} ${res.tm_verified || 0}）`);
+            await refreshAll();
+            break;
+          }
+          if (j.status === 'failed' || j.status === 'cancelled') {
+            toast(j.error || t('同步 TM 失败'), true);
+            break;
+          }
+        }
+      }
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      if (triggerBtn && triggerBtn.isConnected) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = oldText || t('同步 TM');
+      }
+    }
+  };
 }
 
 /* ---- 一键修复平台文件统计进度 ---- */

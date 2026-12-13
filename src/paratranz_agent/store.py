@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -30,9 +31,11 @@ CREATE TABLE IF NOT EXISTS tm (
     origin TEXT NOT NULL DEFAULT 'mt',      -- mt | human | platform
     quality REAL NOT NULL DEFAULT 0.5,
     created_at REAL NOT NULL,
+    source_tokens TEXT NOT NULL DEFAULT '',
     UNIQUE(src_hash, target, origin)
 );
 CREATE INDEX IF NOT EXISTS idx_tm_hash ON tm(src_hash);
+CREATE INDEX IF NOT EXISTS idx_tm_project_quality ON tm(project, quality DESC);
 
 CREATE TABLE IF NOT EXISTS term (
     term TEXT PRIMARY KEY,
@@ -211,6 +214,126 @@ def _migrate_to_v7(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ledger ADD COLUMN file_id INTEGER NOT NULL DEFAULT 0")
 
 
+# --------------------------------------------------------------- FTS5 分词与质量分级
+# 高质 TM 门槛：平台已检查(0.92) / 已审核(0.98) / 校对通过(0.90~0.95) / 人工编辑(0.98)
+TM_VERIFIED_QUALITY = 0.85
+
+# 剥离游戏占位符与控制符后再做词元索引，避免 `{{girl.pronouns.subject}}` / `\N[1]` / `<b>`
+# 这类高频模板壳把真实语义词淹没掉。
+_TM_PLACEHOLDER_RE = re.compile(
+    r"\{\{[^{}]*\}\}|\\+[A-Za-z]+\[[^\]]*\]|</?[A-Za-z][^>]*>"
+    r"|%[0-9$.#+-]*[sdifuxXoGeE]|\{[^{}\s]{0,32}\}"
+)
+_TM_WORD_RE = re.compile(r"[a-z0-9_]{2,}")
+_TM_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+# 仅在构造 FTS5 查询串时过滤高频英文功能词，避免 `OR` 子句被 `the`/`and` 占满
+_TM_STOPWORDS = frozenset(
+    {
+        "the", "and", "you", "that", "for", "with", "this", "are", "was", "have",
+        "not", "but", "from", "your", "her", "his", "she", "they", "will", "can",
+        "all", "one", "out", "just", "like", "what", "when", "about", "into",
+        "than", "then", "them", "some", "very", "our", "its", "too", "did",
+        "had", "has", "were", "been", "would", "could", "should", "there", "their",
+    }
+)
+
+
+def tm_tokenize(text: str) -> str:
+    """为 SQLite FTS5 生成抗占位符干扰的中英混合索引词串。
+
+    - 英文/数字：剥离占位符后提取 >=2 字符小写词元；
+    - 中日韩文：提取 2-gram（单字直接保留），让 unicode61 原生支持 CJK 子串召回；
+    - 若整句剥离后为空（例如纯单字母/纯变量），退回原始字母数字字符，不留空串。
+    """
+    clean = _TM_PLACEHOLDER_RE.sub(" ", text or "").lower()
+    tokens = _TM_WORD_RE.findall(clean)
+    for seg in _TM_CJK_RE.findall(clean):
+        if len(seg) == 1:
+            tokens.append(seg)
+        else:
+            tokens.extend(seg[i : i + 2] for i in range(len(seg) - 1))
+    if not tokens:
+        fallback = re.findall(r"[a-z0-9\u4e00-\u9fff]+", (text or "").lower())
+        tokens = fallback
+    return " ".join(tokens)
+
+
+def _fts_query_expr(text: str, *, max_terms: int = 16) -> str:
+    """把查询原文转为安全的 FTS5 OR 检索式（全部词项双引号包裹，杜绝语法注入）。"""
+    raw_tokens = tm_tokenize(text).split()
+    if not raw_tokens:
+        return ""
+    filtered = [t for t in raw_tokens if t not in _TM_STOPWORDS]
+    pool = filtered or raw_tokens
+    # 优先选更长的实词/专有名词，区分度最高
+    seen: set[str] = set()
+    picked: list[str] = []
+    for t in sorted(pool, key=len, reverse=True):
+        if t in seen:
+            continue
+        seen.add(t)
+        picked.append(t)
+        if len(picked) >= max_terms:
+            break
+    return " OR ".join('"' + t.replace('"', '""') + '"' for t in picked)
+
+
+def _ensure_tm_fts(conn: sqlite3.Connection) -> bool:
+    """创建 TM 的 FTS5 外部内容虚表与同步触发器。环境未编译 FTS5 时返回 False。"""
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS tm_fts USING fts5("
+            "source_tokens, content='tm', content_rowid='id', tokenize='unicode61')"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS tm_ai AFTER INSERT ON tm BEGIN "
+            "INSERT INTO tm_fts(rowid, source_tokens) VALUES (new.id, new.source_tokens); "
+            "END;"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS tm_ad AFTER DELETE ON tm BEGIN "
+            "INSERT INTO tm_fts(tm_fts, rowid, source_tokens) "
+            "VALUES('delete', old.id, old.source_tokens); "
+            "END;"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS tm_au AFTER UPDATE OF source_tokens ON tm BEGIN "
+            "INSERT INTO tm_fts(tm_fts, rowid, source_tokens) "
+            "VALUES('delete', old.id, old.source_tokens); "
+            "INSERT INTO tm_fts(rowid, source_tokens) VALUES (new.id, new.source_tokens); "
+            "END;"
+        )
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def _migrate_to_v8(conn: sqlite3.Connection) -> None:
+    """v8：为本地 TM 补齐 `source_tokens` 列、质量索引与 SQLite FTS5 全文检索索引。
+
+    原实现靠 `substr(source,1,2)=? OR source LIKE '%前6字%'` 粗筛：句首换个人称、
+    加个说话人前缀或变量就会漏召回，且在大库（数万条）下每次退化为全表扫描。
+    升级后零新增第三方依赖即可获得毫秒级 BM25 模糊召回与质量加权排序。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tm)")}
+    if "source_tokens" not in cols:
+        conn.execute("ALTER TABLE tm ADD COLUMN source_tokens TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tm_project_quality ON tm(project, quality DESC)")
+
+    # 回填存量 TM 行的索引词串
+    rows = conn.execute(
+        "SELECT id, source FROM tm WHERE source_tokens = '' OR source_tokens IS NULL"
+    ).fetchall()
+    if rows:
+        conn.executemany(
+            "UPDATE tm SET source_tokens=? WHERE id=?",
+            [(tm_tokenize(r[1]), r[0]) for r in rows],
+        )
+
+    if _ensure_tm_fts(conn):
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+
 # 迁移步骤：下标 + 1 就是它升到的版本号，严格按顺序执行，只能往后追加。
 MIGRATIONS = (
     _migrate_to_v1,
@@ -220,6 +343,7 @@ MIGRATIONS = (
     _migrate_to_v5,
     _migrate_to_v6,
     _migrate_to_v7,
+    _migrate_to_v8,
 )
 
 # 当前 schema 版本，记在库文件的 `PRAGMA user_version` 里（不用 meta 表：版本号
@@ -252,6 +376,7 @@ class TMHit:
     target: str
     score: float
     origin: str
+    quality: float = 0.5
 
 
 def open_sqlite(path: str | Path) -> sqlite3.Connection:
@@ -306,6 +431,16 @@ class Store:
             self.db.executescript(SCHEMA)
             self._migrate()
             self.db.commit()
+            self._fts_ready = self._detect_fts_ready()
+
+    def _detect_fts_ready(self) -> bool:
+        try:
+            row = self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tm_fts'"
+            ).fetchone()
+            return row is not None
+        except sqlite3.OperationalError:
+            return False
 
     def _migrate(self) -> None:
         """按 `PRAGMA user_version` 把库逐级升到 `len(MIGRATIONS)`。
@@ -359,11 +494,18 @@ class Store:
     ) -> None:
         if not source.strip() or not target.strip():
             return
+        toks = tm_tokenize(source)
         with self._lock:
             self.db.execute(
-                "INSERT OR REPLACE INTO tm(src_hash, source, target, project, origin, quality, created_at)"
-                " VALUES(?,?,?,?,?,?,?)",
-                (src_hash(source), source, target, project, origin, quality, time.time()),
+                "INSERT INTO tm(src_hash, source, target, project, origin, quality, created_at, source_tokens)"
+                " VALUES(?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(src_hash, target, origin) DO UPDATE SET"
+                " quality=MAX(tm.quality, excluded.quality),"
+                " created_at=excluded.created_at,"
+                " source=excluded.source,"
+                " project=CASE WHEN tm.project=0 THEN 0 ELSE excluded.project END,"
+                " source_tokens=excluded.source_tokens",
+                (src_hash(source), source, target, int(project), origin, float(quality), time.time(), toks),
             )
             self.db.commit()
 
@@ -376,8 +518,10 @@ class Store:
         quality: float = 0.6,
     ) -> int:
         now = time.time()
+        proj = int(project)
+        qual = float(quality)
         payload = [
-            (src_hash(s), s, t, project, origin, quality, now)
+            (src_hash(s), s, t, proj, origin, qual, now, tm_tokenize(s))
             for s, t in rows
             if s and s.strip() and t and t.strip()
         ]
@@ -385,12 +529,26 @@ class Store:
             return 0
         with self._lock:
             self.db.executemany(
-                "INSERT OR REPLACE INTO tm(src_hash, source, target, project, origin, quality, created_at)"
-                " VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO tm(src_hash, source, target, project, origin, quality, created_at, source_tokens)"
+                " VALUES(?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(src_hash, target, origin) DO UPDATE SET"
+                " quality=MAX(tm.quality, excluded.quality),"
+                " created_at=excluded.created_at,"
+                " source=excluded.source,"
+                " project=CASE WHEN tm.project=0 THEN 0 ELSE excluded.project END,"
+                " source_tokens=excluded.source_tokens",
                 payload,
             )
             self.db.commit()
         return len(payload)
+
+    def _tm_exact_row(self, source: str, *, project: int = 0) -> sqlite3.Row | None:
+        with self._lock:
+            return self.db.execute(
+                "SELECT target, origin, quality FROM tm WHERE src_hash=? AND project IN (0, ?)"
+                " ORDER BY quality DESC, created_at DESC LIMIT 1",
+                (src_hash(source), int(project)),
+            ).fetchone()
 
     def tm_exact(self, source: str, *, project: int = 0) -> str | None:
         """精确命中一条记忆译文。
@@ -399,46 +557,102 @@ class Store:
         机翻如果在 B 项目命中，translate 会「只过 QA 就直接写进平台」，还报
         「TM 命中」（看着是好事）。`project=0` 表示通用池（人工确认过的译法）。
         """
-        with self._lock:
-            row = self.db.execute(
-                "SELECT target FROM tm WHERE src_hash=? AND project IN (0, ?)"
-                " ORDER BY quality DESC, created_at DESC LIMIT 1",
-                (src_hash(source), int(project)),
-            ).fetchone()
+        row = self._tm_exact_row(source, project=project)
         return row["target"] if row else None
 
     def tm_search(
         self, source: str, *, top_k: int = 5, min_score: float = 0.45, project: int = 0
     ) -> list[TMHit]:
-        exact = self.tm_exact(source, project=project)
-        if exact:
-            return [TMHit(source, exact, 1.0, "exact")]
-        # 粗筛：同首两字符或包含原文前 6 字符，避免每次全表算 bigram
-        prefix = source.strip()[:2]
-        with self._lock:
-            rows = self.db.execute(
-                "SELECT source, target, origin FROM tm WHERE project IN (0, ?)"
-                " AND (substr(source,1,2)=? OR source LIKE ?) LIMIT 400",
-                (int(project), prefix, f"%{source.strip()[:6]}%"),
-            ).fetchall()
-            if not rows:
+        exact_row = self._tm_exact_row(source, project=project)
+        if exact_row is not None:
+            return [TMHit(source, exact_row["target"], 1.0, "exact", float(exact_row["quality"]))]
+
+        proj = int(project)
+        rows: list[sqlite3.Row] = []
+
+        # 1) 首选 FTS5 BM25 毫秒级召回（免疫句首微调、人称替换与占位符干扰）
+        if self._fts_ready:
+            expr = _fts_query_expr(source)
+            if expr:
+                try:
+                    with self._lock:
+                        rows = self.db.execute(
+                            "SELECT t.source, t.target, t.origin, t.quality "
+                            "FROM tm_fts JOIN tm t ON t.id = tm_fts.rowid "
+                            "WHERE tm_fts MATCH ? AND t.project IN (0, ?) "
+                            "ORDER BY bm25(tm_fts) LIMIT 80",
+                            (expr, proj),
+                        ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+
+        # 2) 无 FTS5 命中（如极短纯符号）或旧环境降级：按前缀/子串再退高质最近样本
+        if not rows:
+            prefix = source.strip()[:2]
+            with self._lock:
                 rows = self.db.execute(
-                    "SELECT source, target, origin FROM tm WHERE project IN (0, ?)"
-                    " ORDER BY id DESC LIMIT 400",
-                    (int(project),),
+                    "SELECT source, target, origin, quality FROM tm WHERE project IN (0, ?)"
+                    " AND (substr(source,1,2)=? OR source LIKE ?)"
+                    " ORDER BY quality DESC, id DESC LIMIT 200",
+                    (proj, prefix, f"%{source.strip()[:6]}%"),
                 ).fetchall()
-        hits: list[TMHit] = []
+                if not rows:
+                    rows = self.db.execute(
+                        "SELECT source, target, origin, quality FROM tm WHERE project IN (0, ?)"
+                        " ORDER BY quality DESC, id DESC LIMIT 200",
+                        (proj,),
+                    ).fetchall()
+
+        # 3) 同一原文只保留质量最高的一条，再用 bigram Dice + 质量加权精排
+        best_by_src: dict[str, tuple[float, TMHit]] = {}
         for r in rows:
-            sc = similarity(source, r["source"])
-            if sc >= min_score:
-                hits.append(TMHit(r["source"], r["target"], sc, r["origin"]))
-        hits.sort(key=lambda h: h.score, reverse=True)
-        return hits[:top_k]
+            cand_src = r["source"]
+            sc = similarity(source, cand_src)
+            if sc < min_score:
+                continue
+            qual = max(0.0, min(1.0, float(r["quality"] or 0.0)))
+            rank_score = sc * (0.85 + 0.30 * qual)
+            prev = best_by_src.get(cand_src)
+            if prev is None or (qual, rank_score) > (prev[1].quality, prev[0]):
+                best_by_src[cand_src] = (
+                    rank_score,
+                    TMHit(cand_src, r["target"], sc, r["origin"], qual),
+                )
+
+        ranked = sorted(
+            best_by_src.values(),
+            key=lambda pair: (pair[0], pair[1].quality, pair[1].score),
+            reverse=True,
+        )
+        return [hit for _, hit in ranked[: max(0, int(top_k))]]
 
     def tm_size(self) -> int:
         with self._lock:
             row = self.db.execute("SELECT COUNT(*) c FROM tm").fetchone()
         return int(row["c"])
+
+    def tm_stats(self, *, project: int | None = None) -> dict[str, int | bool]:
+        """统计本地 TM 规模与高质量（已校对/人工）条数。"""
+        with self._lock:
+            if project is not None:
+                row = self.db.execute(
+                    "SELECT COUNT(*) total, "
+                    "SUM(CASE WHEN quality >= ? THEN 1 ELSE 0 END) verified "
+                    "FROM tm WHERE project IN (0, ?)",
+                    (TM_VERIFIED_QUALITY, int(project)),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    "SELECT COUNT(*) total, "
+                    "SUM(CASE WHEN quality >= ? THEN 1 ELSE 0 END) verified "
+                    "FROM tm",
+                    (TM_VERIFIED_QUALITY,),
+                ).fetchone()
+        return {
+            "total": int(row["total"] or 0),
+            "verified": int(row["verified"] or 0),
+            "fts_ready": bool(self._fts_ready),
+        }
 
     # -------------------------------------------------------------- Terms
     def term_upsert(

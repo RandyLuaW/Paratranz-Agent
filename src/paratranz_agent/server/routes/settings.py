@@ -34,6 +34,7 @@ _PATCH_CONSTRAINTS: dict[str, tuple] = {
     "rate_limit_per_min": (int | None, Field(default=None, ge=1, le=480)),
     "batch_size": (int | None, Field(default=None, ge=1, le=200)),
     "batch_max_chars": (int | None, Field(default=None, ge=0, le=200000)),
+    "tm_max_chars": (int | None, Field(default=None, ge=0, le=50000)),
     "blocked_mode": (Literal["queue", "dispute"] | None, None),
     "max_strings_per_task": (int | None, Field(default=None, ge=1)),
     "per_run_limit": (int | None, Field(default=None, ge=1)),

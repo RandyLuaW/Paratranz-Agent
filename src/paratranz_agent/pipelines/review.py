@@ -642,6 +642,24 @@ class ReviewPipeline:
             _write(reset_ids, Stage.UNTRANSLATED, "reset_empty", "重置空译文")
         if local_pass:
             _write(local_pass, Stage(cfg.pass_stage), "pass", "通过")
+            # 校对通过的词条自动回流高质本地 TM，提升后续模糊召回的参考锚点质量
+            try:
+                pass_set = set(local_pass)
+                tm_rows = [
+                    (s.original, s.translation)
+                    for s in targets
+                    if s.id in pass_set and (s.original or "").strip() and (s.translation or "").strip()
+                ]
+                if tm_rows:
+                    is_reviewed = int(cfg.pass_stage) >= int(Stage.REVIEWED)
+                    self.store.tm_add_many(
+                        tm_rows,
+                        project=self.client.project_id,
+                        origin="reviewed" if is_reviewed else "checked",
+                        quality=0.95 if is_reviewed else 0.90,
+                    )
+            except Exception:  # noqa: BLE001 - 本地 TM 回流失败不阻断已落库的校对结果
+                pass
         self.store.ledger_commit()
         if on_items is not None:
             # 写回成功后推新 stage：界面上的阶段徽章据此就地变（3 已检查 / 2 有疑问）

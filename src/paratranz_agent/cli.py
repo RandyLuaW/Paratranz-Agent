@@ -77,6 +77,7 @@ translate:
   batch_size: 40
   tm_top_k: 5
   tm_min_score: 0.45
+  tm_max_chars: 3000
   enforce_terms: true
   use_platform_suggestions: false
   force_overwrite: false
@@ -984,6 +985,51 @@ def sync_extraction_cmd(
     ctx.close()
     if not dry_run and not res.get("ok", True):
         raise typer.Exit(1)
+
+
+@app.command("sync-tm")
+def sync_tm_cmd(
+    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    min_stage: int = typer.Option(3, "--min-stage", help="最低同步阶段：3 已检查（默认）/ 5 仅已审核 / 1 含已翻译"),
+    files: Optional[list[str]] = typer.Option(None, "--file", help="只同步指定文件或目录前缀（可重复传入或逗号分隔）"),  # noqa: B008
+    max_items: int = typer.Option(50000, "--max-items", help="单次拉取上限"),
+    placeholder_mode: str = typer.Option("safe", "--placeholder-mode", help="占位符校验：safe / strict / off"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="只统计不写入本地 TM"),
+    mock: bool = typer.Option(False, "--mock"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """从 ParaTranz 平台拉取已检查/已审核译文预热本地 FTS5 翻译记忆（只读平台）。"""
+    from .pipelines.tm_sync import sync_tm_from_platform
+
+    file_list = [p.strip() for raw in (files or []) for p in raw.split(",") if p.strip()] or None
+    ctx = _ctx(config, mock)
+    try:
+        stats = sync_tm_from_platform(
+            ctx.client,
+            ctx.store,
+            min_stage=min_stage,
+            files=file_list,
+            max_items=max_items,
+            dry_run=dry_run,
+            placeholder_mode=placeholder_mode,
+            log=(None if as_json else lambda m: err_console.print(f"[dim]{m}[/dim]")),
+        )
+    except Exception as exc:  # noqa: BLE001
+        ctx.close()
+        console.print(f"[red]同步 TM 失败：{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        _emit(stats.as_dict(), True)
+    else:
+        console.print(
+            f"{'[yellow]预览[/yellow]' if dry_run else '[green]TM 同步完成[/green]'}："
+            f"拉取 {stats.fetched} · "
+            f"{'预计入库 ' + str(stats.would_store) if dry_run else '入库 ' + str(stats.stored)} · "
+            f"已审核 {stats.stages.get('reviewed', 0)} / 已检查 {stats.stages.get('checked', 0)} / 已翻译 {stats.stages.get('translated', 0)} · "
+            f"当前项目 TM 共 {stats.tm_total} 条（高质 {stats.tm_verified} 条）"
+        )
+    ctx.close()
 
 
 @app.command("self-patch")

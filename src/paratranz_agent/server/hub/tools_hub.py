@@ -353,7 +353,7 @@ class HubToolRegistry:
             description=(
                 "调用 Paratranz Agent 的任意内置流水线/工具（通过统一 JobRunner 调度）。"
                 "支持的工具包括：plan、translate、review、blocked_review、glossary、styleguide、run、"
-                "sync_progress、extract、extractor_generate、extractor_improve、extraction_import、"
+                "sync_progress、sync_tm、extract、extractor_generate、extractor_improve、extraction_import、"
                 "extraction_upload、extraction_sync、project_version、writeback、writeback_analyze、"
                 "writeback_apply、qa_check。高危工具会自动触发对话内审批卡。"
             ),
@@ -633,6 +633,7 @@ class HubToolRegistry:
             "per_run_limit": m.get("per_run_limit"),
             "batch_size": m.get("batch_size"),
             "batch_max_chars": m.get("batch_max_chars"),
+            "tm_max_chars": m.get("tm_max_chars"),
             "blocked_mode": m.get("blocked_mode"),
             "writeback_out_dir": m.get("writeback_out_dir"),
             "writeback_mode": m.get("writeback_mode"),
