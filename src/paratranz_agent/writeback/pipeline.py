@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -43,7 +44,6 @@ from ..qa import (
     check_blocked_review_safety as qa_check_safe_placeholders,
     check_placeholders as qa_check_placeholders,
 )
-from ..server import extraction
 from .apply import apply_items, family_of_key
 from .base import WriteItem, split_key
 
@@ -205,31 +205,119 @@ class WritebackReport:
 
 
 # --------------------------------------------------------------------- 拉译文
+_PULL_DEFAULT_WORKERS = 8
+_PULL_TARGETED_MAX_FILES = 120
+_PULL_HARD_MAX_PAGES = 2000
+
+
+def _norm_file_path(path: str) -> str:
+    return (path or "").replace("\\", "/").strip("/")
+
+
+def _match_platform_files_for_rels(
+    platform_files: Sequence[Any],
+    target_rels: Sequence[str],
+) -> tuple[list[int], int, int]:
+    """将提取记录的相对路径集匹配到平台文件 ID 列表（宁全勿漏）。
+
+    仅当 **每一个** `rel` 都能在平台上找到精确或带目录前缀的后缀匹配
+    （兼容原名 `<rel>` 与 1:1 镜像 `<rel>.json`）时，才返回非空 `matched_fids`；
+    只要有任意 1 个 `rel` 匹配不到（例如单文件合并导入 `all.json`），返回空列表，
+    由调用方无损回退到全项目并发分页。
+
+    返回 `(matched_fids, matched_strings_total, project_strings_total)`。
+    """
+    uniq_rels = list(dict.fromkeys(_norm_file_path(r) for r in target_rels if _norm_file_path(r)))
+    if not uniq_rels or not platform_files:
+        return [], 0, 0
+
+    suffix_exact: dict[str, list[Any]] = {}
+    suffix_ci: dict[str, list[Any]] = {}
+    total_proj_strings = 0
+
+    def _register(path_str: str, pf_obj: Any) -> None:
+        if not path_str:
+            return
+        parts = path_str.split("/")
+        for k in range(len(parts)):
+            suf = "/".join(parts[k:])
+            suffix_exact.setdefault(suf, []).append(pf_obj)
+            suffix_ci.setdefault(suf.casefold(), []).append(pf_obj)
+
+    for pf in platform_files:
+        pf_id = getattr(pf, "id", None)
+        pf_name = _norm_file_path(str(getattr(pf, "name", "") or ""))
+        if not pf_id or not pf_name:
+            continue
+        total_proj_strings += max(0, int(getattr(pf, "total", 0) or 0))
+        _register(pf_name, pf)
+        if pf_name.lower().endswith(".json") and len(pf_name) > 5:
+            _register(pf_name[:-5], pf)
+
+    matched_fids: list[int] = []
+    seen_fids: set[int] = set()
+    matched_strings = 0
+
+    for rel in uniq_rels:
+        cands = suffix_exact.get(rel) or suffix_ci.get(rel.casefold())
+        if not cands:
+            return [], 0, total_proj_strings
+        for pf in cands:
+            fid = int(getattr(pf, "id", 0) or 0)
+            if fid and fid not in seen_fids:
+                seen_fids.add(fid)
+                matched_fids.append(fid)
+                matched_strings += max(0, int(getattr(pf, "total", 0) or 0))
+
+    return matched_fids, matched_strings, total_proj_strings
+
+
 def pull_translations(
     client: Any,
     *,
     min_stage: int = 3,
     file_id: int | None = None,
     max_items: int = 200_000,
-) -> tuple[dict[str, WriteItem], dict[str, int]]:
+    target_rels: Sequence[str] | None = None,
+    log: Callable[[str], None] | None = None,
+    workers: int = _PULL_DEFAULT_WORKERS,
+) -> tuple[dict[str, WriteItem], dict[str, Any]]:
     """从平台拉「确认过的译文」，返回 `({key: WriteItem}, 统计)`。
 
-    `file_id` 为空表示扫整个项目：key 全局唯一，按 key 匹配即可。
+    三级无损提速策略（始终实时读平台，不做陈旧缓存）：
+    1. 指定 `file_id`：支持 `get_file_strings` 时 1 次请求直拉整文件，免分页；
+    2. 未指定 `file_id` 但给出 `target_rels`：先调 1 次 `list_files()` 做精确/后缀匹配，
+       仅当**全部**涉及文件均确切命中且文件数明显少于全项目分页时，启用多并发
+       `get_file_strings` 定向直拉；任意 1 个文件未命中即无损回退全项目拉取；
+    3. 全项目 / 大批量：支持 `page_strings` 时先探测第 1 页真实 `pageCount`，
+       再用线程池并发拉取其余页（保留去重、重复页防死循环、截断标记与实时进度）。
+
     锁定态（stage=9）视为已确认——它比任何门槛都更终局。
 
     **原文为空的一律不取**：整条回写的安全模型建立在「文件里当前这段必须等于
     平台记录的原文」上；原文缺失就没法校验，写进去等于盲写位置。宁可少写。
     """
+    t0 = time.monotonic()
+    say = log or (lambda _m: None)
+    eff_workers = max(1, int(workers or 1))
     out: dict[str, WriteItem] = {}
-    stats = {
+    stats: dict[str, Any] = {
         "scanned": 0, "skipped_stage": 0, "skipped_disputed": 0,
         "skipped_empty": 0, "skipped_no_original": 0,
         # 达到 max_items 就停：以前这里悄悄停下，报表看不出"只扫了一部分"，
         # 于是「成品少了一半」被当成"平台上没有更多译文"。
         "truncated": False, "max_items": int(max_items),
+        "strategy": "iter_strings", "elapsed_ms": 0, "requests": 0,
     }
-    files = [file_id] if file_id else None
-    for s in client.iter_strings(file=files, max_items=max_items):
+    seen_ids: set[int] = set()
+
+    def _consume(s: Any, *, fallback_file_id: int = 0) -> bool:
+        """消费一条平台词条，返回是否因达到 `max_items` 而应立即停止。"""
+        sid = int(getattr(s, "id", 0) or 0)
+        if sid:
+            if sid in seen_ids:
+                return False
+            seen_ids.add(sid)
         stats["scanned"] += 1
         stage = int(s.stage)
         translation = (s.translation or "").strip()
@@ -238,27 +326,148 @@ def pull_translations(
         # 会跟着写进游戏文件。
         if stage == 2:
             stats["skipped_disputed"] += 1
-            continue
-        if stage < min_stage and stage != 9:
+        elif stage < min_stage and stage != 9:
             stats["skipped_stage"] += 1
-            continue
-        if not translation:
+        elif not translation:
             stats["skipped_empty"] += 1
-            continue
-        if not (s.original or "").strip():
+        elif not (s.original or "").strip():
             stats["skipped_no_original"] += 1
-            continue
-        out[s.key] = WriteItem(
-            key=s.key,
-            translation=translation,
-            original=s.original or "",
-            stage=stage,
-            string_id=int(getattr(s, "id", 0) or 0),
-            file_id=int(getattr(s, "file_id", 0) or 0),
+        else:
+            out[s.key] = WriteItem(
+                key=s.key,
+                translation=translation,
+                original=s.original or "",
+                stage=stage,
+                string_id=sid,
+                file_id=int(getattr(s, "file_id", 0) or fallback_file_id or 0),
+            )
+        if max_items and stats["scanned"] >= max_items:
+            stats["truncated"] = True
+            return True
+        return False
+
+    def _finish(strategy: str) -> tuple[dict[str, WriteItem], dict[str, Any]]:
+        stats["strategy"] = strategy
+        stats["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return out, stats
+
+    has_get_file = callable(getattr(client, "get_file_strings", None))
+    has_list_files = callable(getattr(client, "list_files", None))
+    has_page_strings = callable(getattr(client, "page_strings", None))
+
+    # 策略 1：指定了单个平台文件 → 1 次请求直拉整文件，无需翻页
+    if file_id and has_get_file:
+        stats["requests"] += 1
+        for s in client.get_file_strings(int(file_id)):
+            if _consume(s, fallback_file_id=int(file_id)):
+                break
+        return _finish("single_file")
+
+    # 策略 2：按提取记录涉及文件精准定向并发直拉（宁全勿漏）
+    if not file_id and target_rels and has_list_files and has_get_file:
+        stats["requests"] += 1
+        platform_files = client.list_files()
+        matched_fids, matched_strings, total_proj_strings = _match_platform_files_for_rels(
+            platform_files, target_rels
         )
+        est_500_pages = max(1, (total_proj_strings + 499) // 500) if total_proj_strings > 0 else 0
+        worth_targeted = (
+            0 < len(matched_fids) <= _PULL_TARGETED_MAX_FILES
+            and (
+                (total_proj_strings <= 0 and len(matched_fids) <= 32)
+                or (est_500_pages > 0 and len(matched_fids) <= est_500_pages)
+                or (total_proj_strings > 0 and matched_strings * 2 < total_proj_strings and len(matched_fids) <= 64)
+            )
+        )
+        if worth_targeted:
+            pool_n = min(eff_workers, len(matched_fids))
+            say(f"命中定向拉取：{len(matched_fids)} 个平台文件（{pool_n} 并发直拉，跳过无关文件）…")
+            if pool_n == 1:
+                for fid in matched_fids:
+                    stats["requests"] += 1
+                    for s in client.get_file_strings(fid):
+                        if _consume(s, fallback_file_id=fid):
+                            return _finish("targeted_files")
+            else:
+                done_files = 0
+                with ThreadPoolExecutor(max_workers=pool_n) as pool:
+                    futs = {pool.submit(client.get_file_strings, fid): fid for fid in matched_fids}
+                    for fut in as_completed(futs):
+                        fid = futs[fut]
+                        rows = fut.result()
+                        stats["requests"] += 1
+                        done_files += 1
+                        stopped = False
+                        for s in rows:
+                            if _consume(s, fallback_file_id=fid):
+                                stopped = True
+                                break
+                        if stopped:
+                            for pending in futs:
+                                pending.cancel()
+                            return _finish("targeted_files")
+                        if len(matched_fids) >= 20 and (done_files == len(matched_fids) or done_files % 20 == 0):
+                            say(f"已定向拉取 {done_files}/{len(matched_fids)} 个文件（累计 {stats['scanned']} 条）…")
+            return _finish("targeted_files")
+
+    # 策略 3：全项目 / 大批量并发分页拉取
+    files = [file_id] if file_id else None
+    if has_page_strings:
+        stats["requests"] += 1
+        first_rows, meta = client.page_strings(page=1, page_size=500, file=files)
+        page_count_raw = meta.get("pageCount") if isinstance(meta, dict) else None
+        if page_count_raw is not None:
+            page_count = max(0, int(page_count_raw))
+            for s in first_rows:
+                if _consume(s):
+                    return _finish("concurrent_pages")
+            if page_count <= 1 or not first_rows:
+                return _finish("concurrent_pages")
+
+            target_pages = min(page_count, _PULL_HARD_MAX_PAGES)
+            if target_pages < page_count:
+                stats["truncated"] = True
+
+            pages = list(range(2, target_pages + 1))
+            pool_n = min(eff_workers, len(pages))
+            say(f"启用并发分页拉取平台词条（共 {target_pages} 页，{pool_n} 并发）…")
+            done_pages = 1
+            with ThreadPoolExecutor(max_workers=pool_n) as pool:
+                futs = {
+                    pool.submit(client.page_strings, page=p, page_size=500, file=files): p
+                    for p in pages
+                }
+                for fut in as_completed(futs):
+                    rows, _ = fut.result()
+                    stats["requests"] += 1
+                    done_pages += 1
+                    if rows:
+                        before = stats["scanned"]
+                        stopped = False
+                        for s in rows:
+                            if _consume(s):
+                                stopped = True
+                                break
+                        if stopped:
+                            for pending in futs:
+                                pending.cancel()
+                            return _finish("concurrent_pages")
+                        if stats["scanned"] == before:
+                            # 平台翻页异常（整页全是已见 id），提前中止避免空转
+                            for pending in futs:
+                                pending.cancel()
+                            break
+                    if done_pages == target_pages or done_pages % 25 == 0:
+                        say(f"已并发拉取平台词条 {done_pages}/{target_pages} 页（累计 {stats['scanned']} 条）…")
+            return _finish("concurrent_pages")
+
+    # 兜底：不支持 page_strings 或裸数组响应时回退原串行 iter_strings
+    for s in client.iter_strings(file=files, max_items=max_items):
+        if _consume(s):
+            break
     if max_items and stats["scanned"] >= max_items:
         stats["truncated"] = True
-    return out, stats
+    return _finish("iter_strings")
 
 
 # --------------------------------------------------------------------- 主流程
@@ -289,6 +498,8 @@ def run_writeback(
     可显式设为 `strict` 或 `off`。
     `syntax_check`：默认开启，对 JSON/Python/JS/Lua 在落盘前做无副作用语法校验（带原文件基线比对）。
     """
+    from ..server import extraction
+
     say = log or (lambda _m: None)
     meta = extraction.get_job(state_dir, job_id)
     entries = extraction.load_entries(state_dir, job_id)
@@ -325,8 +536,38 @@ def run_writeback(
     say(f"提取记录 {job_id}：{len(entries)} 条词条，提取器 {rep.extractor_id or '?'}"
         f"（文件编码 {file_encoding}）")
 
+    # 白名单先归一化：反斜杠统一成斜杠、去掉首尾斜杠，否则 `--only data\` 与
+    # `--only data/` 会判成两回事，而用户在 Windows 上两种都会写
+    wanted: list[str] = []
+    for raw in only_files or []:
+        a = raw.replace("\\", "/").strip().strip("/")
+        if a and a not in wanted:
+            wanted.append(a)
+
+    # 预先收集涉及的合法相对路径，供 pull_translations 判断能否定向并发直拉
+    target_rels: list[str] = []
+    seen_target_rels: set[str] = set()
+    for e in entries:
+        k = str(e.get("key") or "")
+        if not k:
+            continue
+        r, _loc = split_key(k)
+        if not r or not _safe_rel(r):
+            continue
+        if wanted and not matches_any(r, wanted):
+            continue
+        if r not in seen_target_rels:
+            seen_target_rels.add(r)
+            target_rels.append(r)
+
     say(f"从平台拉取达到「{MIN_STAGE_ZH.get(min_stage, min_stage)}」的译文…")
-    pulled, pstats = pull_translations(client, min_stage=min_stage, file_id=platform_file)
+    pulled, pstats = pull_translations(
+        client,
+        min_stage=min_stage,
+        file_id=platform_file,
+        target_rels=target_rels,
+        log=say,
+    )
     rep.pulled = len(pulled)
     rep.skipped_stage = pstats["skipped_stage"]
     rep.skipped_disputed = pstats.get("skipped_disputed", 0)
@@ -342,21 +583,21 @@ def run_writeback(
             f"⚠ 取译文达到上限 {pstats.get('max_items')} 条：只扫了一部分平台词条，"
             "成品可能不完整"
         )
+    _strat_zh = {
+        "single_file": "单文件直拉",
+        "targeted_files": "定向文件并发",
+        "concurrent_pages": "并发分页",
+        "iter_strings": "串行分页",
+    }.get(str(pstats.get("strategy") or ""), "拉取")
+    _elapsed_s = float(pstats.get("elapsed_ms") or 0) / 1000.0
     say(
-        f"平台扫描 {pstats['scanned']} 条：可用译文 {len(pulled)}、"
+        f"平台扫描 {pstats['scanned']} 条（{_strat_zh}，{_elapsed_s:.1f}s）：可用译文 {len(pulled)}、"
         f"未达门槛 {pstats['skipped_stage']}、有疑问 {pstats.get('skipped_disputed', 0)}、"
         f"译文为空 {pstats['skipped_empty']}、"
         f"平台缺原文 {rep.skipped_no_original}"
     )
 
     by_file: dict[str, list[WriteItem]] = {}
-    # 白名单先归一化：反斜杠统一成斜杠、去掉首尾斜杠，否则 `--only data\` 与
-    # `--only data/` 会判成两回事，而用户在 Windows 上两种都会写
-    wanted: list[str] = []
-    for raw in only_files or []:
-        a = raw.replace("\\", "/").strip().strip("/")
-        if a and a not in wanted:
-            wanted.append(a)
     blocked: set[str] = set()
     for e in entries:
         key = str(e.get("key") or "")
@@ -457,6 +698,7 @@ def run_writeback(
     # 用 by_file 当跳过集会漏掉「该文件的词条全部失败」的情况——那个文件既不复制
     # 也不写出，输出目录里凭空少一个 data json，而报告一片绿。
     changed: set[str] = set()
+    ext_tool_cache: dict[str, str | None] = {}
     say(f"待处理文件 {len(by_file)} 个")
 
     for rel, items in sorted(by_file.items()):
@@ -535,7 +777,7 @@ def run_writeback(
             dst.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_bytes(payload)
             if syntax_check:
-                ext_err = _check_syntax_external(tmp, src, rel, say)
+                ext_err = _check_syntax_external(tmp, src, rel, say, tool_cache=ext_tool_cache)
                 if ext_err:
                     tmp.unlink(missing_ok=True)
                     rep.failed_files += 1
@@ -813,16 +1055,26 @@ def _check_syntax_external(
     orig_file: Path,
     rel: str,
     say: Callable[[str], None],
+    *,
+    tool_cache: dict[str, str | None] | None = None,
 ) -> str:
     """对 JS / Lua 用本机运行时做可选语法检查（带原文件基线对照防方言误拦）。"""
     ext = Path(rel).suffix.lower()
     tool_cmd: list[str] | None = None
+
+    def _which(name: str) -> str | None:
+        if tool_cache is None:
+            return shutil.which(name)
+        if name not in tool_cache:
+            tool_cache[name] = shutil.which(name)
+        return tool_cache[name]
+
     if ext in (".js", ".mjs", ".cjs"):
-        node = shutil.which("node")
+        node = _which("node")
         if node:
             tool_cmd = [node, "--check"]
     elif ext == ".lua":
-        luac = shutil.which("luac")
+        luac = _which("luac")
         if luac:
             tool_cmd = [luac, "-p"]
     if tool_cmd is None:

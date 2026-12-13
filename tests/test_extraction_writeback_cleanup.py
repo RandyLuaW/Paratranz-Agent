@@ -192,3 +192,31 @@ def test_busy_extraction_and_writeback_protected_from_deletion(tmp_path: Path, m
         assert body["skipped_busy"] == [busy_id]
         assert (state_dir / "extractions" / busy_id).is_dir()
         assert not (state_dir / "extractions" / idle_id).exists()
+
+        # 回写存储按 ids 批量清理：支持 reports / backups / all，且自动跳过运行中的 busy_id
+        extra_a = "20261213-120003-wb0001"
+        extra_b = "20261213-120004-wb0002"
+        _seed_writeback_storage(state_dir, extra_a, backups=["backup-20261213-120200-aaa111"])
+        _seed_writeback_storage(state_dir, extra_b, backups=["backup-20261213-120300-bbb222"])
+
+        r_rep = tc.post(
+            "/api/writeback/storage/cleanup",
+            json={"ids": [busy_id, extra_a, extra_b], "scope": "reports"},
+        )
+        assert r_rep.status_code == 200
+        d_rep = r_rep.json()
+        assert d_rep["cleaned"] == [extra_a, extra_b]
+        assert d_rep["skipped_busy"] == [busy_id]
+        assert not (state_dir / "writeback" / extra_a / "last.json").exists()
+        assert (state_dir / "writeback" / extra_a / "backup-20261213-120200-aaa111").is_dir()
+        assert (state_dir / "writeback" / busy_id / "last.json").is_file()
+
+        r_bak = tc.post(
+            "/api/writeback/storage/cleanup",
+            json={"ids": [extra_a, extra_b], "scope": "backups"},
+        )
+        assert r_bak.status_code == 200
+        assert r_bak.json()["cleaned"] == [extra_a, extra_b]
+        assert not (state_dir / "writeback" / extra_a).exists()
+        assert not (state_dir / "writeback" / extra_b).exists()
+

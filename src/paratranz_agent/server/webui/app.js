@@ -4507,6 +4507,9 @@ function extractJobsView(jobs) {
       </span>
       <span class="dim" id="xj_sel_info" style="font-size:11.5px"></span>
       <div class="spacer"></div>
+      <button class="btn sm" id="xj_sel_all">${t('全选')}</button>
+      <button class="btn sm" id="xj_sel_inv">${t('反选')}</button>
+      <button class="btn sm" id="xj_sel_clear" disabled>${t('清空选择')}</button>
       <button class="btn sm danger" id="xj_batch_del" disabled>${t('删除所选')}</button>
       ${failedCount ? `<button class="btn sm" id="xj_clean_failed">${t('清理失败记录')} (${failedCount})</button>` : ''}
       <button class="btn sm" id="xj_refresh">${t('刷新')}</button>
@@ -4544,6 +4547,9 @@ function extractJobsView(jobs) {
 function bindExtractJobs(main) {
   const chks = Array.from(main.querySelectorAll('.xj_chk'));
   const allChk = $('#xj_chk_all');
+  const selAllBtn = $('#xj_sel_all');
+  const selInvBtn = $('#xj_sel_inv');
+  const selClearBtn = $('#xj_sel_clear');
   const delBatchBtn = $('#xj_batch_del');
   const selInfo = $('#xj_sel_info');
   let lastIdx = -1;
@@ -4551,6 +4557,7 @@ function bindExtractJobs(main) {
   const syncSel = () => {
     const picked = chks.filter((c) => c.checked).map((c) => c.dataset.jid);
     if (delBatchBtn) delBatchBtn.disabled = picked.length === 0;
+    if (selClearBtn) selClearBtn.disabled = picked.length === 0;
     if (selInfo) selInfo.textContent = picked.length ? `${t('已选')} ${picked.length} ${t('条')}` : '';
     if (allChk) {
       allChk.checked = chks.length > 0 && picked.length === chks.length;
@@ -4562,6 +4569,24 @@ function bindExtractJobs(main) {
   if (allChk) {
     allChk.onchange = () => {
       chks.forEach((c) => { c.checked = !!allChk.checked; });
+      syncSel();
+    };
+  }
+  if (selAllBtn) {
+    selAllBtn.onclick = () => {
+      chks.forEach((c) => { c.checked = true; });
+      syncSel();
+    };
+  }
+  if (selInvBtn) {
+    selInvBtn.onclick = () => {
+      chks.forEach((c) => { c.checked = !c.checked; });
+      syncSel();
+    };
+  }
+  if (selClearBtn) {
+    selClearBtn.onclick = () => {
+      chks.forEach((c) => { c.checked = false; });
       syncSel();
     };
   }
@@ -6329,10 +6354,29 @@ function wbJobStamp(jobId) {
 function wbJobsTable(jobs, sel, storageMap) {
   const cur = sel ? sel.job_id : '';
   const stMap = storageMap || {};
-  return `<div class="card tight" id="wbTable"><table>
-    <thead><tr><th>记录</th><th>提取器</th><th>游戏目录</th>
+  const totalBytes = jobs.reduce((acc, j) => {
+    const wbSt = stMap[j.job_id] || null;
+    return acc + (Number(j.storage_bytes) || 0) + (wbSt ? (Number(wbSt.total_bytes) || 0) : 0);
+  }, 0);
+  return `<div class="card tight" id="wbTable">
+    <div class="row" style="padding:10px 12px;border-bottom:1px solid var(--border);gap:8px;flex-wrap:wrap">
+      <span class="dim" style="font-size:12px">
+        ${t('共')} <b>${jobs.length}</b> ${t('条记录')}
+        ${totalBytes ? ` · ${t('本地占用')} <b>${esc(fmtBytes(totalBytes))}</b>` : ''}
+      </span>
+      <span class="dim" id="wb_j_sel_info" style="font-size:11.5px"></span>
+      <div class="spacer"></div>
+      <button class="btn sm" id="wb_j_sel_all">${t('全选')}</button>
+      <button class="btn sm" id="wb_j_sel_inv">${t('反选')}</button>
+      <button class="btn sm" id="wb_j_sel_clear" disabled>${t('清空选择')}</button>
+      <button class="btn sm danger" id="wb_j_batch_del" disabled>${t('删除所选')}</button>
+    </div>
+    <table>
+    <thead><tr>
+      <th style="width:28px"><input type="checkbox" id="wb_j_chk_all" title="${t('全选 / 取消全选')}"></th>
+      <th>记录</th><th>提取器</th><th>游戏目录</th>
       <th class="num">词条</th><th class="num">${t('占用')}</th><th>时间</th><th>状态</th><th></th></tr></thead>
-    <tbody>${jobs.map((j) => {
+    <tbody>${jobs.map((j, idx) => {
       const wbSt = stMap[j.job_id] || null;
       const extB = Number(j.storage_bytes) || 0;
       const wbB = wbSt ? (Number(wbSt.total_bytes) || 0) : 0;
@@ -6341,6 +6385,7 @@ function wbJobsTable(jobs, sel, storageMap) {
         ? `${t('提取')} ${fmtBytes(extB)} + ${t('回写')} ${fmtBytes(wbB)}（${t('备份')} ${wbSt.backup_count || 0}）`
         : `${t('提取')} ${fmtBytes(extB)}`;
       return `<tr>
+        <td><input type="checkbox" class="wb_j_chk" data-wb-jid="${esc(j.job_id)}" data-idx="${idx}"></td>
         <td class="mono" style="font-size:11px">${esc(String(j.job_id).slice(0, 15))}</td>
         <td>${esc((j.extractor || {}).name || j.extractor_id || '')}</td>
         <td class="mono dim" style="font-size:11px" title="${esc(j.game_dir)}">${
@@ -6380,8 +6425,15 @@ function wbStorageCard(storage) {
         <span class="tag">${t('总占用')} ${esc(fmtBytes(totalBytes))}</span>
         ${totalBackups ? `<span class="tag">${t('原地备份')} ${totalBackups} (${esc(fmtBytes(backupBytes))})</span>` : ''}
         ${orphanCount ? `<span class="tag w">${t('孤儿存储')} ${orphanCount}</span>` : ''}
+        <span class="dim" id="wb_s_sel_info" style="font-size:11.5px"></span>
       </div>
-      <div class="row" style="gap:6px">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <button class="btn sm" id="wb_s_sel_all">${t('全选')}</button>
+        <button class="btn sm" id="wb_s_sel_inv">${t('反选')}</button>
+        <button class="btn sm" id="wb_s_sel_clear" disabled>${t('清空选择')}</button>
+        <button class="btn sm" id="wb_s_batch_reports" disabled>${t('批量清报告')}</button>
+        <button class="btn sm" id="wb_s_batch_backups" disabled>${t('批量清备份')}</button>
+        <button class="btn sm danger" id="wb_s_batch_del" disabled>${t('批量删除所选')}</button>
         ${orphanCount ? `<button class="btn sm danger" id="wbCleanOrphans">${t('清理孤儿存储')} (${orphanCount})</button>` : ''}
       </div>
     </div>
@@ -6391,6 +6443,7 @@ function wbStorageCard(storage) {
     <div style="overflow:auto">
       <table>
         <thead><tr>
+          <th style="width:28px"><input type="checkbox" id="wb_s_chk_all" title="${t('全选 / 取消全选')}"></th>
           <th>${t('关联提取记录')}</th>
           <th>${t('内容')}</th>
           <th class="num">${t('报告占用')}</th>
@@ -6399,7 +6452,7 @@ function wbStorageCard(storage) {
           <th></th>
         </tr></thead>
         <tbody>
-          ${items.map((it) => {
+          ${items.map((it, idx) => {
             const eid = it.extraction_id;
             const tags = [];
             if (!it.extraction_exists) tags.push(`<span class="tag w">${t('孤儿（提取记录已删）')}</span>`);
@@ -6421,6 +6474,7 @@ function wbStorageCard(storage) {
                 </div>
               </details>` : '';
             return `<tr>
+              <td style="vertical-align:top"><input type="checkbox" class="wb_s_chk" data-wb-eid="${esc(eid)}" data-idx="${idx}"></td>
               <td class="mono" style="font-size:11px;vertical-align:top">${esc(eid)}</td>
               <td style="vertical-align:top"><div class="row" style="gap:4px;flex-wrap:wrap">${tags.join('')}</div>${backupsDetail}</td>
               <td class="num dim" style="font-size:11.5px;vertical-align:top">${it.report_bytes ? esc(fmtBytes(it.report_bytes)) : '—'}</td>
@@ -6525,7 +6579,83 @@ async function renderWriteback(main) {
 
   $('#wbRefresh').onclick = () => renderWriteback(main);
 
-  // 绑定本地回写存储与原地备份清理按钮（无论是否还有提取记录，孤儿存储都应可清理）
+  // 绑定本地回写存储与原地备份批量选择与清理按钮（无论是否还有提取记录，孤儿存储都应可清理）
+  {
+    const sChks = Array.from(main.querySelectorAll('.wb_s_chk'));
+    const sAllChk = $('#wb_s_chk_all');
+    const sSelAll = $('#wb_s_sel_all');
+    const sSelInv = $('#wb_s_sel_inv');
+    const sSelClear = $('#wb_s_sel_clear');
+    const sBatchReports = $('#wb_s_batch_reports');
+    const sBatchBackups = $('#wb_s_batch_backups');
+    const sBatchDel = $('#wb_s_batch_del');
+    const sSelInfo = $('#wb_s_sel_info');
+    let sLastIdx = -1;
+
+    const syncStorageSel = () => {
+      const picked = sChks.filter((c) => c.checked).map((c) => c.dataset.wbEid);
+      const empty = picked.length === 0;
+      if (sSelClear) sSelClear.disabled = empty;
+      if (sBatchReports) sBatchReports.disabled = empty;
+      if (sBatchBackups) sBatchBackups.disabled = empty;
+      if (sBatchDel) sBatchDel.disabled = empty;
+      if (sSelInfo) sSelInfo.textContent = picked.length ? `${t('已选')} ${picked.length} ${t('组')}` : '';
+      if (sAllChk) {
+        sAllChk.checked = sChks.length > 0 && picked.length === sChks.length;
+        sAllChk.indeterminate = picked.length > 0 && picked.length < sChks.length;
+      }
+      return picked;
+    };
+
+    if (sAllChk) {
+      sAllChk.onchange = () => {
+        sChks.forEach((c) => { c.checked = !!sAllChk.checked; });
+        syncStorageSel();
+      };
+    }
+    if (sSelAll) sSelAll.onclick = () => { sChks.forEach((c) => { c.checked = true; }); syncStorageSel(); };
+    if (sSelInv) sSelInv.onclick = () => { sChks.forEach((c) => { c.checked = !c.checked; }); syncStorageSel(); };
+    if (sSelClear) sSelClear.onclick = () => { sChks.forEach((c) => { c.checked = false; }); syncStorageSel(); };
+    sChks.forEach((c, idx) => {
+      c.onclick = (ev) => {
+        if (ev.shiftKey && sLastIdx >= 0 && sLastIdx !== idx) {
+          const lo = Math.min(sLastIdx, idx);
+          const hi = Math.max(sLastIdx, idx);
+          for (let i = lo; i <= hi; i += 1) sChks[i].checked = c.checked;
+        }
+        sLastIdx = idx;
+        syncStorageSel();
+      };
+    });
+
+    const runBatchStorageClean = async (scope) => {
+      const picked = syncStorageSel();
+      if (!picked.length) return;
+      const msgMap = {
+        reports: isEn()
+          ? `Clear writeback reports, issues & diagnosis cache for ${picked.length} selected group(s)? (In-place backups will be kept)`
+          : `确认批量清除选中的 ${picked.length} 组回写报告、问题明细与诊断缓存？（保留原地备份）`,
+        backups: isEn()
+          ? `Delete all in-place backups for ${picked.length} selected group(s)? Rollback from these backups will no longer be possible.`
+          : `确认批量删除选中的 ${picked.length} 组全部原地覆盖备份？删除后将无法通过这些备份回滚游戏文件。`,
+        all: isEn()
+          ? `Permanently delete all writeback storage (reports & in-place backups) for ${picked.length} selected group(s)?`
+          : `确认批量彻底删除选中的 ${picked.length} 组回写存储（含报告与全部原地备份）？`,
+      };
+      if (!(await askConfirm(msgMap[scope] || msgMap.all))) return;
+      try {
+        const r = await api('POST', '/api/writeback/storage/cleanup', { ids: picked, scope });
+        const busyNote = (r.skipped_busy && r.skipped_busy.length)
+          ? `（${t('跳过运行中')} ${r.skipped_busy.length}）` : '';
+        toast(`${t('已清理')} ${r.cleaned_count || 0} ${t('组')} · ${t('释放')} ${fmtBytes(r.freed_bytes || 0)}${busyNote}`);
+        renderWriteback(main);
+      } catch (e) { toast(e.message, true); }
+    };
+    if (sBatchReports) sBatchReports.onclick = () => runBatchStorageClean('reports');
+    if (sBatchBackups) sBatchBackups.onclick = () => runBatchStorageClean('backups');
+    if (sBatchDel) sBatchDel.onclick = () => runBatchStorageClean('all');
+  }
+
   const cleanOrphansBtn = $('#wbCleanOrphans');
   if (cleanOrphansBtn) {
     cleanOrphansBtn.onclick = async () => {
@@ -6575,6 +6705,77 @@ async function renderWriteback(main) {
   if (!jobs.length) {
     $('#wbGoExtract').onclick = () => switchView('extract');
     return;
+  }
+
+  // 绑定可回写提取记录表的批量选择与批量删除
+  {
+    const jChks = Array.from(main.querySelectorAll('.wb_j_chk'));
+    const jAllChk = $('#wb_j_chk_all');
+    const jSelAll = $('#wb_j_sel_all');
+    const jSelInv = $('#wb_j_sel_inv');
+    const jSelClear = $('#wb_j_sel_clear');
+    const jBatchDel = $('#wb_j_batch_del');
+    const jSelInfo = $('#wb_j_sel_info');
+    let jLastIdx = -1;
+
+    const syncJobSel = () => {
+      const picked = jChks.filter((c) => c.checked).map((c) => c.dataset.wbJid);
+      const empty = picked.length === 0;
+      if (jSelClear) jSelClear.disabled = empty;
+      if (jBatchDel) jBatchDel.disabled = empty;
+      if (jSelInfo) jSelInfo.textContent = picked.length ? `${t('已选')} ${picked.length} ${t('条')}` : '';
+      if (jAllChk) {
+        jAllChk.checked = jChks.length > 0 && picked.length === jChks.length;
+        jAllChk.indeterminate = picked.length > 0 && picked.length < jChks.length;
+      }
+      return picked;
+    };
+
+    if (jAllChk) {
+      jAllChk.onchange = () => {
+        jChks.forEach((c) => { c.checked = !!jAllChk.checked; });
+        syncJobSel();
+      };
+    }
+    if (jSelAll) jSelAll.onclick = () => { jChks.forEach((c) => { c.checked = true; }); syncJobSel(); };
+    if (jSelInv) jSelInv.onclick = () => { jChks.forEach((c) => { c.checked = !c.checked; }); syncJobSel(); };
+    if (jSelClear) jSelClear.onclick = () => { jChks.forEach((c) => { c.checked = false; }); syncJobSel(); };
+    jChks.forEach((c, idx) => {
+      c.onclick = (ev) => {
+        if (ev.shiftKey && jLastIdx >= 0 && jLastIdx !== idx) {
+          const lo = Math.min(jLastIdx, idx);
+          const hi = Math.max(jLastIdx, idx);
+          for (let i = lo; i <= hi; i += 1) jChks[i].checked = c.checked;
+        }
+        jLastIdx = idx;
+        syncJobSel();
+      };
+    });
+    if (jBatchDel) {
+      jBatchDel.onclick = async () => {
+        const picked = syncJobSel();
+        if (!picked.length) return;
+        const ans = await confirmDeleteExtractionDialog(
+          t('批量删除提取记录'),
+          isEn()
+            ? `Delete ${picked.length} selected extraction record(s) from local disk?`
+            : `确认从本地磁盘删除选中的 ${picked.length} 条提取记录？`
+        );
+        if (!ans || !ans.confirmed) return;
+        try {
+          const r = await api('POST', '/api/extractions/batch-delete', {
+            ids: picked,
+            with_writeback: ans.with_writeback,
+          });
+          const freed = fmtBytes(r.freed_bytes || 0);
+          const busyNote = (r.skipped_busy && r.skipped_busy.length)
+            ? `（${t('跳过运行中')} ${r.skipped_busy.length}）` : '';
+          toast(`${t('已删除')} ${r.deleted_count || 0} ${t('条记录')} · ${t('释放')} ${freed}${busyNote}`);
+          if (picked.includes(state.wbSel)) state.wbSel = '';
+          renderWriteback(main);
+        } catch (e) { toast(e.message, true); }
+      };
+    }
   }
 
   // 记录表用事件委托：点「回写」切记录，点「删除」删记录

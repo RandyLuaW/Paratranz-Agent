@@ -1161,4 +1161,8 @@ Object.assign(window.I18N.en, {
     "files match existing platform paths; edit or clear to target another folder",
   "改用前缀": "Use prefix",
   "重新分析": "and re-analyze",
+  "清空选择": "Clear selection",
+  "批量清报告": "Clear selected reports",
+  "批量清备份": "Clear selected backups",
+  "批量删除所选": "Delete selected",
 });

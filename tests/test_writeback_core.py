@@ -546,3 +546,85 @@ def test_pipeline_routes_line_family_to_line_writer(client, fake, tmp_path):
     assert rep.written == 2
     out = Path(rep.out_dir) / "cfg" / "ui.txt"
     assert out.read_text(encoding="utf-8") == 'title = "农场物语"\nname = "爱丽丝"\n'
+
+
+def test_pull_translations_targeted_and_concurrent_pages_strategies():
+    """验证 pull_translations 三级无损提速策略与回退逻辑。"""
+    from types import SimpleNamespace
+
+    def _s(sid: int, fid: int, key: str, orig: str, tr: str, stage: int = 3):
+        return SimpleNamespace(id=sid, file_id=fid, key=key, original=orig, translation=tr, stage=stage)
+
+    # 1. 定向文件并发直拉（target_rels 全部命中且文件数远少于全项目分页）
+    class TargetedClient:
+        def __init__(self):
+            self.calls: list[tuple[str, object]] = []
+
+        def list_files(self):
+            self.calls.append(("list_files", None))
+            files = [SimpleNamespace(id=1, name="js/core/ui.json.json", total=2)]
+            # 模拟项目还有大量无关文件，使全项目预估页数远高于 1 个目标文件
+            for fid in range(2, 60):
+                files.append(SimpleNamespace(id=fid, name=f"data/m{fid}.json.json", total=100))
+            return files
+
+        def get_file_strings(self, fid: int):
+            self.calls.append(("get_file_strings", fid))
+            assert fid == 1
+            return [
+                _s(10, 1, "ui.json::/title", "Title", "标题", 3),
+                _s(11, 1, "ui.json::/bad", "Bad", "坏", 2),
+            ]
+
+        def page_strings(self, **_kw):
+            raise AssertionError("命中定向直拉时不应触发全项目分页")
+
+    tc = TargetedClient()
+    got, st = pull_translations(tc, min_stage=3, target_rels=["ui.json"])
+    assert st["strategy"] == "targeted_files"
+    assert st["skipped_disputed"] == 1
+    assert set(got.keys()) == {"ui.json::/title"}
+    assert ("get_file_strings", 1) in tc.calls
+
+    # 2. 只要有任意 1 个 rel 未命中平台文件 → 无损回退全项目并发分页
+    class FallbackPagesClient:
+        def __init__(self):
+            self.pages_called: list[int] = []
+
+        def list_files(self):
+            return [SimpleNamespace(id=1, name="all_merged.json", total=1500)]
+
+        def get_file_strings(self, fid: int):
+            raise AssertionError("未完全命中时不应走定向直拉")
+
+        def page_strings(self, *, page: int = 1, page_size: int = 500, file=None):
+            self.pages_called.append(page)
+            if page == 1:
+                return [_s(1, 1, "a.json::/1", "One", "一", 3)], {"pageCount": 3}
+            if page == 2:
+                return [_s(2, 1, "b.json::/2", "Two", "二", 5)], {"pageCount": 3}
+            if page == 3:
+                return [_s(3, 1, "c.json::/3", "Three", "三", 9)], {"pageCount": 3}
+            return [], {"pageCount": 3}
+
+    fc = FallbackPagesClient()
+    got2, st2 = pull_translations(fc, min_stage=3, target_rels=["a.json", "b.json"])
+    assert st2["strategy"] == "concurrent_pages"
+    assert sorted(fc.pages_called) == [1, 2, 3]
+    assert set(got2.keys()) == {"a.json::/1", "b.json::/2", "c.json::/3"}
+
+    # 3. 指定 file_id → 单文件直拉 1 次请求
+    class SingleFileClient:
+        def __init__(self):
+            self.called = 0
+
+        def get_file_strings(self, fid: int):
+            self.called += 1
+            return [_s(99, 0, "x.json::/k", "Orig", "译文", 3)]
+
+    sc = SingleFileClient()
+    got3, st3 = pull_translations(sc, min_stage=3, file_id=77)
+    assert st3["strategy"] == "single_file"
+    assert sc.called == 1
+    assert got3["x.json::/k"].file_id == 77
+
