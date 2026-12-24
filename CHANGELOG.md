@@ -2,6 +2,27 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.5.4
+
+> 2026-12-25。相对 v0.5.3：从根源修复 SugarCube/Twee 短中文 `<<link [[显示文本|目标]]>>` 链接宏在占位符校验中的长度误吞问题并对齐全链路口径；全面升级「待复核」工作台的拦截分类筛选（含 `review_note` 检索、「Agent 判定自然省略」一键筛选/勾选与不可省略标签排除）、跨页批量强制放行，以及自由选择 Agent 送复核数量（取消 2000 条硬上限并透传筛选条件）。
+
+**修复：QA `link` 宏专门归一与全链路口径对齐**
+
+- **前置链接宏归一（`qa.py`）**：在 `GENERIC_TOKENS` 的 `<[^<>"']{1,20}>` 之前新增 `<<link [[显示文本|目标]]>>` 及单尖括号变体分支（要求宏名精确小写 `link`、显示文本非空且不含 `[]<>{}` 与换行、必须含 `|` 分隔符），并在 `_norm_token()` 中按骨架 `<<link [[…|目标]]>>`（区分单双尖括号）比对；彻底消除英文原文 >20 字符而中文译文缩至 ≤20 字符时被抢先整段吞并导致的误拦。
+- **全链路口径一致**：`check_placeholders()`、`check_blocked_review_safety()` 与 `run_qa()` 共享同一套正则与归一逻辑，翻译、待复核安全护栏、校对、`tm_sync` 与回写（`safe`/`strict`）自动对齐；同步更新 `BLOCKED_REVIEW_SYSTEM` 提示词与 `run_writeback()` 说明。
+- **历史误拦兼容识别**：保留 `_LEGACY_GENERIC_TOKENS` 供 `is_link_localization_false_positive()` 使用（支持复用已计算的 `issues`），在「待复核」页仍可精准筛出升级前遗留的历史 `link` 误拦记录并直接校验放行。
+
+**新增：「待复核」页分类筛选、自然省略一键批量处理与跨页放行**
+
+- **分类筛选与 `review_note` 检索**：`GET /api/blocked` 与 `store.blocked_list()` 新增 `kind` 筛选（`all` / `guard_natural_omission` / `guard_blocked` / `guard_link_localized` / `link_localized`）与 `kind_counts` 实时计数，关键词 `q` 同步检索 `review_note`；新增 `include_counts` 参数（角标轮询、跨页拉取与 `BlockedReviewPipeline` 分页自动跳过无关分类统计），并将 Python 正则过滤移出 `self._lock` 避免阻塞写入。
+- **「Agent 判定自然省略」精准筛选**：新增 `is_guard_natural_omission()`，识别 Agent 建议 `approve`、模型意见标注自然省略/语法替代（兼容 500 字符截断与「无错漏/未误删」等否定式肯定）且实时校验仅剩 `placeholder_missing_generic` 的条目；严格排除 `安全护栏拦截修正稿：`、任何 `extra`/大小写不匹配、空译文、`rm`/`twee` 非通用控制符缺失，以及闭合标签、`printf`/模板插值、控制流与常见 HTML 格式标签。
+- **一键快捷操作与跨页强制放行**：WebUI「待复核」页新增拦截原因下拉框、快捷筛选按钮、**「勾选本页自然省略 (N)」** 与 **「强制放行全部筛选 (N)」**（跨页按每批 200 条提交 `force: true`，达 20,000 条单次拉取上限时在确认弹窗显式提示剩余数量，提交期间禁用按钮防连点）。
+
+**优化：自由选择 Agent 送复核数量与筛选透传**
+
+- **解除 2000 条硬上限**：`BlockedReviewPipeline.run()` 放开原先 `min(2000, limit)` 限制（`limit <= 0` 表示送审全部符合条件的待复核词条），并支持透传 `kind` 与 `q`；筛选态截断警告区分「当前筛选共有 N 条待复核」。`tool_blocked_review()` 同步校验 `kind` 并更新 `TOOL_SPECS`。
+- **自由数量输入控件**：WebUI「待复核」页顶部操作栏新增送复核数量输入框与 **「全部(N)」** 一键按钮，启用筛选时自动切换为 **「Agent 复核筛选」** 并透传筛选条件，提交前自动保存当前页未保存的脏编辑；同步在 `i18n.js` / `i18n.en.js` 补齐新增动态计数文案与确认框英文翻译。
+
 ## v0.5.3
 
 > 2026-12-13。相对 v0.5.2：大幅提速回写流程的平台译文拉取阶段（三级无损策略：单文件直拉 / 按涉及文件精准定向并发直拉 / 全项目 8 并发分页拉取与实时进度），并在 WebUI 提取记录、可回写记录与本地回写存储/原地备份区域补齐批量选择管理按钮。
