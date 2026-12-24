@@ -48,7 +48,7 @@ const state = {
   /* 批量选择：词条页与文件页共用一份（两页都能选，操作按钮只有一处实现） */
   batch: new Set(),
   /* 「待复核」页：被占位符/规则拦截的译文队列 */
-  blocked: { status: 'pending', q: '', page: 1, size: 50, items: [], total: 0, pending_count: 0, loading: false, sel: new Set() },
+  blocked: { status: 'pending', q: '', kind: 'all', kind_counts: {}, reviewCount: '', page: 1, size: 50, items: [], total: 0, pending_count: 0, loading: false, sel: new Set() },
 };
 
 const esc = (s) =>
@@ -2244,6 +2244,8 @@ function resetStringsState() {
   });
   if (state.blocked) {
     state.blocked.page = 1;
+    state.blocked.kind = 'all';
+    state.blocked.reviewCount = '';
     state.blocked.sel.clear();
   }
   closeDetail();
@@ -2330,7 +2332,7 @@ async function loadProject(rerender = false) {
 
 async function refreshBlockedBadge() {
   try {
-    const res = await api('GET', '/api/blocked?status=pending&limit=1');
+    const res = await api('GET', '/api/blocked?status=pending&limit=1&include_counts=false');
     const n = Number(res.pending_count || 0);
     state.blocked.pending_count = n;
     const badge = $('#badgeBlocked');
@@ -2350,6 +2352,7 @@ async function renderBlocked(main) {
     const qs = new URLSearchParams({
       status: bk.status || 'pending',
       q: bk.q || '',
+      kind: bk.kind || 'all',
       limit: String(size),
       offset: String((page - 1) * size),
     });
@@ -2368,6 +2371,8 @@ async function renderBlocked(main) {
   bk.items = data.items || [];
   bk.total = Number(data.total || 0);
   bk.pending_count = Number(data.pending_count || 0);
+  bk.kind = data.kind || bk.kind || 'all';
+  bk.kind_counts = data.kind_counts || {};
   const pages = Math.max(1, Math.ceil(bk.total / size));
   if (page > pages && bk.total > 0) {
     bk.page = pages;
@@ -2396,6 +2401,20 @@ async function renderBlocked(main) {
     return '';
   };
   const reviewModel = data.review_model || '';
+  const kc = bk.kind_counts || {};
+  const guardNatN = Number(kc.guard_natural_omission || 0);
+  const guardLinkN = Number(kc.guard_link_localized || 0);
+  const linkAllN = Number(kc.link_localized || 0);
+  const guardAllN = Number(kc.guard_blocked || 0);
+  const pageNatIds = new Set(bk.items.filter((x) => x.is_guard_natural_omission).map((x) => x.id));
+  const isFiltered = (bk.kind && bk.kind !== 'all') || !!(bk.q || '').trim();
+  const canForceFiltered = isFiltered && bk.total > 0 && (bk.status === 'pending' || bk.status === 'all');
+  const filterPending = isFiltered && bk.status === 'pending';
+  const maxReview = filterPending ? bk.total : bk.pending_count;
+  const parsedRC = parseInt(String(bk.reviewCount ?? '').trim(), 10);
+  const reviewVal = maxReview <= 0
+    ? ''
+    : (Number.isFinite(parsedRC) && parsedRC >= 1 ? String(Math.min(parsedRC, maxReview)) : String(maxReview));
 
   main.innerHTML = `
     ${pageHead(
@@ -2403,20 +2422,31 @@ async function renderBlocked(main) {
       `共 ${bk.total} 条 · 待处理 ${bk.pending_count} 条 · 复核模型：`
       + (reviewModel ? `<span class="mono">${esc(reviewModel)}</span>` : '未配置'),
       `<button class="btn" id="bkRouteModel">配置复核模型</button>`
-      + `<button class="btn primary" id="bkAgentAll" ${bk.pending_count > 0 ? '' : 'disabled'}>Agent 复核待处理</button>`
+      + `<input type="number" class="field" id="bkReviewCount" min="1" max="${maxReview}" value="${esc(reviewVal)}" placeholder="全部" ${maxReview > 0 ? '' : 'disabled'} style="width:82px;height:30px;padding:4px 8px" title="本次送 Agent 复核的条数（1～${maxReview}，留空或点「全部」表示送审全部）">`
+      + `<button class="btn sm" id="bkReviewMax" ${maxReview > 0 ? '' : 'disabled'} title="设为当前全部可复核条数">全部(${maxReview})</button>`
+      + `<button class="btn primary" id="bkAgentAll" ${maxReview > 0 ? '' : 'disabled'}>${filterPending ? 'Agent 复核筛选' : 'Agent 复核待处理'}</button>`
       + '<button class="btn" id="bkReload">刷新</button>'
     )}
     <div class="card">
       <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
-        <select class="field" id="bkStatus" style="width:130px">
+        <select class="field" id="bkStatus" style="width:120px">
           <option value="pending" ${bk.status === 'pending' ? 'selected' : ''}>待复核</option>
           <option value="approved" ${bk.status === 'approved' ? 'selected' : ''}>已放行</option>
           <option value="discarded" ${bk.status === 'discarded' ? 'selected' : ''}>已丢弃</option>
           <option value="all" ${bk.status === 'all' ? 'selected' : ''}>全部</option>
         </select>
+        <select class="field" id="bkKind" style="min-width:210px">
+          <option value="all" ${bk.kind === 'all' ? 'selected' : ''}>全部拦截原因</option>
+          <option value="guard_natural_omission" ${bk.kind === 'guard_natural_omission' ? 'selected' : ''}>护栏拦截：Agent 判定自然省略 (${guardNatN})</option>
+          <option value="guard_link_localized" ${bk.kind === 'guard_link_localized' ? 'selected' : ''}>护栏拦截：link 链接本地化 (${guardLinkN})</option>
+          <option value="link_localized" ${bk.kind === 'link_localized' ? 'selected' : ''}>link 链接本地化（含未复核） (${linkAllN})</option>
+          <option value="guard_blocked" ${bk.kind === 'guard_blocked' ? 'selected' : ''}>安全护栏拦截（全部） (${guardAllN})</option>
+        </select>
         <input class="field" id="bkQuery" style="flex:1;min-width:220px" value="${esc(bk.q || '')}"
-               placeholder="搜索原文、译文、拦截原因或词条 ID…">
+               placeholder="搜索原文、译文、拦截原因、复核意见或词条 ID…">
         <button class="btn" id="bkSearch">筛选</button>
+        ${guardNatN > 0 && bk.kind !== 'guard_natural_omission' ? `<button class="btn sm" id="bkQuickGuardNat" title="仅筛选 Agent 复核建议放行（标注自然省略/语法替代、零多余占位符）但被安全护栏拦截的条目">Agent 判定自然省略 (${guardNatN})</button>` : ''}
+        ${guardLinkN > 0 && bk.kind !== 'guard_link_localized' ? `<button class="btn sm" id="bkQuickGuardLink" title="仅筛选被安全护栏拦截且仅涉及 link 链接显示文本本地化的条目">护栏 link 误拦 (${guardLinkN})</button>` : ''}
       </div>
       ${bk.items.length ? `
       <div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);flex-wrap:wrap;gap:6px;align-items:center">
@@ -2424,11 +2454,13 @@ async function renderBlocked(main) {
           <input type="checkbox" id="bkPickAll"> <span>全选当前</span>
         </label>
         <button class="btn sm" id="bkInv">反选</button>
+        ${pageNatIds.size > 0 && bk.kind !== 'guard_natural_omission' ? `<button class="btn sm" id="bkPickNat" title="勾选当前页中 Agent 判定为自然省略但被护栏拦截的条目">勾选本页自然省略 (${pageNatIds.size})</button>` : ''}
         <span class="dim" id="bkSelCount" style="font-size:12px">已选 ${bk.sel.size} 条</span>
         <div class="spacer"></div>
         <button class="btn sm primary" id="bkAgentSel">Agent 复核选中</button>
         <button class="btn sm" id="bkBatchApprove">校验并放行写回</button>
         <button class="btn sm" id="bkBatchForce">强制放行写回</button>
+        ${canForceFiltered ? `<button class="btn sm" id="bkBatchForceFiltered" style="border-color:var(--warn);color:var(--warn)">${bk.status === 'pending' ? `强制放行全部筛选 (${bk.total})` : '强制放行筛选待处理'}</button>` : ''}
         <button class="btn sm danger" id="bkBatchDiscard">批量丢弃</button>
       </div>` : ''}
     </div>
@@ -2442,6 +2474,8 @@ async function renderBlocked(main) {
           ${it.key_name ? `<span class="mono dim" style="font-size:11.5px">${esc(it.key_name)}</span>` : ''}
           ${statusTag(it.status)}
           <span class="tag ${it.qa_ok ? 'ok' : 'w'} bk-qa-tag">${it.qa_ok ? '已通过占位符校验' : '仍未通过校验'}</span>
+          ${it.is_link_false_positive ? '<span class="tag" title="仅 link 链接显示文本本地化，目标与其余占位符一致">link 文本本地化误拦</span>' : ''}
+          ${it.is_guard_natural_omission ? '<span class="tag bk-nat-tag" title="Agent 复核建议放行（标注自然省略/语法替代、零多余占位符），因安全护栏拦下">Agent 判定自然省略</span>' : ''}
           ${reviewTag(it.review_decision)}
           <div class="spacer"></div>
           <span class="dim" style="font-size:11px">${fmtTime(it.updated_at)}</span>
@@ -2485,12 +2519,41 @@ async function renderBlocked(main) {
   $('#bkStatus').onchange = () => {
     bk.status = $('#bkStatus').value;
     bk.page = 1;
+    bk.reviewCount = '';
     bk.sel.clear();
     renderBlocked(main);
   };
+  $('#bkKind').onchange = () => {
+    bk.kind = $('#bkKind').value;
+    bk.page = 1;
+    bk.reviewCount = '';
+    bk.sel.clear();
+    renderBlocked(main);
+  };
+  const quickGuardNat = $('#bkQuickGuardNat');
+  if (quickGuardNat) {
+    quickGuardNat.onclick = () => {
+      bk.kind = 'guard_natural_omission';
+      bk.page = 1;
+      bk.reviewCount = '';
+      bk.sel.clear();
+      renderBlocked(main);
+    };
+  }
+  const quickGuardLink = $('#bkQuickGuardLink');
+  if (quickGuardLink) {
+    quickGuardLink.onclick = () => {
+      bk.kind = 'guard_link_localized';
+      bk.page = 1;
+      bk.reviewCount = '';
+      bk.sel.clear();
+      renderBlocked(main);
+    };
+  }
   const doSearch = () => {
     bk.q = $('#bkQuery').value.trim();
     bk.page = 1;
+    bk.reviewCount = '';
     bk.sel.clear();
     renderBlocked(main);
   };
@@ -2559,6 +2622,19 @@ async function renderBlocked(main) {
       syncSel();
     };
   }
+  const pickNatBtn = $('#bkPickNat');
+  if (pickNatBtn) {
+    pickNatBtn.onclick = () => {
+      boxes.forEach((box) => {
+        const id = Number(box.value);
+        const hit = pageNatIds.has(id);
+        box.checked = hit;
+        if (hit) bk.sel.add(id);
+        else bk.sel.delete(id);
+      });
+      syncSel();
+    };
+  }
   syncSel();
 
   const saveCardIfDirty = async (card) => {
@@ -2575,6 +2651,11 @@ async function renderBlocked(main) {
         qaTag.className = `tag ${res.item.qa_ok ? 'ok' : 'w'} bk-qa-tag`;
         qaTag.textContent = t(res.item.qa_ok ? '已通过占位符校验' : '仍未通过校验');
       }
+      const natTag = card.querySelector('.bk-nat-tag');
+      if (natTag && !res.item.is_guard_natural_omission) {
+        natTag.remove();
+        pageNatIds.delete(id);
+      }
       const rTxt = card.querySelector('.bk-reason-text');
       if (rTxt) {
         rTxt.textContent = (res.item.qa_issues && res.item.qa_issues.length)
@@ -2585,29 +2666,103 @@ async function renderBlocked(main) {
     return res && res.item;
   };
 
-  const approveIds = async (ids, force) => {
+  const approveIds = async (ids, force, opts = {}) => {
     if (!ids.length) return toast('先勾选待复核条目', true);
-    if (force) {
+    if (force && !opts.skipConfirm) {
       const ok = await askConfirm('确认强制放行并写入平台？占位符差异可能会影响游戏运行。');
       if (!ok) return;
     }
+    const CHUNK = 200;
+    let isDry = false;
+    let totalWould = 0;
+    let totalApproved = 0;
+    let totalSkipped = 0;
     try {
       for (const id of ids) {
         const card = main.querySelector(`.bk-card[data-bkid="${id}"]`);
         if (card) await saveCardIfDirty(card);
       }
-      const res = await api('POST', '/api/blocked/approve', { ids, force: !!force });
-      if (res.dry_run) {
-        toast(`演练模式：将写回 ${res.would_write} 条（未修改平台）`);
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const part = ids.slice(i, i + CHUNK);
+        const res = await api('POST', '/api/blocked/approve', { ids: part, force: !!force });
+        if (res.dry_run) {
+          isDry = true;
+          totalWould += Number(res.would_write || 0);
+        } else {
+          totalApproved += Number(res.approved || 0);
+          totalSkipped += (res.skipped_qa || []).length + (res.skipped_empty || []).length;
+          part.forEach((id) => bk.sel.delete(id));
+        }
+      }
+      if (isDry) {
+        toast(`演练模式：将写回 ${totalWould} 条（未修改平台）`);
       } else {
-        const skipN = (res.skipped_qa || []).length + (res.skipped_empty || []).length;
-        toast(skipN ? `已写回 ${res.approved} 条，另有 ${skipN} 条未通过校验被跳过` : `已写回平台 ${res.approved} 条`);
-        ids.forEach((id) => bk.sel.delete(id));
+        toast(totalSkipped ? `已写回 ${totalApproved} 条，另有 ${totalSkipped} 条未通过校验被跳过` : `已写回平台 ${totalApproved} 条`);
         scheduleProjectRefresh();
         await renderBlocked(main);
       }
     } catch (e) {
-      toast(e.message, true);
+      if (totalApproved > 0) {
+        toast(`已写回 ${totalApproved} 条，后续批次失败：${e.message}`, true);
+        scheduleProjectRefresh();
+        await renderBlocked(main);
+      } else {
+        toast(e.message, true);
+      }
+    }
+  };
+
+  const forceApproveFiltered = async () => {
+    const allIds = [];
+    const seen = new Set();
+    const PAGE_SIZE = 500;
+    const MAX_PAGES = 40;
+    let lastTotal = 0;
+    try {
+      for (let p = 0; p < MAX_PAGES; p++) {
+        const qs = new URLSearchParams({
+          status: 'pending',
+          q: bk.q || '',
+          kind: bk.kind || 'all',
+          limit: String(PAGE_SIZE),
+          offset: String(p * PAGE_SIZE),
+          include_counts: 'false',
+        });
+        const res = await api('GET', '/api/blocked?' + qs.toString());
+        lastTotal = Number(res.total || 0);
+        const rows = res.items || [];
+        for (const r of rows) {
+          const id = Number(r.id);
+          if (id > 0 && !seen.has(id)) {
+            seen.add(id);
+            allIds.push(id);
+          }
+        }
+        if (rows.length < PAGE_SIZE || allIds.length >= lastTotal) break;
+      }
+    } catch (e) {
+      return toast(e.message, true);
+    }
+    if (!allIds.length) return toast('当前筛选结果中没有待复核条目', true);
+    const remaining = Math.max(0, lastTotal - allIds.length);
+    const capNote = remaining > 0
+      ? `（注意：已达单次 ${PAGE_SIZE * MAX_PAGES} 条拉取上限，仅处理前 ${allIds.length} 条，剩余 ${remaining} 条请再次执行）`
+      : '';
+    const isLinkKind = bk.kind === 'guard_link_localized' || bk.kind === 'link_localized';
+    const isNatKind = bk.kind === 'guard_natural_omission';
+    const msg = (isLinkKind
+      ? `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？（已核验仅涉及 link 链接显示文本本地化，目标与其余占位符一致）`
+      : isNatKind
+        ? `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？（均为 Agent 复核建议放行、标注自然省略/语法替代且零多余占位符的条目；占位符差异仍可能影响游戏运行，建议先抽查）`
+        : `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？占位符差异可能会影响游戏运行。`) + capNote;
+    const ok = await askConfirm(msg);
+    if (!ok) return;
+    const btn = $('#bkBatchForceFiltered');
+    if (btn) btn.disabled = true;
+    try {
+      await approveIds(allIds, true, { skipConfirm: true });
+    } finally {
+      if (btn && btn.isConnected) btn.disabled = false;
     }
   };
 
@@ -2625,9 +2780,17 @@ async function renderBlocked(main) {
     }
   };
 
-  const runAgentReview = async (ids) => {
+  const runAgentReview = async (ids, opts = {}) => {
     try {
-      const args = ids && ids.length ? { ids } : { limit: Math.max(bk.pending_count || 0, 200) };
+      let args;
+      if (ids && ids.length) {
+        args = { ids };
+      } else {
+        const lim = opts.limit != null ? Number(opts.limit) : Number(bk.pending_count || 0);
+        args = { limit: lim };
+        if (opts.kind && opts.kind !== 'all') args.kind = opts.kind;
+        if (opts.q) args.q = opts.q;
+      }
       const { job } = await api('POST', '/api/jobs', { tool: 'blocked_review', args });
       toast(`已提交 Agent 拦截复核任务 ${job.id}（可在「任务」页查看实时进度）`);
       refreshJobs();
@@ -2636,10 +2799,46 @@ async function renderBlocked(main) {
     }
   };
 
+  const rcInput = $('#bkReviewCount');
+  if (rcInput) {
+    rcInput.oninput = () => { bk.reviewCount = rcInput.value.trim(); };
+  }
+  const rcMaxBtn = $('#bkReviewMax');
+  if (rcMaxBtn) {
+    rcMaxBtn.onclick = () => {
+      bk.reviewCount = maxReview > 0 ? String(maxReview) : '';
+      if (rcInput) rcInput.value = bk.reviewCount;
+    };
+  }
   const routeBtn = $('#bkRouteModel');
   if (routeBtn) routeBtn.onclick = () => { state.modelTab = 'routing'; switchView('models'); };
   const agentAll = $('#bkAgentAll');
-  if (agentAll) agentAll.onclick = () => runAgentReview(null);
+  if (agentAll) agentAll.onclick = async () => {
+    if (maxReview <= 0) return toast('当前没有可复核的待处理词条', true);
+    const raw = rcInput ? rcInput.value.trim() : '';
+    let n = maxReview;
+    if (raw) {
+      n = parseInt(raw, 10);
+      if (!Number.isFinite(n) || n < 1) return toast('请输入大于 0 的送复核数量', true);
+      if (n > maxReview) {
+        n = maxReview;
+        if (rcInput) rcInput.value = String(n);
+      }
+      bk.reviewCount = String(n);
+    } else {
+      bk.reviewCount = '';
+    }
+    try {
+      for (const card of main.querySelectorAll('.bk-card')) {
+        await saveCardIfDirty(card);
+      }
+      await runAgentReview(null, {
+        limit: n >= maxReview ? 0 : n,
+        kind: filterPending ? bk.kind : 'all',
+        q: filterPending ? bk.q : '',
+      });
+    } catch (e) { toast(e.message, true); }
+  };
   const agentSel = $('#bkAgentSel');
   if (agentSel) agentSel.onclick = async () => {
     const ids = [...bk.sel];
@@ -2657,6 +2856,8 @@ async function renderBlocked(main) {
   if (bApp) bApp.onclick = () => approveIds([...bk.sel], false);
   const bForce = $('#bkBatchForce');
   if (bForce) bForce.onclick = () => approveIds([...bk.sel], true);
+  const bForceFiltered = $('#bkBatchForceFiltered');
+  if (bForceFiltered) bForceFiltered.onclick = forceApproveFiltered;
   const bDisc = $('#bkBatchDiscard');
   if (bDisc) bDisc.onclick = () => discardIds([...bk.sel]);
 

@@ -8,7 +8,8 @@ from fastapi import FastAPI, HTTPException, Query
 
 from ...client import ParaTranzError
 from ...models import Stage
-from ...qa import check_placeholders
+from ...qa import check_placeholders, is_link_localization_false_positive
+from ...store import BLOCKED_KINDS, is_guard_natural_omission
 from ..deps import Deps
 from ..params import as_bool, as_int
 from ..settings import join_ref
@@ -22,7 +23,15 @@ def _attach_qa(item: dict[str, Any]) -> dict[str, Any]:
     msgs = [i.message for i in issues]
     if not tr.strip():
         msgs.append("译文为空")
-    return {**item, "qa_ok": not msgs, "qa_issues": msgs}
+    return {
+        **item,
+        "qa_ok": not msgs,
+        "qa_issues": msgs,
+        "is_link_false_positive": is_link_localization_false_positive(orig, tr, issues=issues),
+        "is_guard_natural_omission": is_guard_natural_omission(
+            orig, tr, str(item.get("review_note") or ""), issues=issues
+        ),
+    }
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -36,13 +45,26 @@ def register(app: FastAPI, d: Deps) -> None:
     def list_blocked(
         status: str = Query("pending"),
         q: str = Query(""),
+        kind: str = Query("all"),
         limit: int = Query(100, ge=1, le=500),
         offset: int = Query(0, ge=0),
+        include_counts: bool = Query(True),
     ) -> dict[str, Any]:
         st = (status or "pending").strip().lower()
         if st not in ("pending", "approved", "discarded", "all"):
             raise HTTPException(400, "status 只能是 pending / approved / discarded / all")
-        res = ctx.store.blocked_list(project=_project_filter(), status=st, q=q, limit=limit, offset=offset)
+        kd = (kind or "all").strip().lower()
+        if kd not in BLOCKED_KINDS:
+            raise HTTPException(400, f"kind 只能是 {' / '.join(BLOCKED_KINDS)}")
+        res = ctx.store.blocked_list(
+            project=_project_filter(),
+            status=st,
+            q=q,
+            kind=kd,
+            limit=limit,
+            offset=offset,
+            include_counts=bool(include_counts),
+        )
         res["items"] = [_attach_qa(it) for it in res.get("items") or []]
         s = store.load()
         got, note = s.resolve_reason("blocked_review")

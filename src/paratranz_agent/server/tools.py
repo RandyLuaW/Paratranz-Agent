@@ -839,9 +839,15 @@ def tool_translate(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict
 
 
 def tool_blocked_review(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
+    from ..store import BLOCKED_KINDS
+
     _preflight(ctx, job, runner)
     limit, dry = _limit_of(ctx, kw), _dry_of(ctx, kw)
     ids = _ids_of(kw)
+    kind = str(kw.get("kind") or "all").strip().lower()
+    if kind not in BLOCKED_KINDS:
+        raise ValueError(f"kind 只能是 {' / '.join(BLOCKED_KINDS)}")
+    q = str(kw.get("q") or "").strip()
     if ids:
         limit = len(ids)
     pipe = _pipeline(ctx, "blocked_review", job=job, runner=runner)
@@ -849,12 +855,19 @@ def tool_blocked_review(ctx: AppContext, *, job=None, runner=None, **kw: Any) ->
     if job and runner:
         got = ctx.settings.resolve_for("blocked_review")
         model_tag = f"（模型：{got[0].id}::{got[1].id}）" if got else ""
+        limit_tag = "全部待复核" if limit <= 0 else f"上限 {limit} 条"
+        scope_parts = []
+        if kind != "all":
+            scope_parts.append(f"分类={kind}")
+        if q:
+            scope_parts.append(f"关键词={q[:40]}")
+        scope_tag = f"（{'，'.join(scope_parts)}）" if scope_parts else ""
         runner.log(
             job,
             f"开始 Agent 复核勾选的 {len(ids)} 条被拦译文{model_tag}" if ids
-            else f"拉取待复核队列中的被拦译文，上限 {limit} 条{model_tag}",
+            else f"拉取待复核队列中的被拦译文{scope_tag}，{limit_tag}{model_tag}",
         )
-    stats = pipe.run(ids=ids, limit=limit, dry_run=dry, on_items=on_items)
+    stats = pipe.run(ids=ids, limit=limit, kind=kind, q=q, dry_run=dry, on_items=on_items)
     out = stats.as_dict()
     if job and runner:
         tag = "（演练模式：仅预览，未改平台与队列）" if dry else ""
@@ -1997,7 +2010,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "label_en": "Blocked review",
         "description": "用独立路由模型复核待复核队列中被占位符拦截的译文（中文自然省略重复代词自动放行、大小写/遗漏自动修复、存疑留待人工）",
         "description_en": "Review blocked translations with a dedicated model: approve natural pronoun omissions, fix casing/missing vars, or keep for manual review",
-        "params": {"limit": "本次最多复核条数", "ids": "可选：只复核指定的待复核记录 id 列表"},
+        "params": {
+            "limit": "本次最多复核条数（0 或负数表示不限，送审全部符合条件的待复核词条）",
+            "ids": "可选：只复核指定的待复核记录 id 列表",
+            "kind": "可选：按拦截分类筛选（all / guard_natural_omission / guard_blocked / guard_link_localized / link_localized）",
+            "q": "可选：按原文/译文/拦截原因/复核意见/词条 ID 关键词筛选",
+        },
         "writes": True,
         "agent": "allow",   # /api/agent 能否直接执行（缺标记=拦）
         "endpoint": "PUT /projects/{id}/strings (stage=1)",

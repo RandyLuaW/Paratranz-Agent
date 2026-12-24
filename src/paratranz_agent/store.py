@@ -21,6 +21,92 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from .qa import Issue, check_placeholders, is_link_localization_false_positive
+
+GUARD_BLOCKED_MARKER = "安全护栏拦截"
+GUARD_APPROVE_MARKER = "安全护栏拦截放行："
+_MODEL_OPINION_PREFIX = "（模型意见："
+_NATURAL_OMISSION_RE = re.compile(
+    r"自然|省略|省去|(?<![检反节])省(?![份市])|语法|习惯|替代|替换|改用|已含|冗余|代词"
+)
+_NATURAL_NEG_RE = re.compile(
+    r"不自然|不可省略|不应省略|不能省略|(?<!无)(?<!未)(?<!没有)误删|(?<!无)(?<!未)(?<!没有)错漏"
+)
+# 即使 Agent 误判为「自然省略」，也绝不允许混入自然省略候选的不可省略 generic token：
+# 闭合标签、printf/模板插值、Twee/模板控制流与常见 HTML 格式标签、Twee 链接。
+_UNSAFE_NATURAL_OMISSION_TOK_RE = re.compile(
+    r"^(?:"
+    r"</|\{/|\{\{/|\[/"
+    r"|%[\d$]*[sdfioxX%]$|%\{\w+\}$|\$\{"
+    r"|\[\[.*\]\]$"
+    r"|(?:<+|\{+)(?:if|else|elseif|elif|endif|end|for|endfor|each|with|switch|case|default"
+    r"|break|continue|while|set|unset|run|script|link|button|widget|include|goto|return"
+    r"|print|silently|nobr|timed|repeat|capture|remember|forget|addclass|removeclass"
+    r"|toggleclass|replace|append|prepend|remove|copy|audio|masteraudio|cacheaudio"
+    r"|playlist|endevent|pass)(?:\b|[\s>}]|$)"
+    r"|<(?:b|i|u|s|em|strong|br|hr|p|div|span|a|img|table|tr|td|th|ul|ol|li|h[1-6]"
+    r"|font|color|size|code|pre|blockquote|ruby|rt|rp|sub|sup|mark|small|del|ins)(?:\b|[\s>=/]|$)"
+    r")",
+    re.IGNORECASE,
+)
+BLOCKED_KINDS = (
+    "all",
+    "guard_natural_omission",
+    "guard_blocked",
+    "guard_link_localized",
+    "link_localized",
+)
+
+
+def is_guard_natural_omission(
+    original: str,
+    translation: str,
+    review_note: str,
+    *,
+    issues: Sequence[Issue] | None = None,
+) -> bool:
+    """判断是否属于「Agent 建议放行且标注为自然省略/语法替代，但被安全护栏拦截」的条目。
+
+    严格排除：
+    - 非 `approve` 拦截（如 `安全护栏拦截修正稿：` 仍存着未修复的旧译文、或普通 `manual`）；
+    - 译文为空、或护栏/实时校验存在任何多余/大小写不匹配占位符（`extra`）；
+    - 缺失 `rm` / `twee` 等非 `generic` 控制符或变量（如 `\\N[1]`、`$var`）；
+    - 实时校验已完全通过的条目（如历史 `link` 误拦，可直接走「校验并放行写回」）；
+    - 模型意见为空、含否定判定或未体现自然省略/语法替代的条目。
+    """
+    note = str(review_note or "")
+    if not note.startswith(GUARD_APPROVE_MARKER):
+        return False
+    if _MODEL_OPINION_PREFIX not in note:
+        return False
+    guard_part, opinion_raw = note.split(_MODEL_OPINION_PREFIX, 1)
+    if (
+        "存在多出" in guard_part
+        or "译文为空" in guard_part
+        or "丢失不可省略的控制符/变量(" in guard_part
+    ):
+        return False
+    opinion = opinion_raw.rstrip()
+    if opinion.endswith("）"):
+        opinion = opinion[:-1].rstrip()
+    if not opinion or _NATURAL_NEG_RE.search(opinion) or not _NATURAL_OMISSION_RE.search(opinion):
+        return False
+    tr = str(translation or "")
+    if not tr.strip():
+        return False
+    ph_issues = check_placeholders(str(original or ""), tr) if issues is None else issues
+    if not ph_issues:
+        return False
+    for iss in ph_issues:
+        if iss.rule != "placeholder_missing_generic":
+            return False
+        if ": " in iss.message:
+            for raw_tok in iss.message.split(": ", 1)[1].split(", "):
+                tok = raw_tok.strip()
+                if tok and _UNSAFE_NATURAL_OMISSION_TOK_RE.match(tok):
+                    return False
+    return True
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tm (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -976,27 +1062,35 @@ ON CONFLICT(project, string_id) DO UPDATE SET
         project: int | None = None,
         status: str = "pending",
         q: str = "",
+        kind: str = "all",
         limit: int = 100,
         offset: int = 0,
+        include_counts: bool = True,
     ) -> dict:
         proj = int(project) if project is not None else None
         st = (status or "pending").strip().lower()
+        kd = (kind or "all").strip().lower()
+        if kd not in BLOCKED_KINDS:
+            kd = "all"
         kw = (q or "").strip().lower()
         like = f"%{kw}%" if kw else ""
+        guard_like = f"%{GUARD_BLOCKED_MARKER}%"
+        guard_approve_like = f"{GUARD_APPROVE_MARKER}%"
         lim = max(1, min(500, int(limit)))
         off = max(0, int(offset))
-        filter_params = (proj, proj, st, st, kw, like, like, like, like)
+        filter_params = (proj, proj, st, st, kw, like, like, like, like, like)
+        need_guard_cnt = include_counts or kd == "guard_blocked"
+        need_link = include_counts or kd in ("link_localized", "guard_link_localized")
+        need_nat = include_counts or kd == "guard_natural_omission"
+
+        guard_cnt = 0
+        link_candidates: list[sqlite3.Row] = []
+        nat_candidates: list[sqlite3.Row] = []
+        sql_total = 0
+        sql_rows: list[sqlite3.Row] = []
+
+        # 仅在 SQL 读取阶段持有 self._lock，Python 正则过滤移出锁外避免阻塞写入
         with self._lock:
-            total = int(
-                self.db.execute(
-                    "SELECT COUNT(*) c FROM blocked_queue"
-                    " WHERE (? IS NULL OR project IN (0, ?))"
-                    " AND (? = 'all' OR status = ?)"
-                    " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
-                    " OR lower(reason) LIKE ? OR CAST(string_id AS TEXT) LIKE ?)",
-                    filter_params,
-                ).fetchone()["c"]
-            )
             pending_cnt = int(
                 self.db.execute(
                     "SELECT COUNT(*) c FROM blocked_queue"
@@ -1004,18 +1098,134 @@ ON CONFLICT(project, string_id) DO UPDATE SET
                     (proj, proj),
                 ).fetchone()["c"]
             )
-            rows = self.db.execute(
-                "SELECT * FROM blocked_queue"
-                " WHERE (? IS NULL OR project IN (0, ?))"
-                " AND (? = 'all' OR status = ?)"
-                " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
-                " OR lower(reason) LIKE ? OR CAST(string_id AS TEXT) LIKE ?)"
-                " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
-                (*filter_params, lim, off),
-            ).fetchall()
+            if need_guard_cnt:
+                guard_cnt = int(
+                    self.db.execute(
+                        "SELECT COUNT(*) c FROM blocked_queue"
+                        " WHERE (? IS NULL OR project IN (0, ?))"
+                        " AND (? = 'all' OR status = ?)"
+                        " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                        " OR lower(reason) LIKE ? OR lower(review_note) LIKE ?"
+                        " OR CAST(string_id AS TEXT) LIKE ?)"
+                        " AND review_note LIKE ?",
+                        (*filter_params, guard_like),
+                    ).fetchone()["c"]
+                )
+            if need_link:
+                link_candidates = self.db.execute(
+                    "SELECT * FROM blocked_queue"
+                    " WHERE (? IS NULL OR project IN (0, ?))"
+                    " AND (? = 'all' OR status = ?)"
+                    " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                    " OR lower(reason) LIKE ? OR lower(review_note) LIKE ?"
+                    " OR CAST(string_id AS TEXT) LIKE ?)"
+                    " AND (lower(reason) LIKE '%<link%' OR lower(review_note) LIKE '%<link%' OR lower(translation) LIKE '%<link%')"
+                    " ORDER BY updated_at DESC, id DESC",
+                    filter_params,
+                ).fetchall()
+            if need_nat:
+                nat_candidates = self.db.execute(
+                    "SELECT * FROM blocked_queue"
+                    " WHERE (? IS NULL OR project IN (0, ?))"
+                    " AND (? = 'all' OR status = ?)"
+                    " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                    " OR lower(reason) LIKE ? OR lower(review_note) LIKE ?"
+                    " OR CAST(string_id AS TEXT) LIKE ?)"
+                    " AND review_note LIKE ?"
+                    " AND review_note NOT LIKE '%存在多出%'"
+                    " ORDER BY updated_at DESC, id DESC",
+                    (*filter_params, guard_approve_like),
+                ).fetchall()
+            if kd == "guard_blocked":
+                sql_total = guard_cnt
+                sql_rows = self.db.execute(
+                    "SELECT * FROM blocked_queue"
+                    " WHERE (? IS NULL OR project IN (0, ?))"
+                    " AND (? = 'all' OR status = ?)"
+                    " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                    " OR lower(reason) LIKE ? OR lower(review_note) LIKE ?"
+                    " OR CAST(string_id AS TEXT) LIKE ?)"
+                    " AND review_note LIKE ?"
+                    " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*filter_params, guard_like, lim, off),
+                ).fetchall()
+            elif kd == "all":
+                sql_total = int(
+                    self.db.execute(
+                        "SELECT COUNT(*) c FROM blocked_queue"
+                        " WHERE (? IS NULL OR project IN (0, ?))"
+                        " AND (? = 'all' OR status = ?)"
+                        " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                        " OR lower(reason) LIKE ? OR lower(review_note) LIKE ?"
+                        " OR CAST(string_id AS TEXT) LIKE ?)",
+                        filter_params,
+                    ).fetchone()["c"]
+                )
+                sql_rows = self.db.execute(
+                    "SELECT * FROM blocked_queue"
+                    " WHERE (? IS NULL OR project IN (0, ?))"
+                    " AND (? = 'all' OR status = ?)"
+                    " AND (? = '' OR lower(original) LIKE ? OR lower(translation) LIKE ?"
+                    " OR lower(reason) LIKE ? OR lower(review_note) LIKE ?"
+                    " OR CAST(string_id AS TEXT) LIKE ?)"
+                    " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*filter_params, lim, off),
+                ).fetchall()
+
+        link_rows = (
+            [
+                r
+                for r in link_candidates
+                if is_link_localization_false_positive(str(r["original"] or ""), str(r["translation"] or ""))
+            ]
+            if need_link
+            else []
+        )
+        guard_link_rows = (
+            [r for r in link_rows if GUARD_BLOCKED_MARKER in str(r["review_note"] or "")]
+            if need_link
+            else []
+        )
+        nat_rows = (
+            [
+                r
+                for r in nat_candidates
+                if is_guard_natural_omission(
+                    str(r["original"] or ""),
+                    str(r["translation"] or ""),
+                    str(r["review_note"] or ""),
+                )
+            ]
+            if need_nat
+            else []
+        )
+        kind_counts = (
+            {
+                "guard_natural_omission": len(nat_rows),
+                "guard_blocked": guard_cnt,
+                "guard_link_localized": len(guard_link_rows),
+                "link_localized": len(link_rows),
+            }
+            if include_counts
+            else {}
+        )
+        if kd == "guard_natural_omission":
+            total = len(nat_rows)
+            rows = nat_rows[off : off + lim]
+        elif kd == "guard_link_localized":
+            total = len(guard_link_rows)
+            rows = guard_link_rows[off : off + lim]
+        elif kd == "link_localized":
+            total = len(link_rows)
+            rows = link_rows[off : off + lim]
+        else:
+            total = sql_total
+            rows = sql_rows
         return {
             "total": total,
             "pending_count": pending_cnt,
+            "kind": kd,
+            "kind_counts": kind_counts,
             "items": [
                 {
                     "id": int(r["id"]),

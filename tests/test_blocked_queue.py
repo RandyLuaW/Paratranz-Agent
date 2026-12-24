@@ -9,7 +9,11 @@ from fastapi.testclient import TestClient
 
 from paratranz_agent.models import Stage
 from paratranz_agent.pipelines import BlockedReviewPipeline, TranslatePipeline
-from paratranz_agent.qa import check_blocked_review_safety, check_placeholders
+from paratranz_agent.qa import (
+    check_blocked_review_safety,
+    check_placeholders,
+    is_link_localization_false_positive,
+)
 from paratranz_agent.server.app import create_app
 
 
@@ -522,4 +526,485 @@ def test_retranslate_success_auto_resolves_pending_blocked_and_review_skips_non_
     assert rev_st.fetched == 0
     assert not called
     assert any("已跳过" in w for w in rev_st.warnings)
+
+
+# --------------------------------------------------------------- 8. link 链接本地化误拦判定与筛选
+def test_link_localization_false_positive_detector() -> None:
+    # 原文 >20 字符未被吞、译文 <=20 字符被吞（典型 SugarCube/Twee 场景）
+    assert is_link_localization_false_positive(
+        '<<link [[Ignore|$passage]]>><<set $weekly.leighton to true>><</link>>',
+        '<<link [[无视|$passage]]>><<set $weekly.leighton to true>><</link>>',
+    ) is True
+    # 原文与译文均 <=20 字符被吞
+    assert is_link_localization_false_positive(
+        '<<link [[Next|Beach]]>><<endevent>><</link>>',
+        '<<link [[继续|Beach]]>><<endevent>><</link>>',
+    ) is True
+
+    # 反例：链接目标被改写
+    assert is_link_localization_false_positive(
+        '<<link [[Ignore|$passage]]>><</link>>',
+        '<<link [[无视|$other]]>><</link>>',
+    ) is False
+    # 反例：丢掉 <<link>> 外壳
+    assert is_link_localization_false_positive(
+        '<<link [[Next|Beach]]>><</link>>',
+        '[[继续|Beach]]<</link>>',
+    ) is False
+    # 反例：丢掉 <</link>> 闭合
+    assert is_link_localization_false_positive(
+        '<<link [[Ignore|$passage]]>><</link>>',
+        '<<link [[无视|$passage]]>>',
+    ) is False
+    # 反例：显示文本被删空
+    assert is_link_localization_false_positive(
+        '<<link [[Ignore|$passage]]>><</link>>',
+        '<<link [[|$passage]]>><</link>>',
+    ) is False
+    # 反例：同时丢失其他占位符/变量
+    assert is_link_localization_false_positive(
+        '<<link [[Ignore|$passage]]>><<set $foo to 1>><</link>>',
+        '<<link [[无视|$passage]]>><<set $bar to 1>><</link>>',
+    ) is False
+    assert is_link_localization_false_positive(
+        '<<link [[Ignore|$passage]]>><</link>> <<he>>',
+        '<<link [[无视|$passage]]>><</link>>',
+    ) is False
+    # 反例：仅 <<set>> 空格差异，非 link 吞并误判
+    assert is_link_localization_false_positive(
+        '<<link [[Refuse|Avery Party Drink Refuse]]>><<set $endear -= 5>><</link>>',
+        '<<link [[拒绝|Avery Party Drink Refuse]]>><<set $endear -=5>><</link>>',
+    ) is False
+    # 反例：原本就没有报错的长链接
+    assert is_link_localization_false_positive(
+        '<<link [[Refuse the offer politely|Some Very Long Passage Name]]>><</link>>',
+        '<<link [[礼貌地拒绝这个提议|Some Very Long Passage Name]]>><</link>>',
+    ) is False
+
+
+def test_blocked_api_kind_filter_and_review_note_search(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "state", mock=True)
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        ctx = app.state.ctx
+        pid = ctx.client.project_id
+        # 1) 护栏拦截 + link 本地化误拦
+        ctx.store.blocked_upsert(
+            project=pid, string_id=1000,
+            original="<<link [[Ignore|$passage]]>><</link>>",
+            translation="<<link [[无视|$passage]]>><</link>>",
+            reason="译文丢失占位符/控制符: [[…|$passage]]; 译文多出原文没有的占位符/控制符: <link [[无视|$passage]]>",
+        )
+        # 2) 未复核 + link 本地化误拦
+        ctx.store.blocked_upsert(
+            project=pid, string_id=1001,
+            original="<<link [[Next|Beach]]>><</link>>",
+            translation="<<link [[继续|Beach]]>><</link>>",
+            reason="译文丢失占位符/控制符: <link [[Next|Beach]]>; 译文多出原文没有的占位符/控制符: <link [[继续|Beach]]>",
+        )
+        # 3) 护栏拦截 + 非 link（省略 <his>）
+        ctx.store.blocked_upsert(
+            project=pid, string_id=1002,
+            original="<<He>> shakes <<his>> head.",
+            translation="<<He>>摇了摇头。",
+            reason="译文丢失占位符/控制符: <his>",
+        )
+        by_sid = {r["string_id"]: r["id"] for r in ctx.store.blocked_list(project=pid)["items"]}
+        ctx.store.blocked_set_review(
+            by_sid[1000],
+            decision="manual",
+            note="安全护栏拦截放行：存在多出/大小写不匹配的占位符(generic): <link [[无视|$passage]]>；丢失不可省略的控制/格式标签: [[…|$passage]]（模型意见：链接文本本地化，变量完整无误）",
+            project=pid,
+        )
+        ctx.store.blocked_set_review(
+            by_sid[1002],
+            decision="manual",
+            note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：物主代词自然省略）",
+            project=pid,
+        )
+
+        # kind_counts 汇总准确
+        r_all = c.get("/api/blocked?status=pending").json()
+        assert r_all["total"] == 3
+        assert r_all["kind_counts"] == {
+            "guard_natural_omission": 1,
+            "guard_blocked": 2,
+            "guard_link_localized": 1,
+            "link_localized": 2,
+        }
+
+        # 精确筛选 guard_link_localized（新规则下历史记录 qa_ok 已为 True，可校验直接放行）
+        r_gl = c.get("/api/blocked?status=pending&kind=guard_link_localized").json()
+        assert [it["string_id"] for it in r_gl["items"]] == [1000]
+        assert r_gl["items"][0]["is_link_false_positive"] is True
+        assert r_gl["items"][0]["qa_ok"] is True
+
+        # 精确筛选 link_localized（含未复核）
+        r_la = c.get("/api/blocked?status=pending&kind=link_localized").json()
+        assert {it["string_id"] for it in r_la["items"]} == {1000, 1001}
+
+        # 精确筛选 guard_blocked（全部护栏拦截）
+        r_gb = c.get("/api/blocked?status=pending&kind=guard_blocked").json()
+        assert {it["string_id"] for it in r_gb["items"]} == {1000, 1002}
+
+        # 搜索关键词 q 可命中 review_note
+        r_q = c.get("/api/blocked?status=pending&q=链接文本本地化").json()
+        assert [it["string_id"] for it in r_q["items"]] == [1000]
+
+        # 非法 kind 返回 400
+        assert c.get("/api/blocked?kind=nope").status_code == 400
+
+        # 校验放行（force=False）筛选出的 1000（dry_run=False）
+        assert c.put("/api/settings", json={"dry_run": False}).status_code == 200
+        r_app = c.post("/api/blocked/approve", json={"ids": [by_sid[1000]], "force": False}).json()
+        assert r_app["ok"] is True
+        assert r_app["approved"] == 1
+        r_after = c.get("/api/blocked?status=pending").json()
+        assert r_after["kind_counts"] == {
+            "guard_natural_omission": 1,
+            "guard_blocked": 1,
+            "guard_link_localized": 0,
+            "link_localized": 1,
+        }
+
+
+def test_link_macro_aligned_across_blocked_review_and_writeback(
+    client, cfg, store, fake, tmp_path: Path
+) -> None:
+    """`<<link [[显示文本|目标]]>>` 归一规则在 blocked_review 与 writeback（safe/strict）间完全对齐。"""
+    from paratranz_agent.writeback import run_writeback
+
+    src_ok = '<<link [[Ignore|$passage]]>><<set $flag to true>><</link>>'
+    dst_ok = '<<link [[无视|$passage]]>><<set $flag to true>><</link>>'
+    src_bad = '<<link [[Next|Beach]]>><</link>>'
+    dst_bad = '<<link [[继续|Other]]>><</link>>'
+    src_bkt = '<<link [[Next|Beach]]>><</link>>'
+    dst_bkt = '<link [[继续|Beach]]><</link>>'
+
+    assert check_blocked_review_safety(src_ok, dst_ok) == []
+    assert check_blocked_review_safety(src_bad, dst_bad)
+    assert check_blocked_review_safety(src_bkt, dst_bkt)
+
+    # 1) BlockedReviewPipeline：安全护栏放行 dst_ok，拦截 dst_bad
+    fake.state["strings"] = [
+        {"id": 9401, "key": "dlg.json::/ok", "original": src_ok, "translation": "", "stage": 0, "fileId": 101, "context": None},
+        {"id": 9402, "key": "dlg.json::/bad", "original": src_bad, "translation": "", "stage": 0, "fileId": 101, "context": None},
+    ]
+    pid = client.project_id
+    store.blocked_upsert(project=pid, string_id=9401, original=src_ok, translation=dst_ok, reason="legacy", file_id=101, key_name="dlg.json::/ok")
+    store.blocked_upsert(project=pid, string_id=9402, original=src_bad, translation=dst_bad, reason="legacy", file_id=101, key_name="dlg.json::/bad")
+
+    def approve_all(messages):
+        items = json.loads(messages[-1]["content"])["items"]
+        return json.dumps(
+            {"items": [{"id": it["id"], "decision": "approve", "translation": "", "note": "链接本地化"} for it in items]},
+            ensure_ascii=False,
+        )
+
+    bst = BlockedReviewPipeline(client, cfg, store, FakeLLM(responder=approve_all)).run(dry_run=False)
+    assert bst.approved == 1
+    assert bst.written == 1
+    assert bst.guard_rejected == 1
+
+    # 2) writeback（safe 与 strict 两档）：合法短中文 link 均写入，目标篡改/单尖括号混用均拦截
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    (game_dir / "dlg.json").write_text(
+        json.dumps({"ok": src_ok, "bad": src_bad, "bkt": src_bkt}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state"
+    jid = "20261225-020000-link"
+    ext_dir = state_dir / "extractions" / jid
+    ext_dir.mkdir(parents=True)
+    wb_entries = [
+        {"key": "dlg.json::/ok", "original": src_ok},
+        {"key": "dlg.json::/bad", "original": src_bad},
+        {"key": "dlg.json::/bkt", "original": src_bkt},
+    ]
+    (ext_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": jid,
+                "extractor_id": "generic-json",
+                "game_dir": str(game_dir),
+                "status": "done",
+                "entries": len(wb_entries),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ext_dir / "entries.jsonl").write_text(
+        "\n".join(json.dumps(e, ensure_ascii=False) for e in wb_entries) + "\n",
+        encoding="utf-8",
+    )
+    fake.state["files"] = [{"id": 101, "name": "dlg.json.json", "hash": "h101"}]
+    fake.state["strings"] = [
+        {"id": 9401, "key": "dlg.json::/ok", "original": src_ok, "translation": dst_ok, "stage": 3, "fileId": 101, "context": None},
+        {"id": 9402, "key": "dlg.json::/bad", "original": src_bad, "translation": dst_bad, "stage": 3, "fileId": 101, "context": None},
+        {"id": 9403, "key": "dlg.json::/bkt", "original": src_bkt, "translation": dst_bkt, "stage": 3, "fileId": 101, "context": None},
+    ]
+    for mode in ("safe", "strict"):
+        out_dir = tmp_path / f"out_{mode}"
+        rep = run_writeback(
+            client=client,
+            state_dir=state_dir,
+            job_id=jid,
+            min_stage=3,
+            out_dir=out_dir,
+            mode="patch",
+            dry_run=False,
+            check_placeholders=mode,
+        )
+        assert rep.written == 1, f"{mode} 应写入合法 link 译文"
+        assert rep.skipped_placeholder == 2, f"{mode} 应拦截目标改写与单尖括号混用"
+        data = json.loads((out_dir / "dlg.json").read_text(encoding="utf-8"))
+        assert data["ok"] == dst_ok
+        assert data["bad"] == src_bad
+        assert data["bkt"] == src_bkt
+
+
+def test_blocked_guard_natural_omission_filter_and_batch_force(tmp_path: Path) -> None:
+    """Agent 判定自然省略（护栏拦截放行）筛选与严格排除规则回归。"""
+    from paratranz_agent.store import is_guard_natural_omission
+
+    # 正例：自然省略、语法替代、以及 500 字符截断缺少右括号
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略物主代词）",
+    ) is True
+    assert is_guard_natural_omission(
+        "<<bHe>> shakes <<bhis>> head.",
+        "<<bHe>>摇了摇头。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <bhis>（模型意见：重复主语用“自己”替代，大小写正确）",
+    ) is True
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：中文自然省略重复物主代词",
+    ) is True
+
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略his，无错漏）",
+    ) is True
+
+    # 反例：修正稿拦截（库里仍是未修复旧译文）、存在多出、缺失 $var/RPGM 控制符、空译文、已过 QA、普通 manual、否定意见、空意见
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头<<extra>>。",
+        "安全护栏拦截修正稿：丢失不可省略的控制/格式标签: <his>（模型意见：删去多出的<<extra>>）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头<<he>>。",
+        "安全护栏拦截放行：存在多出/大小写不匹配的占位符(generic): <he>；丢失不可省略的控制/格式标签: <his>（模型意见：自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头<<oops>>。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        "Pay $cost to <<him>>.",
+        "付钱。",
+        "安全护栏拦截放行：丢失不可省略的控制符/变量(twee): $cost；丢失不可省略的控制/格式标签: <him>（模型意见：自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        r"\N[1] nods.",
+        "点点头。",
+        r"安全护栏拦截放行：丢失不可省略的控制符/变量(rm): \N[1]（模型意见：自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "   ",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<link [[Ignore|$passage]]>><</link>>",
+        "<<link [[无视|$passage]]>><</link>>",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: [[…|$passage]]（模型意见：链接文本自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头。",
+        "Agent 判定需人工复核（自然省略）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：此处不可省略，存在错漏）",
+    ) is False
+    assert is_guard_natural_omission(
+        "<<He>> shakes <<his>> head.",
+        "<<He>>摇了摇头。",
+        "安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>",
+    ) is False
+    # 即使模型误判“自然省略”，闭合标签/控制流/printf/HTML 格式标签/Twee 链接也必须排除
+    for src_u, dst_u, tok_u in (
+        ("<<link [[Go|Room]]>><</link>>", "<<link [[去|Room]]>>", "</link>"),
+        ("<b>Warning</b>", "警告</b>", "<b>"),
+        ("HP: %d", "生命值：", "%d"),
+        ("<<if $ok>>Yes<</if>>", "是<</if>>", "<if $ok>"),
+        ("{if ok}Yes{/if}", "是{/if}", "{if ok}"),
+        ("[[Go|Room]]", "前往", "[[…|Room]]"),
+        ("Cost ${x}", "花费", "${x}"),
+    ):
+        assert is_guard_natural_omission(
+            src_u,
+            dst_u,
+            f"安全护栏拦截放行：丢失不可省略的控制/格式标签: {tok_u}（模型意见：中文自然省略）",
+        ) is False
+
+    # API 筛选 + 批量强制放行
+    app = create_app(tmp_path / "state", mock=True)
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        ctx = app.state.ctx
+        pid = ctx.client.project_id
+        ctx.store.blocked_upsert(
+            project=pid, string_id=1000,
+            original="<<He>> shakes <<his>> head.",
+            translation="<<He>>摇了摇头。",
+            reason="译文丢失占位符/控制符: <his>",
+        )
+        ctx.store.blocked_upsert(
+            project=pid, string_id=1001,
+            original="<<bHe>> nods <<bhis>> head.",
+            translation="<<bHe>>点点头。",
+            reason="译文丢失占位符/控制符: <bhis>",
+        )
+        ctx.store.blocked_upsert(
+            project=pid, string_id=1002,
+            original="<<He>> has <<pShes>>.",
+            translation="<<He>>有<<pShes>><<extra>>。",
+            reason="译文多出占位符/控制符: <extra>",
+        )
+        by_sid = {r["string_id"]: r["id"] for r in ctx.store.blocked_list(project=pid)["items"]}
+        ctx.store.blocked_set_review(
+            by_sid[1000], decision="manual",
+            note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略物主代词）",
+            project=pid,
+        )
+        ctx.store.blocked_set_review(
+            by_sid[1001], decision="manual",
+            note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <bhis>（模型意见：重复主语用“自己”替代）",
+            project=pid,
+        )
+        ctx.store.blocked_set_review(
+            by_sid[1002], decision="manual",
+            note="安全护栏拦截修正稿：丢失不可省略的控制/格式标签: <his>（模型意见：删去多余标签）",
+            project=pid,
+        )
+
+        res = c.get("/api/blocked?status=pending&kind=guard_natural_omission").json()
+        assert res["total"] == 2
+        assert {it["string_id"] for it in res["items"]} == {1000, 1001}
+        assert all(it["is_guard_natural_omission"] is True for it in res["items"])
+        assert res["kind_counts"]["guard_natural_omission"] == 2
+        assert res["kind_counts"]["guard_blocked"] == 3
+
+        assert c.put("/api/settings", json={"dry_run": False}).status_code == 200
+        ids = [it["id"] for it in res["items"]]
+        app_res = c.post("/api/blocked/approve", json={"ids": ids, "force": True}).json()
+        assert app_res["ok"] is True
+        assert app_res["approved"] == 2
+
+        after = c.get("/api/blocked?status=pending").json()
+        assert after["pending_count"] == 1
+        assert after["kind_counts"]["guard_natural_omission"] == 0
+
+        # include_counts=false 跳过分类统计
+        no_cnt = c.get("/api/blocked?status=pending&limit=1&include_counts=false").json()
+        assert no_cnt["pending_count"] == 1
+        assert no_cnt["kind_counts"] == {}
+
+
+def test_blocked_review_custom_limit_unlimited_and_filter_passthrough(
+    client, cfg, store, fake, tmp_path: Path
+) -> None:
+    """复核支持自由指定 limit（含超过 2000 与 0=全部）及 kind/q 筛选透传。"""
+    import time
+
+    import pytest
+
+    from paratranz_agent.server.tools import tool_blocked_review
+
+    pid = client.project_id
+    for i in range(5):
+        store.blocked_upsert(
+            project=pid,
+            string_id=8000 + i,
+            original=f"{{{{girl.pronouns.Subject}}}} nods {i} and {{{{girl.pronouns.subject}}}} smiles.",
+            translation=f"{{{{girl.pronouns.Subject}}}}点头 {i} 并微笑。",
+            reason="译文丢失占位符/控制符: {{girl.pronouns.subject}}",
+            key_name=f"k{i}",
+        )
+    rows = store.blocked_list(project=pid, status="pending")["items"]
+    # 给前 2 条打上「自然省略」护栏意见
+    for r in rows[:2]:
+        store.blocked_set_review(
+            r["id"],
+            decision="manual",
+            note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略）",
+            project=pid,
+        )
+
+    def ok_all(messages):
+        items = json.loads(messages[-1]["content"])["items"]
+        return json.dumps(
+            {"items": [{"id": it["id"], "decision": "approve", "translation": "", "note": "ok"} for it in items]},
+            ensure_ascii=False,
+        )
+
+    pipe = BlockedReviewPipeline(client, cfg, store, FakeLLM(responder=ok_all))
+    # 1) 精确 limit=2（演练模式）
+    st_lim = pipe.run(limit=2, dry_run=True)
+    assert st_lim.fetched == 2
+    assert any("上限处理前 2 条" in w for w in st_lim.warnings)
+
+    # 2) limit=0 表示全部待复核
+    st_all = pipe.run(limit=0, dry_run=True)
+    assert st_all.fetched == 5
+    assert not any("上限处理前" in w for w in st_all.warnings)
+
+    # 3) kind 筛选透传（仅命中带安全护栏拦截的 2 条）与筛选截断警告文案
+    st_kind = pipe.run(limit=0, kind="guard_blocked", dry_run=True)
+    assert st_kind.fetched == 2
+    st_kind_lim = pipe.run(limit=1, kind="guard_blocked", dry_run=True)
+    assert st_kind_lim.fetched == 1
+    assert any("当前筛选共有 2 条待复核" in w for w in st_kind_lim.warnings)
+
+    # 4) q 关键词筛选透传
+    st_q = pipe.run(limit=0, q="nods 3", dry_run=True)
+    assert st_q.fetched == 1
+
+    # 5) 超过旧 2000 硬上限：插入 2005 条 pending，验证 limit=0 与 limit=2005 均不截断
+    now = time.time()
+    bulk = [
+        (pid, "", 20000 + i, 101, f"bk{i}", f"Orig {i} {{{{x}}}} {{{{x}}}}", f"译 {i} {{{{x}}}}", "miss", "pending", "", "", now, now)
+        for i in range(2005)
+    ]
+    with store._lock:
+        store.db.execute("DELETE FROM blocked_queue")
+        store.db.executemany(
+            "INSERT INTO blocked_queue(project, job_id, string_id, file_id, key_name, original, translation, reason, status, review_decision, review_note, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            bulk,
+        )
+        store.db.commit()
+    st_2005 = pipe.run(limit=2005, dry_run=True)
+    assert st_2005.fetched == 2005
+    st_unlim = pipe.run(limit=0, dry_run=True)
+    assert st_unlim.fetched == 2005
+
+    # 6) tool_blocked_review 拒绝非法 kind
+    app = create_app(tmp_path / "state_tool", mock=True)
+    try:
+        with pytest.raises(ValueError, match="kind 只能是"):
+            tool_blocked_review(app.state.ctx, kind="invalid_kind", dry_run=True)
+    finally:
+        app.state.ctx.close()
+
 

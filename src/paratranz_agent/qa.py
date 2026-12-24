@@ -66,14 +66,32 @@ class QAReport:
 # ---------------------------------------------------------------- 占位符/控制符
 # RPG Maker MV 控制符: \N[1] \V[1] \C[2] \I[3] \FS[20] \PX[10] \. \| \! \{ \} \\ 
 RM_TOKENS = re.compile(r"\\[A-Za-z]+\[\d+\]|\\[.|!|{|}|\\<>]|\\\\")
-# 通用占位符: {0} {name} %s %d %1$s ${x} {{x}} <b> [tag]
-GENERIC_TOKENS = re.compile(
+# SugarCube/Twee 链接宏 `<<link [[显示文本|目标]]>>`（及单尖括号变体）：
+# 要求：宏名精确小写 `link`、显示文本非空且不含嵌套标记/花括号/方括号/换行、必须含 `|` 目标分隔符。
+# 必须排在 `<[^<>"']{1,20}>` 之前，避免中文译文缩短至内层 ≤20 字符时被抢先整段吞成
+# `<link [[无视|$passage]]>`，与原文 `[[…|$passage]]` 失配。
+_LINK_MACRO_DOUBLE_PAT = r"<<link\s+\[\[[^\[\]<>{}|\n]*\S[^\[\]<>{}|\n]*\|[^\[\]<>{}\n]+\]\]>>"
+_LINK_MACRO_SINGLE_PAT = r"(?<!<)<link\s+\[\[[^\[\]<>{}|\n]*\S[^\[\]<>{}|\n]*\|[^\[\]<>{}\n]+\]\]>(?!>)"
+_LINK_MACRO_NORM_RE = re.compile(
+    r"^(<<?)link\s+\[\[[^\[\]<>{}|\n]*\S[^\[\]<>{}|\n]*\|([^\[\]<>{}\n]+)\]\]>(>?)$"
+)
+# 通用占位符: {0} {name} %s %d %1$s ${x} {{x}} <<link [[...|...]]>> <b> [tag]
+_LEGACY_GENERIC_TOKENS = re.compile(
     # 标签内**不允许引号**：`<b>`、`<color=red>` 要保护，
     # 但 Twee/SugarCube 的 `<link "Back">` 里引号内是可译文本，不能整体当占位符；
     # `\$\{(?!\{)[^}]*\}` 排除 `$` 后紧跟 `{{` 的写法（如 `${{external.cost}}` = 美元符号 + Mustache 变量），
     # 否则从左向右扫描会先命中 `\$\{` 把它截断成畸形的 `${{external.cost}`。
     r"\{\{[^}]+\}\}|\{[^{}]*\}"
     r"|\$\{(?!\{)[^}]*\}|%[\d$]*[sdfioxX%]|%\{\w+\}"
+    r"|<[^<>\"']{1,20}>"
+    r"|\[\[[^\]]+\]\]"
+    r"|\[[^\[\]\n]{1,40}\]"
+)
+GENERIC_TOKENS = re.compile(
+    r"\{\{[^}]+\}\}|\{[^{}]*\}"
+    r"|\$\{(?!\{)[^}]*\}|%[\d$]*[sdfioxX%]|%\{\w+\}"
+    rf"|{_LINK_MACRO_DOUBLE_PAT}"
+    rf"|{_LINK_MACRO_SINGLE_PAT}"
     r"|<[^<>\"']{1,20}>"
     # `[[…]]` 必须排在单层方括号之前：正则按「最左 + 分支先后」匹配，
     # 顺序反了会把 `[[显示文本|Passage]]` 拆成两个单层标签，译文一改动就误报。
@@ -110,6 +128,11 @@ def _norm_token(tok: str) -> str:
         t = _DQUOTED.sub('"…"', t)
         t = _SQUOTED.sub("'…'", t)
         return _CJK_RUN.sub("…", t)
+    if tok.startswith("<") and tok.endswith(">"):
+        m = _LINK_MACRO_NORM_RE.match(tok)
+        if m and len(m.group(1)) == (2 if m.group(3) else 1):
+            return f"{m.group(1)}link [[…|{m.group(2)}]]>{m.group(3)}"
+        return tok
     if tok.startswith("[[") and tok.endswith("]]"):
         inner = tok[2:-2]
         if "|" in inner:  # [[显示文本|Passage]]：只有 Passage 名不可变
@@ -286,7 +309,10 @@ def check_blocked_review_safety(src: str, dst: str) -> list[str]:
     - 严禁丢失 RPG Maker 控制符、Twee 变量或任何非纯双花括号插值的控制/格式标签
       （如 `{if ...}`、`{/if}`、`%s`、`<b>`、`[[...]]`、`${x}`、`{0}`）；
     - 仅允许在零 extra 的前提下，由复核 Agent 按语义确认省略纯双花括号数据插值变量
-      （如中文自然表达省略重复主语/物主代词 `{{girl.pronouns.subject}}`）。
+      （如中文自然表达省略重复主语/物主代词 `{{girl.pronouns.subject}}`）；
+    - 与 `check_placeholders` 共享 `GENERIC_TOKENS` 与 `_norm_token`：
+      `<<link [[显示文本|目标]]>>` 按骨架 `<<link [[…|目标]]>>` 比对（仍严拦目标篡改、
+      单双尖括号混用、空显示文本、宏名改写及 `<</link>>` 丢失）。
     """
     reasons: list[str] = []
     if not (dst or "").strip():
@@ -321,6 +347,43 @@ def check_blocked_review_safety(src: str, dst: str) -> list[str]:
                         f"丢失不可省略的控制/格式标签: {', '.join(unsafe_missing)}"
                     )
     return reasons
+
+
+_LINK_GENERIC_TOK = re.compile(
+    r"^<link\s+\[\[[^|\]]*\S[^|\]]*\|[^\]]+\]\]>$",
+    re.IGNORECASE,
+)
+
+
+def is_link_localization_false_positive(
+    src: str,
+    dst: str,
+    *,
+    issues: list[Issue] | None = None,
+) -> bool:
+    """判断条目是否属于「旧规则下 `<link [[显示文本|目标]]>` 20 字符长度误吞」误拦。
+
+    当前 `GENERIC_TOKENS` 已内置 `link` 宏专门归一，新译文不会再因此被拦；
+    本函数用于在「待复核」页继续精准筛出升级前遗留在队列里的历史误拦记录：
+    1. 在当前规则 `check_placeholders(src, dst)` 下完全通过（确保目标、开闭与其余占位符均完好）；
+    2. 在未加 `link` 宏分支的旧正则 `_LEGACY_GENERIC_TOKENS` 下，差异包含 `<link [[...|...]]>` 吞并 token。
+    """
+    if not (src or "").strip() or not (dst or "").strip():
+        return False
+    ph_issues = check_placeholders(src, dst) if issues is None else issues
+    if ph_issues:
+        return False
+    legacy_norm = lambda tok: tok if _LINK_GENERIC_TOK.match(tok) else _norm_token(tok)  # noqa: E731
+    a = _token_multiset(_LEGACY_GENERIC_TOKENS, src, norm=legacy_norm)
+    b = _token_multiset(_LEGACY_GENERIC_TOKENS, dst, norm=legacy_norm)
+    with _CUSTOM_LOCK:
+        if _CUSTOM_IGNORE_TOKENS or _CUSTOM_IGNORE_PATTERNS:
+            a = {k: v for k, v in a.items() if not _is_ignored_placeholder(k)}
+            b = {k: v for k, v in b.items() if not _is_ignored_placeholder(k)}
+    diff_tokens = [k for k, v in a.items() if b.get(k, 0) < v] + [
+        k for k, v in b.items() if a.get(k, 0) < v
+    ]
+    return any(_LINK_GENERIC_TOK.match(tok) for tok in diff_tokens)
 
 
 def check_whitespace(src: str, dst: str) -> list[Issue]:

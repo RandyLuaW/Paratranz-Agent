@@ -135,6 +135,22 @@ const LANG_RULES = [
     'Cross-page scan "$1": scanned $2, matched $3'],
   [/^目录汇总待翻译（(\d+)）与总览（(\d+)）存在差异，请点刷新$/,
     'Directory pending sum ($1) differs from overview ($2) — click Refresh'],
+  // 待复核页：分类筛选、快捷按钮、送复核上限与跨页强制放行确认框
+  [/^护栏拦截：Agent 判定自然省略 \((\d+)\)$/, 'Guard: Agent natural omission ($1)'],
+  [/^护栏拦截：link 链接本地化 \((\d+)\)$/, 'Guard: link text localized ($1)'],
+  [/^link 链接本地化（含未复核） \((\d+)\)$/, 'Link text localized (incl. unreviewed) ($1)'],
+  [/^安全护栏拦截（全部） \((\d+)\)$/, 'Guard blocked (all) ($1)'],
+  [/^Agent 判定自然省略 \((\d+)\)$/, 'Agent: natural omission ($1)'],
+  [/^护栏 link 误拦 \((\d+)\)$/, 'Guard link false positive ($1)'],
+  [/^勾选本页自然省略 \((\d+)\)$/, 'Select natural omissions on page ($1)'],
+  [/^强制放行全部筛选 \((\d+)\)$/, 'Force-approve all filtered ($1)'],
+  [/^全部\((\d+)\)$/, 'All ($1)'],
+  [/^确认强制放行当前筛选命中的全部 (\d+) 条待复核记录并写入平台？（已核验仅涉及 link 链接显示文本本地化，目标与其余占位符一致）(.*)$/,
+    (m) => `Force-approve all ${m[1]} filtered pending records to platform? (Verified: link display text only; targets and other placeholders match.)${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
+  [/^确认强制放行当前筛选命中的全部 (\d+) 条待复核记录并写入平台？（均为 Agent 复核建议放行、标注自然省略\/语法替代且零多余占位符的条目；占位符差异仍可能影响游戏运行，建议先抽查）(.*)$/,
+    (m) => `Force-approve all ${m[1]} filtered pending records to platform? (All marked by Agent as natural omission/substitution with no extra placeholders; differences may still affect the game, spot-check recommended.)${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
+  [/^确认强制放行当前筛选命中的全部 (\d+) 条待复核记录并写入平台？占位符差异可能会影响游戏运行。(.*)$/,
+    (m) => `Force-approve all ${m[1]} filtered pending records to platform? Placeholder differences may affect the game.${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
 ];
 
 /* 不参与翻译的容器：代码、脚本、输入框、以及显式标记的区域 */

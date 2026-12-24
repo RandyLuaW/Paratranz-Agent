@@ -127,6 +127,59 @@ def test_twee_link_keeps_passage_name_only():
     assert check_placeholders("<<link [[Add Sirris|$passage]]>>", "<<link [[添加 西里斯|$路径]]>>")
 
 
+def test_twee_link_macro_short_chinese_normalization():
+    """误报⑧：短中文译文 `<<link [[无视|$passage]]>>`（内层 ≤20 字符）不应被 `<...>` 抢先吞并。"""
+    # 跨 20 字符阈值（原文 21 字符、译文 17 字符）
+    assert check_placeholders(
+        '<<link [[Ignore|$passage]]>><<set $a to true>><</link>>',
+        '<<link [[无视|$passage]]>><<set $a to true>><</link>>',
+    ) == []
+    # 原文与译文均 ≤20 字符
+    assert check_placeholders(
+        '<<link [[Next|Beach]]>><<endevent>><</link>>',
+        '<<link [[继续|Beach]]>><<endevent>><</link>>',
+    ) == []
+    # 显示文本含单引号/双引号
+    assert check_placeholders(
+        "<<link [[Don't go|Room]]>><</link>>",
+        "<<link [[别去|Room]]>><</link>>",
+    ) == []
+    # 单尖括号变体（原译均为单尖括号）
+    assert check_placeholders(
+        "<link [[Next|Beach]]>",
+        "<link [[继续|Beach]]>",
+    ) == []
+
+    # 反例必须全部拦截
+    bad_cases = [
+        # 目标被改
+        ("<<link [[Ignore|$passage]]>><</link>>", "<<link [[无视|$other]]>><</link>>"),
+        # 丢掉 <<link>> 外壳
+        ("<<link [[Next|Beach]]>><</link>>", "[[继续|Beach]]<</link>>"),
+        # 单双尖括号混用
+        ("<<link [[Ignore|$passage]]>><</link>>", "<link [[无视|$passage]]><</link>>"),
+        # 残缺尖括号
+        ("<<link [[Ignore|$passage]]>><</link>>", "<<link [[无视|$passage]]><</link>>"),
+        ("<<link [[Ignore|$passage]]>><</link>>", "<link [[无视|$passage]]>><</link>>"),
+        # 丢掉闭合标签
+        ("<<link [[Ignore|$passage]]>><</link>>", "<<link [[无视|$passage]]>>"),
+        # 空显示文本
+        ("<<link [[Ignore|$passage]]>><</link>>", "<<link [[|$passage]]>><</link>>"),
+        # 无 `|` 的简写形式不可翻译
+        ("<<link [[Bedroom]]>><</link>>", "<<link [[卧室]]>><</link>>"),
+        # 宏名大小写被改
+        ("<<link [[Ignore|$passage]]>><</link>>", "<<LINK [[无视|$passage]]>><</link>>"),
+        # 内部含变量/双花括号被丢
+        ("<<link [[Pay $cost|Shop]]>><</link>>", "<<link [[支付|Shop]]>><</link>>"),
+        ("<<link [[Ask {{npc.name}}|Room]]>><</link>>", "<<link [[询问|Room]]>><</link>>"),
+        # 并发丢失其他标签或空格差异
+        ("<<link [[Ignore|$passage]]>><</link>> <<he>>", "<<link [[无视|$passage]]>><</link>>"),
+        ("<<link [[Refuse|R]]>><<set $x -= 5>><</link>>", "<<link [[拒绝|R]]>><<set $x -=5>><</link>>"),
+    ]
+    for src, dst in bad_cases:
+        assert check_placeholders(src, dst), f"应拦截：{src!r} -> {dst!r}"
+
+
 def test_brace_balance_is_relative_to_source():
     r"""误报⑤：多行 JS 拆成词条后，片段天生只有一个 `{`。
 

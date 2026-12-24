@@ -42,7 +42,7 @@ MAX_SPLIT_DEPTH = 3
 BLOCKED_REVIEW_SYSTEM = """你是资深游戏本地化质检专家，负责快速复核「因占位符/变量数量不一致被拦截」的英文→简体中文译文。
 
 每条输入含 `id`、`original`、`translation`、`reason`。逐条给出裁决：
-1. `approve`（原样放行）：仅当译文自然完整，且被拦的唯一原因是中文自然省略了重复主语/物主/反身代词变量（如 `{{girl.pronouns.subject}}`），无歧义、不丢人名/物品/数值/条件标签，且无任何变量拼写或大小写错误。
+1. `approve`（原样放行）：仅当译文自然完整，且被拦的唯一原因是中文自然省略了重复主语/物主/反身代词变量（如 `{{girl.pronouns.subject}}`），或历史遗留的 `<<link [[显示文本|目标]]>>` 仅本地化了显示文本（目标与开闭及其余占位符完整），无歧义、不丢人名/物品/数值/条件标签，且无任何变量拼写或大小写错误。
 2. `fix`（修正放行）：变量大小写写错（如 `Subject` 写成 `subject`）或漏掉不可省略变量时，在 `translation` 给出完整修正译文。
 3. `manual`（留待人工）：空译文、严重错漏、或无法安全自动修复。
 
@@ -498,6 +498,8 @@ class BlockedReviewPipeline:
         *,
         ids: Sequence[int] | None = None,
         limit: int = 200,
+        kind: str = "all",
+        q: str = "",
         dry_run: bool = False,
         on_items: Callable[[list[dict]], None] | None = None,
     ) -> BlockedReviewStats:
@@ -513,16 +515,21 @@ class BlockedReviewPipeline:
                 if self.log is not None:
                     self.log(msg)
         else:
-            cap = max(1, min(2000, int(limit)))
+            raw_limit = int(limit) if limit is not None else 0
+            cap: int | None = None if raw_limit <= 0 else raw_limit
             rows = []
             offset = 0
             total_pending = 0
-            while len(rows) < cap:
+            while cap is None or len(rows) < cap:
+                want = 500 if cap is None else min(500, cap - len(rows))
                 page = self.store.blocked_list(
                     project=proj,
                     status="pending",
-                    limit=min(500, cap - len(rows)),
+                    q=q,
+                    kind=kind,
+                    limit=want,
                     offset=offset,
+                    include_counts=False,
                 )
                 total_pending = int(page.get("total") or 0)
                 batch_rows = page.get("items") or []
@@ -530,10 +537,11 @@ class BlockedReviewPipeline:
                     break
                 rows.extend(batch_rows)
                 offset += len(batch_rows)
-                if len(batch_rows) < 500:
+                if len(batch_rows) < want:
                     break
             if total_pending > len(rows):
-                msg = f"当前共有 {total_pending} 条待复核，本轮按上限处理前 {len(rows)} 条，其余可再次执行"
+                scope_label = "当前筛选" if ((kind and kind != "all") or (q or "").strip()) else "当前"
+                msg = f"{scope_label}共有 {total_pending} 条待复核，本轮按上限处理前 {len(rows)} 条，其余可再次执行"
                 stats.warnings.append(msg)
                 if self.log is not None:
                     self.log(msg)

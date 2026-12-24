@@ -494,7 +494,8 @@ def run_writeback(
     `patch`=只放被改动的文件。
     `special_dir`：可选静态特例目录（如中文字体、汉化贴图），校验无路径穿越后在回写末叠加复制。
     `check_placeholders`：默认 `safe`（与待复核安全护栏 `qa.check_blocked_review_safety` 口径对齐，
-    放行零多余/大小写正确的纯双花括号重复代词省略，仍严拦控制流/格式标签丢失与大小写错）；
+    放行零多余/大小写正确的纯双花括号重复代词省略，仍严拦控制流/格式标签丢失与大小写错；
+    `safe` 与 `strict` 均共享 `qa.GENERIC_TOKENS` 的 `<<link [[显示文本|目标]]>>` 骨架归一）；
     可显式设为 `strict` 或 `off`。
     `syntax_check`：默认开启，对 JSON/Python/JS/Lua 在落盘前做无副作用语法校验（带原文件基线比对）。
     """
