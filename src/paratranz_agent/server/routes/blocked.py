@@ -15,11 +15,11 @@ from ..params import as_bool, as_int
 from ..settings import join_ref
 
 
-def _attach_qa(item: dict[str, Any]) -> dict[str, Any]:
+def _attach_qa(item: dict[str, Any], *, terms: dict[str, dict] | None = None) -> dict[str, Any]:
     """为复核条目附带实时占位符校验结论，方便前端显示修改后是否已过关。"""
     orig = item.get("original") or ""
     tr = item.get("translation") or ""
-    issues = check_placeholders(orig, tr)
+    issues = check_placeholders(orig, tr, terms=terms)
     msgs = [i.message for i in issues]
     if not tr.strip():
         msgs.append("译文为空")
@@ -65,7 +65,8 @@ def register(app: FastAPI, d: Deps) -> None:
             offset=offset,
             include_counts=bool(include_counts),
         )
-        res["items"] = [_attach_qa(it) for it in res.get("items") or []]
+        terms = ctx.store.term_all()
+        res["items"] = [_attach_qa(it, terms=terms) for it in res.get("items") or []]
         s = store.load()
         got, note = s.resolve_reason("blocked_review")
         res["review_model"] = join_ref(got[0].id, got[1].id) if got else ""
@@ -81,7 +82,7 @@ def register(app: FastAPI, d: Deps) -> None:
         )
         if updated is None:
             raise HTTPException(404, "待复核记录不存在")
-        return {"ok": True, "item": _attach_qa(updated)}
+        return {"ok": True, "item": _attach_qa(updated, terms=ctx.store.term_all())}
 
     @app.post("/api/blocked/approve")
     def approve_blocked(body: dict) -> dict[str, Any]:
@@ -112,6 +113,7 @@ def register(app: FastAPI, d: Deps) -> None:
         if not rows:
             raise HTTPException(404, "未找到对应的待复核记录")
 
+        terms = ctx.store.term_all() if not force_pass else None
         to_write: list[dict[str, Any]] = []
         skipped_empty: list[int] = []
         skipped_qa: list[dict[str, Any]] = []
@@ -122,7 +124,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 skipped_empty.append(int(r["id"]))
                 continue
             if not force_pass:
-                issues = check_placeholders(orig, tr)
+                issues = check_placeholders(orig, tr, terms=terms)
                 if issues:
                     skipped_qa.append(
                         {

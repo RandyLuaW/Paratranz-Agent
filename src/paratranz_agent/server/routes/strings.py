@@ -103,12 +103,17 @@ def register(app: FastAPI, d: Deps) -> None:
         file: int | None = None,
         stage: str | None = None,
         q: str = "",
+        local_only: bool = Query(False),
+        local_hours: int | None = Query(None, ge=1, le=24 * 365),
         max_scan: int = Query(5000, ge=50, le=20000),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=MAX_PAGE),
     ) -> dict:
-        """按文件/阶段分页读词条；给 `q` 时执行跨页检索（平台无服务端搜索，由后端扫描）。"""
+        """按文件/阶段分页读词条；给 `q` 时执行跨页检索；`local_only=true` 时仅显示本机翻译上传的词条。"""
         import math
+        import time as _time
+
+        scan_deadline = _time.monotonic() + 12.0
 
         st: int | None = None
         if stage not in (None, "", "all"):
@@ -119,6 +124,149 @@ def register(app: FastAPI, d: Deps) -> None:
                 raise HTTPException(400, f"stage 取值非法：{value}") from exc
 
         kw = (q or "").strip().casefold()
+
+        def _hit(s: StringItem) -> bool:
+            return (
+                kw in (s.original or "").casefold()
+                or kw in (s.translation or "").casefold()
+                or kw in (s.key or "").casefold()
+                or kw in (s.context or "").casefold()
+            )
+
+        if local_only:
+            from .jobs import _rows_for_ids
+
+            client = _client()
+            proj = int(ctx.settings.project_id or 0) or None
+            ledger_rows = ctx.store.ledger_uploaded_strings(project=proj, hours=local_hours)
+            if not ledger_rows:
+                return {
+                    "items": [],
+                    "page": page,
+                    "page_size": page_size,
+                    "total": 0,
+                    "pages": 0,
+                    "local_only": True,
+                    "local_total": 0,
+                    "q": q.strip(),
+                    "scanned": 0,
+                    "truncated": False,
+                    "search_mode": "local_empty",
+                }
+            local_ts: dict[int, float] = {r["id"]: r["ts"] for r in ledger_rows}
+            local_fids: dict[int, int] = {r["id"]: r["file_id"] for r in ledger_rows if r["file_id"] > 0}
+            start = (page - 1) * page_size
+
+            # 1) 未指定文件、阶段与关键词：直接按账本分页切片并批量拉取当前页，避免全量扫平台
+            if not file and st is None and not kw:
+                total = len(ledger_rows)
+                pages = math.ceil(total / page_size) if total else 0
+                slice_rows = ledger_rows[start : start + page_size]
+                slice_ids = [r["id"] for r in slice_rows]
+                slice_fids = {r["id"]: r["file_id"] for r in slice_rows if r["file_id"] > 0}
+                try:
+                    fetched = _rows_for_ids(ctx, slice_ids, file_ids=slice_fids)
+                except ParaTranzError as exc:
+                    raise HTTPException(exc.status or 502, str(exc)) from exc
+                for row in fetched:
+                    ts_val = local_ts.get(int(row["id"]))
+                    if ts_val is not None:
+                        row["local_uploaded_at"] = ts_val
+                return {
+                    "items": fetched,
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total,
+                    "pages": pages,
+                    "local_only": True,
+                    "local_total": total,
+                    "q": "",
+                    "scanned": len(slice_ids),
+                    "truncated": False,
+                    "search_mode": "local_page",
+                }
+
+            # 2) 指定文件，或有 stage/q 过滤：结合账本集合过滤
+            matched: list[dict[str, Any]] = []
+            scanned = 0
+            truncated = False
+            search_mode = "local_file" if file else "local_scan"
+            try:
+                if file:
+                    all_rows = client.get_file_strings(int(file))
+                    fname = ""
+                    try:
+                        for f in client.list_files():
+                            if f.id == int(file):
+                                fname = f.name
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    for s in all_rows:
+                        if int(s.id) not in local_ts:
+                            continue
+                        if st is not None and int(s.stage) != st:
+                            continue
+                        scanned += 1
+                        if kw and not _hit(s):
+                            continue
+                        row = _case(s)
+                        if fname and (not row["file_name"] or row["file_name"].startswith("#")):
+                            row["file_name"] = fname
+                        row["local_uploaded_at"] = local_ts[int(s.id)]
+                        matched.append(row)
+                elif len(ledger_rows) <= 500:
+                    search_mode = "local_exact"
+                    all_ids = [r["id"] for r in ledger_rows]
+                    fetched = _rows_for_ids(ctx, all_ids, file_ids=local_fids)
+                    scanned = len(fetched)
+                    for row in fetched:
+                        if st is not None and int(row["stage"]) != st:
+                            continue
+                        if kw and not (
+                            kw in (row.get("original") or "").casefold()
+                            or kw in (row.get("translation") or "").casefold()
+                            or kw in (row.get("key") or "").casefold()
+                            or kw in (row.get("context") or "").casefold()
+                        ):
+                            continue
+                        row["local_uploaded_at"] = local_ts.get(int(row["id"]), 0.0)
+                        matched.append(row)
+                else:
+                    # 平台每页上限 50 条且可能较慢：加 12s 软时间预算，避免单次请求拖死整个 WebUI 连接池
+                    for s in client.iter_strings(page_size=500, stage=st, max_items=max_scan + 1):
+                        if scanned >= max_scan or _time.monotonic() >= scan_deadline:
+                            truncated = True
+                            break
+                        scanned += 1
+                        if int(s.id) not in local_ts:
+                            continue
+                        if kw and not _hit(s):
+                            continue
+                        row = _case(s)
+                        row["local_uploaded_at"] = local_ts[int(s.id)]
+                        matched.append(row)
+            except ParaTranzError as exc:
+                raise HTTPException(exc.status or 502, str(exc)) from exc
+
+            matched.sort(key=lambda r: float(r.get("local_uploaded_at") or 0.0), reverse=True)
+            total = len(matched)
+            pages = math.ceil(total / page_size) if total else 0
+            return {
+                "items": matched[start : start + page_size],
+                "page": page,
+                "page_size": page_size,
+                "total": total,
+                "pages": pages,
+                "local_only": True,
+                "local_total": len(ledger_rows),
+                "q": q.strip(),
+                "scanned": scanned,
+                "truncated": truncated,
+                "max_scan": max_scan,
+                "search_mode": search_mode,
+            }
+
         if not kw:
             try:
                 rows, meta = _client().page_strings(
@@ -133,15 +281,6 @@ def register(app: FastAPI, d: Deps) -> None:
                 "total": meta.get("rowCount", 0),
                 "pages": meta.get("pageCount", 0),
             }
-
-        # 跨页搜索：指定单文件时用 get_file_strings 一次拉全文件；否则分页扫描至 max_scan 上限
-        def _hit(s: StringItem) -> bool:
-            return (
-                kw in (s.original or "").casefold()
-                or kw in (s.translation or "").casefold()
-                or kw in (s.key or "").casefold()
-                or kw in (s.context or "").casefold()
-            )
 
         client = _client()
         matched: list[dict[str, Any]] = []
@@ -170,7 +309,7 @@ def register(app: FastAPI, d: Deps) -> None:
                         matched.append(row)
             else:
                 for s in client.iter_strings(page_size=500, stage=st, max_items=max_scan + 1):
-                    if scanned >= max_scan:
+                    if scanned >= max_scan or _time.monotonic() >= scan_deadline:
                         truncated = True
                         break
                     scanned += 1

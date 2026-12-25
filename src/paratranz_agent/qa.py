@@ -252,7 +252,67 @@ def check_custom_rules(src: str, dst: str) -> list[Issue]:
     return issues
 
 
-def check_placeholders(src: str, dst: str) -> list[Issue]:
+def _apply_term_placeholder_renames(
+    pat: re.Pattern[str],
+    norm: Any,
+    src: str,
+    dst: str,
+    miss_diff: dict[str, int],
+    extra_diff: dict[str, int],
+    terms: dict[str, dict] | None,
+) -> None:
+    """按术语表显式登记的占位符/变量改名（如 `$_fluid -> _fluidcn`）抵消成对缺失与多出。
+
+    安全边界：
+    - 仅当原词 `v` 命中 `src`、译法 `want` 出现在 `dst` 中时生效；
+    - 仅当 `v` 与 `want` 在当前正则下各自产生非空净差异（占位符→占位符改名）时抵消，
+      绝不把普通单词放行成任意控制标签，也不放行单向增删。
+    """
+    if not terms or not miss_diff or not extra_diff:
+        return
+    for term, meta in terms.items():
+        want = str(meta.get("translation") or "").strip()
+        if not want or want not in dst:
+            continue
+        want_toks = _token_multiset(pat, want, norm=norm)
+        if not want_toks:
+            continue
+        variants = (term, *(meta.get("variants") or ()))
+        for v in variants:
+            if not v or v == want or not term_hit(src, v):
+                continue
+            v_toks = _token_multiset(pat, v, norm=norm)
+            if not v_toks or v_toks == want_toks:
+                continue
+            src_only = {k: c - want_toks.get(k, 0) for k, c in v_toks.items() if c > want_toks.get(k, 0)}
+            dst_only = {k: c - v_toks.get(k, 0) for k, c in want_toks.items() if c > v_toks.get(k, 0)}
+            if not src_only or not dst_only:
+                continue
+            k = min(
+                min(miss_diff.get(t, 0) // c for t, c in src_only.items()),
+                min(extra_diff.get(t, 0) // c for t, c in dst_only.items()),
+            )
+            if k <= 0:
+                continue
+            for t, c in src_only.items():
+                rem = miss_diff[t] - k * c
+                if rem > 0:
+                    miss_diff[t] = rem
+                else:
+                    del miss_diff[t]
+            for t, c in dst_only.items():
+                rem = extra_diff[t] - k * c
+                if rem > 0:
+                    extra_diff[t] = rem
+                else:
+                    del extra_diff[t]
+            if not miss_diff or not extra_diff:
+                return
+
+
+def check_placeholders(
+    src: str, dst: str, *, terms: dict[str, dict] | None = None
+) -> list[Issue]:
     issues: list[Issue] = []
     with _CUSTOM_LOCK:
         extra_pats = list(_CUSTOM_EXTRA_PLACEHOLDERS)
@@ -270,18 +330,20 @@ def check_placeholders(src: str, dst: str) -> list[Issue]:
             with _CUSTOM_LOCK:
                 a = {k: v for k, v in a.items() if not _is_ignored_placeholder(k)}
                 b = {k: v for k, v in b.items() if not _is_ignored_placeholder(k)}
-        missing = {k: v for k, v in a.items() if b.get(k, 0) < v}
-        extra = {k: v for k, v in b.items() if a.get(k, 0) < v}
-        if missing:
+        miss_diff = {k: v - b.get(k, 0) for k, v in a.items() if b.get(k, 0) < v}
+        extra_diff = {k: v - a.get(k, 0) for k, v in b.items() if a.get(k, 0) < v}
+        if terms and miss_diff and extra_diff:
+            _apply_term_placeholder_renames(pat, norm, src, dst, miss_diff, extra_diff, terms)
+        if miss_diff:
             issues.append(Issue(
                 f"placeholder_missing_{name}", Severity.ERROR,
-                f"译文丢失占位符/控制符: {', '.join(sorted(missing))}",
+                f"译文丢失占位符/控制符: {', '.join(sorted(miss_diff))}",
                 "占位符必须与原文逐一对应，顺序可调整但不得增删",
             ))
-        if extra:
+        if extra_diff:
             issues.append(Issue(
                 f"placeholder_extra_{name}", Severity.ERROR,
-                f"译文多出原文没有的占位符/控制符: {', '.join(sorted(extra))}",
+                f"译文多出原文没有的占位符/控制符: {', '.join(sorted(extra_diff))}",
                 "检查是否误用了 \\ 转义或残留标签",
             ))
     return issues
@@ -300,7 +362,9 @@ def _is_omittable_var(token: str) -> bool:
     return inner not in _CONTROL_KEYWORDS
 
 
-def check_blocked_review_safety(src: str, dst: str) -> list[str]:
+def check_blocked_review_safety(
+    src: str, dst: str, *, terms: dict[str, dict] | None = None
+) -> list[str]:
     """Agent 拦截复核的安全硬护栏。
 
     返回禁止自动放行的硬原因列表（空列表 = 允许 Agent 放行）：
@@ -333,8 +397,12 @@ def check_blocked_review_safety(src: str, dst: str) -> list[str]:
             with _CUSTOM_LOCK:
                 a = {k: v for k, v in a.items() if not _is_ignored_placeholder(k)}
                 b = {k: v for k, v in b.items() if not _is_ignored_placeholder(k)}
-        missing = sorted(k for k, v in a.items() if b.get(k, 0) < v)
-        extra = sorted(k for k, v in b.items() if a.get(k, 0) < v)
+        miss_diff = {k: v - b.get(k, 0) for k, v in a.items() if b.get(k, 0) < v}
+        extra_diff = {k: v - a.get(k, 0) for k, v in b.items() if a.get(k, 0) < v}
+        if terms and miss_diff and extra_diff:
+            _apply_term_placeholder_renames(pat, norm, src, dst, miss_diff, extra_diff, terms)
+        missing = sorted(miss_diff)
+        extra = sorted(extra_diff)
         if extra:
             reasons.append(f"存在多出/大小写不匹配的占位符({name}): {', '.join(extra)}")
         if missing:
@@ -436,7 +504,13 @@ def _prose_text(src: str) -> str:
     return RM_TOKENS.sub(" ", t)
 
 
-def check_untranslated(src: str, dst: str, *, ascii_ratio_limit: float = 0.55) -> list[Issue]:
+def check_untranslated(
+    src: str,
+    dst: str,
+    *,
+    ascii_ratio_limit: float = 0.55,
+    terms: dict[str, dict] | None = None,
+) -> list[Issue]:
     issues: list[Issue] = []
     if not dst.strip():
         issues.append(Issue("empty", Severity.ERROR, "译文为空", "未翻译"))
@@ -458,10 +532,22 @@ def check_untranslated(src: str, dst: str, *, ascii_ratio_limit: float = 0.55) -
         if prose:
             issues.append(Issue("no_cjk", Severity.ERROR, "译文不含任何中文", "疑似漏翻或只改了标点"))
         return issues
-    ascii_chars = len(re.findall(r"[A-Za-z]", dst))
+    check_dst = dst
+    if terms:
+        allowed_ascii: set[str] = set()
+        for term, meta in terms.items():
+            want = str(meta.get("translation") or "").strip()
+            if not want or not ASCII_WORD.search(want):
+                continue
+            variants = (term, *(meta.get("variants") or ()))
+            if any(v and term_hit(src, v) for v in variants):
+                allowed_ascii.add(want)
+        for want in sorted(allowed_ascii, key=len, reverse=True):
+            check_dst = check_dst.replace(want, " ")
+    ascii_chars = len(re.findall(r"[A-Za-z]", check_dst))
     ratio = ascii_chars / max(1, len(dst))
     if ratio > ascii_ratio_limit:
-        words = ASCII_WORD.findall(dst)
+        words = ASCII_WORD.findall(check_dst)
         issues.append(Issue("too_much_ascii", Severity.WARN,
                             f"译文 ASCII 字母占比 {ratio:.0%}，残留英文词: {words[:6]}",
                             "确认是否为专有名词；否则应译出"))
@@ -574,8 +660,8 @@ def run_qa(
     safe_placeholders: bool = False,
 ) -> QAReport:
     rep = QAReport()
-    ph_issues = check_placeholders(src, dst)
-    if safe_placeholders and ph_issues and not check_blocked_review_safety(src, dst):
+    ph_issues = check_placeholders(src, dst, terms=terms)
+    if safe_placeholders and ph_issues and not check_blocked_review_safety(src, dst, terms=terms):
         # 已经待复核放行且通过安全硬护栏（零 extra、大小写一致、无控制/格式标签丢失）：
         # 不再因纯双花括号重复代词的自然省略重新打回 stage=2
         ph_issues = [i for i in ph_issues if i.rule != "placeholder_missing_generic"]
@@ -583,7 +669,7 @@ def run_qa(
         *ph_issues,
         *check_whitespace(src, dst),
         *check_numbers(src, dst),
-        *check_untranslated(src, dst, ascii_ratio_limit=ascii_ratio_limit),
+        *check_untranslated(src, dst, ascii_ratio_limit=ascii_ratio_limit, terms=terms),
         *check_length(src, dst, limit=length_ratio_limit),
         *check_terms(src, dst, terms or {}),
         *check_punctuation(dst),

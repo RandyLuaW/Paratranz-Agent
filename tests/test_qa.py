@@ -219,3 +219,41 @@ def test_no_cjk_skips_variable_only_templates():
     # 真英文句子没翻译成中文仍要报
     rep2 = run_qa("This door is locked tight.", "This door is locked tight.", block_on=Severity.ERROR)
     assert not rep2.ok
+
+
+def test_term_placeholder_renames_and_ascii_exemption():
+    """术语表登记的变量改名（如 $_fluid -> _fluidcn）与英文/变量译法 ASCII 占比豁免。"""
+    from paratranz_agent.qa import check_blocked_review_safety, check_untranslated
+
+    terms = {
+        "$_fluid": {"translation": "_fluidcn", "variants": ["_fluid"]},
+        "_tool": {"translation": "_toolcn"},
+        "$selectedtfpart": {"translation": "$selectedtfpartCN"},
+        "hair": {"translation": "hair_cn", "note": "表示马毛时用的变量"},
+        "Nobody": {"translation": "<<printNobody>>", "note": "仅格威兰相关剧情"},
+    }
+    # 不传 terms 时仍拦截变量改名
+    assert check_placeholders("$_fluid", "_fluidcn")
+    assert check_placeholders("_tool", "_toolcn")
+    # 传入 terms 时放行成对改名（check_placeholders / check_blocked_review_safety / run_qa）
+    assert check_placeholders("It drips $_fluid here.", "这里滴着 _fluidcn。", terms=terms) == []
+    assert check_placeholders("Use _tool now.", "现在用 _toolcn。", terms=terms) == []
+    assert check_placeholders("Your $selectedtfpart", "你的 $selectedtfpartCN", terms=terms) == []
+    assert check_blocked_review_safety("It drips $_fluid here.", "这里滴着 _fluidcn。", terms=terms) == []
+    assert run_qa("Use _tool now.", "现在用 _toolcn。", terms=terms, block_on=Severity.ERROR).ok
+    # 变体 _fluid -> _fluidcn 也放行
+    assert check_placeholders("With _fluid.", "带着 _fluidcn。", terms=terms) == []
+    # 单向多出一个仍拦截
+    assert check_placeholders("$_fluid", "_fluidcn _fluidcn", terms=terms)
+    # 普通词映射为控制标签（非占位符→占位符）绝不放行
+    assert check_placeholders("Nobody is here.", "<<printNobody>>在这里。", terms=terms)
+
+    # 短句 ASCII 占比：已登记术语 hair -> hair_cn 豁免，未登记的 face -> face_cn 仍告警
+    assert not any(
+        i.rule == "too_much_ascii"
+        for i in check_untranslated("Your hair", "你的hair_cn", terms=terms)
+    )
+    assert any(
+        i.rule == "too_much_ascii"
+        for i in check_untranslated("Your face", "你的face_cn", terms=terms)
+    )

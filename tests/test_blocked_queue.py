@@ -1008,3 +1008,52 @@ def test_blocked_review_custom_limit_unlimited_and_filter_passthrough(
         app.state.ctx.close()
 
 
+def test_blocked_review_injects_glossary_with_note_and_allows_term_rename(
+    client, cfg, store, fake
+) -> None:
+    """glossary_for 透传截断 note；BlockedReviewPipeline 注入术语表并放行术语登记的变量改名。"""
+    long_note = "表示马毛时用的变量。" * 30
+    store.term_upsert("hair", "hair_cn", pos="noun", note="  表示马毛时用的变量  ")
+    store.term_upsert("longterm", "lt_cn", pos="noun", note=long_note)
+    store.term_upsert("$_fluid", "_fluidcn", pos="noun", note="液体临时变量", variants=["_fluid"])
+
+    gl = store.glossary_for(["Your hair and longterm"], max_note_chars=20)
+    by_t = {g["term"]: g for g in gl}
+    assert by_t["hair"]["note"] == "表示马毛时用的变量"
+    assert len(by_t["longterm"]["note"]) == 20
+    assert by_t["longterm"]["note"].endswith("…")
+
+    pid = client.project_id
+    fake.state["strings"] = [
+        {"id": 9501, "key": "k9501", "original": "Your hair drips $_fluid.", "translation": "", "stage": 0, "fileId": 101, "context": None},
+    ]
+    store.blocked_upsert(
+        project=pid,
+        string_id=9501,
+        original="Your hair drips $_fluid.",
+        translation="你的头发滴着 _fluidcn。",
+        reason="译文丢失占位符/控制符: $_fluid",
+        file_id=101,
+        key_name="k9501",
+    )
+
+    seen_payloads: list[dict] = []
+
+    def responder(messages):
+        seen_payloads.append(json.loads(messages[-1]["content"]))
+        items = seen_payloads[-1]["items"]
+        return json.dumps(
+            {"items": [{"id": it["id"], "decision": "approve", "translation": "", "note": "符合术语"} for it in items]},
+            ensure_ascii=False,
+        )
+
+    st = BlockedReviewPipeline(client, cfg, store, FakeLLM(responder=responder)).run(dry_run=False)
+    assert st.approved == 1
+    assert st.written == 1
+    assert st.guard_rejected == 0
+    assert seen_payloads and "glossary" in seen_payloads[0]
+    g_terms = {g["term"]: g for g in seen_payloads[0]["glossary"]}
+    assert g_terms["hair"]["note"] == "表示马毛时用的变量"
+
+
+

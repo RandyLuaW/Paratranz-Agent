@@ -135,6 +135,15 @@ const LANG_RULES = [
     'Cross-page scan "$1": scanned $2, matched $3'],
   [/^目录汇总待翻译（(\d+)）与总览（(\d+)）存在差异，请点刷新$/,
     'Directory pending sum ($1) differs from overview ($2) — click Refresh'],
+  // 词条页：仅本机翻译上传筛选提示
+  [/^仅本机翻译上传（共 (\d+) 条，按最近上传倒序）$/,
+    'Local uploads only ($1 total, newest first)'],
+  [/^仅本机翻译 · 检索「(.+)」命中 (\d+) 条$/,
+    'Local uploads · search "$1": $2 matched'],
+  [/^仅本机翻译 · 已扫 (\d+) 条（已达扫描上限，选定文件可精确筛选），命中 (\d+) 条$/,
+    'Local uploads · scanned $1 (limit reached; pick a file for exact filter), $2 matched'],
+  [/^仅本机翻译 · 已扫 (\d+) 条，命中 (\d+) 条$/,
+    'Local uploads · scanned $1, $2 matched'],
   // 待复核页：分类筛选、快捷按钮、送复核上限与跨页强制放行确认框
   [/^护栏拦截：Agent 判定自然省略 \((\d+)\)$/, 'Guard: Agent natural omission ($1)'],
   [/^护栏拦截：link 链接本地化 \((\d+)\)$/, 'Guard: link text localized ($1)'],

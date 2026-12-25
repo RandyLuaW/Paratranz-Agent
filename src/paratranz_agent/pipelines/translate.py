@@ -31,11 +31,11 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 硬性规则：
 1. 只输出译文，不解释、不加注、不翻译控制符。
 2. 占位符与控制符必须原样保留且数量、大小写完全一致（含首字母大小写如 `{{girl.pronouns.Subject}}` 与 `{{girl.pronouns.subject}}` 不得互换或漏写）：\\N[1] \\V[1] \\C[2] \\I[3] \\FS[20] %s %d {0} {name} {{var}} <b> 等；多处重复出现同类变量时避免擅自省略或改写大小写导致拦截。
-3. 术语表给出的译法必须使用，不得同义替换。
+3. 术语表给出的译法必须优先使用，不得同义替换；若术语附带 `note` 语境/适用条件说明，须先核对当前上下文，仅在符合说明语境时采用（不符合时按正常自然语言翻译）。
 4. 保留原文的首尾空白与换行数量。
 5. 数字、单位、编号保持原值。
 6. 语气贴合游戏语境：对话自然口语，系统提示简洁，道具/技能名名词化。
-7. 译文不要出现英文原词（专有名词、UI 缩写除外）。
+7. 译文不要出现英文原词（专有名词、UI 缩写，以及术语表显式指定的英文/变量名译法如 `hair_cn`、`cn_name_cap`、`_toolcn` 除外；后者在符合术语语境时必须原样保留，不得擅自改译成中文）。
 
 输出格式：严格 JSON，形如 {"items":[{"id":<原样回传>,"translation":"<译文>"}]}，顺序与输入一致，不得遗漏条目。"""
 
@@ -577,7 +577,7 @@ class TranslatePipeline:
                 continue
             # 硬拦：占位符/控制符不一致，或空译文 —— 返回完整明细，由 run() 落本地待复核队列
             # （dry_run 不落盘；blocked_mode=dispute 时由 run() 写入平台 stage=2）
-            hard = check_placeholders(s.original, tr)
+            hard = check_placeholders(s.original, tr, terms=terms)
             if hard or not tr.strip():
                 reason = "; ".join(i.message for i in hard) or "空译文"
                 blocked.append(

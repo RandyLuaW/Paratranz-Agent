@@ -791,6 +791,7 @@ class Store:
         terms: dict[str, dict] | None = None,
         limit: int = 40,
         with_pos: bool = False,
+        max_note_chars: int = 160,
     ) -> list[dict]:
         """筛出「出现在这批原文里」的术语，供 prompt 使用。
 
@@ -818,6 +819,9 @@ class Store:
             row = {"term": term, "translation": meta["translation"]}
             if with_pos:
                 row["pos"] = meta.get("pos") or ""
+            note = " ".join(str(meta.get("note") or "").split())
+            if note and max_note_chars > 0:
+                row["note"] = note if len(note) <= max_note_chars else note[: max_note_chars - 1] + "…"
             hits.append(row)
             if len(hits) >= limit:
                 break
@@ -886,6 +890,52 @@ class Store:
             }
             for r in rows
         ]
+
+    def ledger_uploaded_strings(
+        self,
+        *,
+        project: int | None = None,
+        pipelines: tuple[str, ...] = ("translate", "blocked_review"),
+        actions: tuple[str, ...] = ("write",),
+        hours: int | None = None,
+    ) -> list[dict]:
+        """返回通过本机翻译/复核上传到平台的去重词条列表（按最近上传时间倒序）。"""
+        sql = (
+            "SELECT item_id, MAX(ts) AS ts, MAX(file_id) AS file_id, MAX(id) AS max_id"
+            " FROM ledger WHERE 1=1"
+        )
+        params: list[object] = []
+        if pipelines:
+            sql += " AND pipeline IN (%s)" % ",".join("?" * len(pipelines))
+            params.extend(pipelines)
+        if actions:
+            sql += " AND action IN (%s)" % ",".join("?" * len(actions))
+            params.extend(actions)
+        if project is not None:
+            sql += " AND project IN (0, ?)"
+            params.append(int(project))
+        if hours is not None and int(hours) > 0:
+            sql += " AND ts >= ?"
+            params.append(time.time() - int(hours) * 3600.0)
+        sql += " GROUP BY item_id ORDER BY ts DESC, max_id DESC"
+        with self._lock:
+            rows = self.db.execute(sql, params).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            try:
+                sid = int(r["item_id"])
+            except (TypeError, ValueError):
+                continue
+            if sid <= 0:
+                continue
+            out.append(
+                {
+                    "id": sid,
+                    "ts": float(r["ts"] or 0.0),
+                    "file_id": int(r["file_id"] or 0),
+                }
+            )
+        return out
 
     def ledger_done(
         self, pipeline: str, item_id: str, action: str, *, project: int | None = None

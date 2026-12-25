@@ -661,3 +661,44 @@ def test_ledger_marks_carry_current_job(web):
         current_job.reset(tok)
     got = store.ledger_items_for_job("JOB_CTX")
     assert [r["item_id"] for r in got] == [str(row["id"])]
+
+
+def test_strings_local_only_filter_and_batch_clear(web):
+    """词条页支持 local_only=true 仅筛选本机翻译上传的词条，并配合 file/stage/q/local_hours 与批量清空。"""
+    import time
+
+    store = web.app.state.ctx.store
+    pid = web.app.state.ctx.settings.project_id
+    all_rows = web.get("/api/strings", params={"page_size": 5}).json()["items"]
+    assert len(all_rows) >= 3
+    r0, r1, r2 = all_rows[0], all_rows[1], all_rows[2]
+
+    # r0: translate write (最近); r1: blocked_review write (较旧); r2: manual edit (不应计入本机翻译上传)
+    store.ledger_mark("blocked_review", str(r1["id"]), "write", "br", replace=True, project=pid, file_id=r1.get("file_id") or 0)
+    time.sleep(0.01)
+    store.ledger_mark("translate", str(r0["id"]), "write", "mt", replace=True, project=pid, file_id=r0.get("file_id") or 0)
+    store.ledger_mark("manual", str(r2["id"]), "edit", "manual", replace=True, project=pid, file_id=r2.get("file_id") or 0)
+    store.ledger_commit()
+
+    d = web.get("/api/strings", params={"local_only": "true", "stage": "all"}).json()
+    assert d["local_only"] is True
+    assert d["total"] == 2
+    assert [it["id"] for it in d["items"]] == [r0["id"], r1["id"]]
+    assert all("local_uploaded_at" in it for it in d["items"])
+
+    # 按文件筛选
+    if r0.get("file_id"):
+        df = web.get("/api/strings", params={"local_only": "true", "file": r0["file_id"]}).json()
+        assert r0["id"] in {it["id"] for it in df["items"]}
+        assert r2["id"] not in {it["id"] for it in df["items"]}
+
+    # 按关键词筛选
+    kw = (r0["original"] or "").split()[0]
+    if kw:
+        dq = web.get("/api/strings", params={"local_only": "true", "q": kw}).json()
+        assert r0["id"] in {it["id"] for it in dq["items"]}
+        assert r2["id"] not in {it["id"] for it in dq["items"]}
+
+    # 批量清空（打回未翻译）
+    br = web.post("/api/strings/batch", json={"ids": [r0["id"]], "action": "clear"}).json()
+    assert br["ok"] is True

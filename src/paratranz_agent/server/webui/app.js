@@ -31,6 +31,7 @@ const state = {
      `loadedKey` 记录"当前这批数据是哪个查询条件拉回来的"——用它判断要不要发请求，
      而不是拿 `items.length===0` 当"没加载过"：后者在"查无结果"时会无限重拉（自激）。 */
   str: { file: '', stage: '0', page: 1, size: 50, q: '', serverQ: '',
+         localOnly: false, localHours: '', localTotal: 0,
          scanned: 0, truncated: false, searchMode: '',
          items: [], total: 0, pages: 0,
          sel: null, detail: null, loading: false, loadedKey: '',
@@ -68,8 +69,9 @@ function L(obj, key) {
 }
 
 /* ------------------------------------------------------------------ API */
-async function api(method, path, body) {
+async function api(method, path, body, opts) {
   const opt = { method, headers: {} };
+  if (opts && opts.signal) opt.signal = opts.signal;
   if (body !== undefined) {
     opt.headers['Content-Type'] = 'application/json';
     opt.body = JSON.stringify(body);
@@ -392,6 +394,17 @@ function switchView(v) {
   clearTimeout(state._extTimer);
   // 回写页的轮询/倒计时要跟着切页一起停（页面被换掉后没人再写这块 DOM）
   if (state._wbStop) { state._wbStop(); state._wbStop = null; }
+  // 离开词条/文件页时中止未完成的长列表请求，避免占满浏览器 6 个 HTTP/1.1 连接导致其他页面（如待复核）排队卡死
+  if (v !== 'strings' && state._strAbort) {
+    try { state._strAbort.abort(); } catch { /* 静默 */ }
+    state._strAbort = null;
+    if (state.str) state.str.loading = false;
+  }
+  if (v !== 'files' && state._fileAbort) {
+    try { state._fileAbort.abort(); } catch { /* 静默 */ }
+    state._fileAbort = null;
+    if (state.fileView) state.fileView.loading = false;
+  }
   // 换页就丢掉批量选择：否则在文件页勾的条目会跟着到词条页，
   // 而那一页根本看不到它们 —— 一次批量操作就打到"看不见的地方"。
   if (state.view !== v && state.batch && state.batch.size) state.batch.clear();
@@ -1135,26 +1148,36 @@ async function saveInline(id, value) {
 async function loadFileStrings() {
   const fv = state.fileView;
   if (!fv.fid) return;
+  if (state._fileAbort) {
+    try { state._fileAbort.abort(); } catch { /* 静默 */ }
+  }
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  state._fileAbort = ac;
   const key = fileQueryKey();
   fv.loading = true;
+  let aborted = false;
   try {
     const params = new URLSearchParams({
       page: String(fv.page), page_size: String(fv.size), file: String(fv.fid),
     });
     if (fv.stage !== '') params.set('stage', fv.stage);
-    const d = await api('GET', '/api/strings?' + params.toString());
+    const d = await api('GET', '/api/strings?' + params.toString(), undefined, ac ? { signal: ac.signal } : undefined);
     fv.items = d.items || [];
     fv.total = d.total || 0;
     fv.pages = d.pages || 0;
     fv.page = d.page || fv.page;
   } catch (e) {
+    if (e && e.name === 'AbortError') { aborted = true; return; }
     fv.items = [];
     fv.total = 0;
     fv.pages = 0;
     toast(e.message, true);
   } finally {
-    fv.loading = false;
-    fv.loadedKey = key;
+    if (state._fileAbort === ac) state._fileAbort = null;
+    if (!aborted) {
+      fv.loading = false;
+      fv.loadedKey = key;
+    }
   }
   if (state.view === 'files') render();
 }
@@ -1397,11 +1420,17 @@ async function renderStrings(main) {
   const shown = localQ
     ? s.items.filter((r) => (r.original + '\u0000' + r.translation).toLowerCase().includes(localQ))
     : s.items;
-  const searchNote = s.serverQ
-    ? (s.searchMode === 'file'
-        ? `整文件检索「${s.serverQ}」：扫描 ${s.scanned} 条，命中 ${s.total} 条`
-        : `跨页扫描「${s.serverQ}」：已扫 ${s.scanned} 条${s.truncated ? '（已达扫描上限，选定文件可整文件检索）' : ''}，命中 ${s.total} 条`)
-    : '';
+  const searchNote = s.localOnly
+    ? (s.searchMode === 'local_scan'
+        ? `仅本机翻译 · 已扫 ${s.scanned} 条${s.truncated ? '（已达扫描上限，选定文件可精确筛选）' : ''}，命中 ${s.total} 条`
+        : s.serverQ
+          ? `仅本机翻译 · 检索「${s.serverQ}」命中 ${s.total} 条`
+          : `仅本机翻译上传（共 ${s.localTotal || s.total} 条，按最近上传倒序）`)
+    : s.serverQ
+      ? (s.searchMode === 'file'
+          ? `整文件检索「${s.serverQ}」：扫描 ${s.scanned} 条，命中 ${s.total} 条`
+          : `跨页扫描「${s.serverQ}」：已扫 ${s.scanned} 条${s.truncated ? '（已达扫描上限，选定文件可整文件检索）' : ''}，命中 ${s.total} 条`)
+      : '';
 
   main.innerHTML = `
     ${pageHead('词条',
@@ -1430,6 +1459,13 @@ async function renderStrings(main) {
           ${[25, 50, 100, 200].map((n) => `<option value="${n}"${
             s.size === n ? ' selected' : ''}>${n} 条/页</option>`).join('')}
         </select>
+        <label class="row" style="gap:5px;cursor:pointer;font-size:12px;user-select:none" title="仅显示通过本机翻译/拦截复核上传到平台的词条（基于本地账本）">
+          <input type="checkbox" id="stLocalOnly"${s.localOnly ? ' checked' : ''}> <span>仅本机翻译</span>
+        </label>
+        ${s.localOnly ? `<select class="field" id="stLocalHours" style="width:104px">
+          ${[['', '全部时间'], ['24', '近 24 小时'], ['72', '近 72 小时'], ['168', '近 7 天'], ['720', '近 30 天']].map(([v, label]) => `<option value="${v}"${
+            String(s.localHours || '') === v ? ' selected' : ''}>${label}</option>`).join('')}
+        </select>` : ''}
         <input class="field" id="stQ" placeholder="过滤本页，回车跨页扫描" style="width:200px"
           value="${esc(s.q)}">
         <button class="btn sm" id="stSearchBtn" title="后端扫描原文/译文/Key/上下文（选定文件时整文件检索，全项目最多扫 5000 条）">跨页搜索</button>
@@ -1456,7 +1492,7 @@ async function renderStrings(main) {
           <td style="font-size:12px">${r.translation
             ? `<span class="st-trans" data-no-i18n>${esc(clip(r.translation, 200))}</span>`
             : '<span class="dim st-trans">（空）</span>'}</td>
-          <td style="white-space:nowrap"><span class="st-stage">${stageTag(r.stage)}</span></td>
+          <td style="white-space:nowrap"><span class="st-stage">${stageTag(r.stage)}</span>${r.local_uploaded_at ? ` <span class="tag" title="本机翻译上传于 ${esc(fmtTime(r.local_uploaded_at))}">本机</span>` : ''}</td>
           <td class="mono dim" style="font-size:11px" data-no-i18n>${esc(strFileTail(r.file_name))}</td>
         </tr>`).join('')}</tbody>
       </table>`
@@ -1472,6 +1508,7 @@ async function renderStrings(main) {
     exitJob.onclick = () => {
       Object.assign(state.str, {
         jobId: '', items: [], loadedKey: '', page: 1, q: '', serverQ: '',
+        localOnly: false, localHours: '', localTotal: 0,
         scanned: 0, truncated: false, searchMode: '', stage: '',
       });
       closeDetail();
@@ -1493,6 +1530,19 @@ async function renderStrings(main) {
   $('#stStage').onchange = (e) => reload({ stage: e.target.value, page: 1 });
   $('#stFile').onchange = (e) => reload({ file: e.target.value, page: 1 });
   $('#stSize').onchange = (e) => reload({ size: Number(e.target.value) || 50, page: 1 });
+  const localOnlyBox = $('#stLocalOnly');
+  if (localOnlyBox) {
+    localOnlyBox.onchange = () => {
+      const on = !!localOnlyBox.checked;
+      // 默认阶段是「未翻译(0)」，勾选「仅本机翻译」时自动切到「全部阶段」以免误显示 0 条
+      const nextStage = on && s.stage === '0' ? '' : s.stage;
+      reload({ localOnly: on, localHours: on ? s.localHours : '', stage: nextStage, page: 1 });
+    };
+  }
+  const localHoursSel = $('#stLocalHours');
+  if (localHoursSel) {
+    localHoursSel.onchange = (e) => reload({ localHours: e.target.value, page: 1 });
+  }
   // 过滤只动 DOM，不重绘整页：重绘会重建输入框 → 打一个字就失焦，根本没法连续输入
   const qBox = $('#stQ');
   if (qBox) {
@@ -1798,40 +1848,58 @@ function bindDetail(main) {
 /* 当前查询条件的指纹：用于判断"手上这批数据是不是这个条件下的" */
 function strQueryKey() {
   const s = state.str;
-  return `${s.page}|${s.size}|${s.stage}|${s.file}|${s.serverQ || ''}`;
+  return `${s.page}|${s.size}|${s.stage}|${s.file}|${s.serverQ || ''}|${s.localOnly ? '1' : '0'}|${s.localHours || ''}`;
 }
 
 async function loadStrings() {
   const s = state.str;
+  if (state._strAbort) {
+    try { state._strAbort.abort(); } catch { /* 静默 */ }
+  }
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  state._strAbort = ac;
   const key = strQueryKey();
   s.loading = true;
+  const infoEl = state.view === 'strings' ? $('#stFilterInfo') : null;
+  if (infoEl) infoEl.textContent = t('读取中…');
+  let aborted = false;
   try {
     const params = new URLSearchParams({ page: String(s.page), page_size: String(s.size) });
     if (s.stage !== '') params.set('stage', s.stage);
     if (s.file) params.set('file', String(s.file));
     if (s.serverQ) params.set('q', s.serverQ);
-    const d = await api('GET', '/api/strings?' + params.toString());
+    if (s.localOnly) {
+      params.set('local_only', 'true');
+      if (s.localHours) params.set('local_hours', String(s.localHours));
+    }
+    const d = await api('GET', '/api/strings?' + params.toString(), undefined, ac ? { signal: ac.signal } : undefined);
     s.items = d.items || [];
     s.total = d.total || 0;
     s.pages = d.pages || 0;
     s.page = d.page || s.page;
+    s.localTotal = Number(d.local_total || 0);
     s.scanned = Number(d.scanned || 0);
     s.truncated = !!d.truncated;
     s.searchMode = d.search_mode || '';
   } catch (e) {
+    if (e && e.name === 'AbortError') { aborted = true; return; }
     // 失败也要记 loadedKey：否则 renderStrings 会认为"没加载过"而立刻再拉一次，
     // 401/断网时就是无限请求 + 无限弹窗
     s.items = [];
     s.total = 0;
     s.pages = 0;
+    s.localTotal = 0;
     s.scanned = 0;
     s.truncated = false;
     s.searchMode = '';
     s.err = e.message;
     toast(e.message, true);
   } finally {
-    s.loading = false;
-    s.loadedKey = key;
+    if (state._strAbort === ac) state._strAbort = null;
+    if (!aborted) {
+      s.loading = false;
+      s.loadedKey = key;
+    }
   }
   if (state.view === 'strings') render();
 }
@@ -2237,6 +2305,7 @@ async function saveSettings() {
 function resetStringsState() {
   Object.assign(state.str, {
     page: 1, items: [], total: 0, pages: 0, sel: null, detail: null,
+    localOnly: false, localHours: '', localTotal: 0,
     loading: false, loadedKey: '', q: '', serverQ: '', scanned: 0, truncated: false, searchMode: '',
   });
   Object.assign(state.fileView, {
