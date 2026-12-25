@@ -2,6 +2,31 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.5.5
+
+> 2026-12-25。相对 v0.5.4：打通术语备注 `note` 语境透传、拦截复核术语注入与 QA 术语豁免（避免变量型/英文译法被误判漏翻，同时严格按 `note` 语境控制适用范围）；在「词条」工作台新增「仅本机翻译」筛选与时间范围过滤（直接复用批量打回/清空/重译操作）；修复词条页慢请求占满浏览器连接池导致「待复核」等页面连带卡死的问题。
+
+**优化：术语 `note` 语境透传与 QA 术语豁免**
+
+- **透传术语备注（`store.py`）**：`glossary_for()` 新增 `max_note_chars`（默认 `160`），将非空 `note` 压缩空白并截断后一并传给翻译、校对与拦截复核模型，防止模型因看不到语境限制（如“表示马毛时用的变量”）而在普通句子中强行套用。
+- **拦截复核接入术语表（`pipelines/blocked_review.py`）**：`run()` 开头读取一次 `terms`，`_build_messages()` 按批注入命中 `glossary`（含 `note`），并在 `BLOCKED_REVIEW_SYSTEM` 中明确：符合 `note` 语境的英文/变量名译法（如 `hair_cn`、`_toolcn`）不是漏译或英文残留，不得误判删改；若在普通语境下误套用则应 `fix` 或 `manual`。
+- **提示词规则对齐（`translate.py` / `review.py`）**：明确术语表译法优先于“禁英文残留”规则，但附带 `note` 语境说明时仅在符合语境时采用（不符合按正常自然语言翻译，校对侧对不符合语境的强行套用同样判 `fail`）。
+- **QA 变量改名与 ASCII 占比豁免（`qa.py` / `routes/blocked.py`）**：
+  - `check_placeholders()` 与 `check_blocked_review_safety()` 新增 `terms` 参数，通过 `_apply_term_placeholder_renames()` 按重数抵消术语表显式登记的占位符→占位符改名（如 `$_fluid -> _fluidcn`、`_tool -> _toolcn`、`$selectedtfpart -> $selectedtfpartCN`）；普通单词映射成控制标签与单向增删仍严格拦截。
+  - `check_untranslated()` 计算 `ascii_ratio` 时剔除已命中术语表指定的 ASCII/变量译法，避免短句误报 `too_much_ascii`。
+  - `translate.py`、`run_qa()` 与 `routes/blocked.py` 全部透传 `terms`，保持口径一致。
+
+**新增：「词条」页「仅本机翻译」筛选**
+
+- **本地账本反查（`store.py`）**：新增 `ledger_uploaded_strings()`，按最近上传时间倒序返回通过本机翻译与拦截复核（`translate` / `blocked_review` + `write`）上传到平台的去重词条（不含人工单条编辑），支持按时间窗 `hours` 过滤。
+- **三级拉取接口（`routes/strings.py`）**：`GET /api/strings` 新增 `local_only` 与 `local_hours` 参数，并返回 `local_uploaded_at` 与 `local_total`。无筛选时直接按账本分页拉取当前页；指定单文件时整文件拉取后求交；其余情况小规模走 `_rows_for_ids()` 精确过滤，大规模走 `iter_strings()` 扫描求交。
+- **工作台交互（`app.js` / `i18n.js` / `i18n.en.js`）**：筛选栏新增 **「仅本机翻译」** 复选框（勾选后若当前为「未翻译(0)」自动切至「全部阶段」）与时间范围下拉框（全部时间 / 近 24 小时 / 近 72 小时 / 近 7 天 / 近 30 天），命中行标注 **`本机`** 标签，直接复用现有批量操作栏（标为有疑问、清空译文、重译选中等）。
+
+**修复：词条页慢请求阻塞导致「待复核」卡死**
+
+- **前端请求中止（`app.js`）**：`api()` 支持 `AbortSignal`；`loadStrings()` 与 `loadFileStrings()` 接入 `AbortController`，发起新查询前或切页离开「词条」/「文件」页时自动中止未完成请求并复位状态，避免占满浏览器同源 6 个 HTTP/1.1 连接导致其他页面排队卡死；查询发起时立即显示 `读取中…`。
+- **后端扫描时间预算（`routes/strings.py`）**：为 `list_strings()` 的 `local_only` 与普通关键词跨页扫描分支增加 12 秒软时间预算，超时即置 `truncated=True` 提前返回已命中结果。
+
 ## v0.5.4
 
 > 2026-12-25。相对 v0.5.3：从根源修复 SugarCube/Twee 短中文 `<<link [[显示文本|目标]]>>` 链接宏在占位符校验中的长度误吞问题并对齐全链路口径；全面升级「待复核」工作台的拦截分类筛选（含 `review_note` 检索、「Agent 判定自然省略」一键筛选/勾选与不可省略标签排除）、跨页批量强制放行，以及自由选择 Agent 送复核数量（取消 2000 条硬上限并透传筛选条件）。
