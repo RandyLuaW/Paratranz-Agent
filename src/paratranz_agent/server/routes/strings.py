@@ -165,7 +165,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 slice_ids = [r["id"] for r in slice_rows]
                 slice_fids = {r["id"]: r["file_id"] for r in slice_rows if r["file_id"] > 0}
                 try:
-                    fetched = _rows_for_ids(ctx, slice_ids, file_ids=slice_fids)
+                    fetched = _rows_for_ids(ctx, slice_ids, file_ids=slice_fids, strict=True)
                 except ParaTranzError as exc:
                     raise HTTPException(exc.status or 502, str(exc)) from exc
                 for row in fetched:
@@ -182,6 +182,7 @@ def register(app: FastAPI, d: Deps) -> None:
                     "local_total": total,
                     "q": "",
                     "scanned": len(slice_ids),
+                    "missing": len(slice_ids) - len(fetched),
                     "truncated": False,
                     "search_mode": "local_page",
                 }
@@ -191,6 +192,7 @@ def register(app: FastAPI, d: Deps) -> None:
             scanned = 0
             truncated = False
             search_mode = "local_file" if file else "local_scan"
+            missing = 0
             try:
                 if file:
                     all_rows = client.get_file_strings(int(file))
@@ -218,8 +220,9 @@ def register(app: FastAPI, d: Deps) -> None:
                 elif len(ledger_rows) <= 500:
                     search_mode = "local_exact"
                     all_ids = [r["id"] for r in ledger_rows]
-                    fetched = _rows_for_ids(ctx, all_ids, file_ids=local_fids)
+                    fetched = _rows_for_ids(ctx, all_ids, file_ids=local_fids, strict=True)
                     scanned = len(fetched)
+                    missing = len(all_ids) - scanned
                     for row in fetched:
                         if st is not None and int(row["stage"]) != st:
                             continue
@@ -260,6 +263,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 "pages": pages,
                 "local_only": True,
                 "local_total": len(ledger_rows),
+                "missing": missing,
                 "q": q.strip(),
                 "scanned": scanned,
                 "truncated": truncated,

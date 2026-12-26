@@ -800,6 +800,8 @@ Object.assign(window.I18N.en, {
   "当前没有可复核的待处理词条": "No pending items to review",
   "Agent 复核选中": "Agent review selected",
   "仅本机翻译": "Local uploads only",
+  "词条读取失败，请刷新重试": "Could not load strings. Refresh to try again.",
+  "已读取的词条中没有匹配项": "No matches among the strings retrieved.",
   "全部时间": "All time",
   "近 24 小时": "Last 24h",
   "近 72 小时": "Last 72h",

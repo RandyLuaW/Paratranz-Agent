@@ -36,6 +36,7 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 5. 数字、单位、编号保持原值。
 6. 语气贴合游戏语境：对话自然口语，系统提示简洁，道具/技能名名词化。
 7. 译文不要出现英文原词（专有名词、UI 缩写，以及术语表显式指定的英文/变量名译法如 `hair_cn`、`cn_name_cap`、`_toolcn` 除外；后者在符合术语语境时必须原样保留，不得擅自改译成中文）。
+8. 若某条输入带有 `tm_reference`，它是该条原文的高相似度旧译文。优先复用其中合适的术语和句式，再按当前原文调整；不得照抄与当前原文不符的内容，并遵守术语表及占位符规则。
 
 输出格式：严格 JSON，形如 {"items":[{"id":<原样回传>,"translation":"<译文>"}]}，顺序与输入一致，不得遗漏条目。"""
 
@@ -433,6 +434,7 @@ class TranslatePipeline:
         max_chars = max(0, int(getattr(self.cfg.translate, "tm_max_chars", DEFAULT_TM_MAX_CHARS)))
         primary: list[tuple[float, float, object]] = []
         secondary: list[tuple[float, float, object]] = []
+        best_by_item: dict[int, object] = {}
         for s in batch:
             hits = self.store.tm_search(
                 s.original,
@@ -441,6 +443,9 @@ class TranslatePipeline:
                 # 只在「本项目 + 通用池」里找：跨项目的机翻串味会直接写进平台
                 project=self.client.project_id,
             )
+            high_matches = [hit for hit in hits if hit.score >= 0.90]
+            if high_matches:
+                best_by_item[s.id] = high_matches[0]
             for idx, hit in enumerate(hits):
                 qual = float(getattr(hit, "quality", 0.5) or 0.0)
                 rank = float(hit.score) * (0.85 + 0.30 * max(0.0, min(1.0, qual)))
@@ -453,6 +458,7 @@ class TranslatePipeline:
 
         refs: list[dict] = []
         seen: set[str] = set()
+        selected_by_source: dict[str, dict] = {}
         used_chars = 0
         for _, qual, hit in (*primary, *secondary):
             if len(refs) >= MAX_PROMPT_REFS:
@@ -472,6 +478,7 @@ class TranslatePipeline:
             if qual >= TM_VERIFIED_QUALITY:
                 entry["verified"] = True
             refs.append(entry)
+            selected_by_source[hit.source] = entry
 
         payload = {
             "style": self.cfg.project.style,
@@ -483,6 +490,11 @@ class TranslatePipeline:
                 {
                     "id": s.id,
                     "original": s.original,
+                    **(
+                        {"tm_reference": selected_by_source[best_by_item[s.id].source]}
+                        if s.id in best_by_item and best_by_item[s.id].source in selected_by_source
+                        else {}
+                    ),
                     **({"context": s.context} if s.context else {}),
                 }
                 for s in batch

@@ -584,6 +584,24 @@ async function main() {
   await kb.ctx.renderData(kb.main);
   RES.epoch_data = { html: kb.main.innerHTML };
 
+  // 同一筛选连续刷新，区分平台错误、部分缺失和真实空结果。
+  const sb = sandbox(async () => resp(true, 200, {}));
+  sb.ctx.URLSearchParams = URLSearchParams;
+  await boot(sb, S_DEFAULT, []);
+  vm.runInContext('state.str.localOnly = true; state.str.stage = "";', sb.ctx);
+  const results = [
+    resp(false, 429, {error: '429 <retry>'}),
+    resp(true, 200, {items: [], missing: 1, total: 1, local_total: 1}),
+    resp(true, 200, {items: [], total: 0, local_total: 0}),
+  ];
+  sb.ctx.fetch = async () => results.shift();
+  RES.local_reads = [];
+  for (let i = 0; i < 3; i++) {
+    await sb.ctx.loadStrings();
+    await sb.ctx.renderStrings(sb.main);
+    RES.local_reads.push(sb.main.innerHTML);
+  }
+
   // ---- 场景 T：主题三态（<html data-theme> + data-theme-pref + localStorage）
   const tb = sandbox(async () => resp(true, 200, {}));
   await boot(tb, S_DEFAULT, []);
@@ -1646,6 +1664,14 @@ def main() -> int:
               f"{bad_mode.status_code} {bad_mode.text[:60]}")
 
         print("\n== 词条工作台 ==")
+        failed, partial, empty = (wb or {}).get("local_reads") or ("", "", "")
+        check("本机筛选读取失败显示转义后的错误，不提示空结果",
+              pick("429 &lt;retry&gt;" in failed and "这个条件下没有词条" not in failed,
+                   "esc(readError)" in app_js))
+        check("刷新后区分缺失词条和真实空结果",
+              pick("平台未返回 1 条" in partial and "429" not in partial
+                   and "这个条件下没有词条" in empty and "平台未返回" not in empty,
+                   "平台未返回" in app_js and "d.missing" in app_js))
         # 这组端点是「模型改远端数据、人会改错」的补救通道：能看、能改、能查记录。
         # 真 HTTP 打一遍，确认中间件没把它挡住、形状也没漂。
         sl = c.get("/api/strings", params={"page": 1, "page_size": 5})

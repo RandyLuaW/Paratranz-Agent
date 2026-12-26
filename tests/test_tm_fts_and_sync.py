@@ -262,6 +262,44 @@ def test_translate_build_messages_respects_tm_max_chars_and_verified_flag(tmp_pa
         st.close()
 
 
+def test_translate_binds_only_90_percent_tm_matches_to_each_item(tmp_path):
+    """模糊译文仅在相似度达到 90% 时绑定到对应词条。"""
+    fake = FakeParaTranz()
+    client = fake.client()
+    st = Store(tmp_path / "agent.db")
+    try:
+        st.tm_add(
+            "Open the silver sanctuary gate later!",
+            "稍后打开银色圣殿大门。",
+            project=client.project_id,
+            origin="platform_reviewed",
+            quality=0.98,
+        )
+        st.tm_add(
+            "Equip the frostbite blade in battle.",
+            "在战斗中装备霜噬之刃。",
+            project=client.project_id,
+            origin="platform_reviewed",
+            quality=0.98,
+        )
+        cfg = AgentConfig.model_validate(
+            {"translate": {"tm_top_k": 5, "tm_min_score": 0.40}}
+        ).resolve()
+        pipe = TranslatePipeline(client, cfg, st, _EchoLLM())
+        batch = [
+            StringItem(id=101, key="near", original="Open the silver sanctuary gate now!"),
+            StringItem(id=102, key="below", original="Equip the frostbite blade in combat."),
+        ]
+        payload = json.loads(pipe._build_messages(batch, terms={})[-1]["content"])
+        items = {item["id"]: item for item in payload["items"]}
+
+        assert items[101]["tm_reference"]["target"] == "稍后打开银色圣殿大门。"
+        assert items[101]["tm_reference"]["score"] >= 0.90
+        assert "tm_reference" not in items[102]
+    finally:
+        st.close()
+
+
 def test_sync_tm_from_platform_tiers_placeholder_filter_and_dry_run(tmp_path):
     """验证平台高质 TM 同步：阶段分层赋权、占位符损坏拦截、目录过滤与 dry_run。"""
     fake = FakeParaTranz()

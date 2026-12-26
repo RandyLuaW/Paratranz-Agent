@@ -136,6 +136,8 @@ const LANG_RULES = [
   [/^目录汇总待翻译（(\d+)）与总览（(\d+)）存在差异，请点刷新$/,
     'Directory pending sum ($1) differs from overview ($2) — click Refresh'],
   // 词条页：仅本机翻译上传筛选提示
+  [/^平台未返回 (\d+) 条账本记录对应的词条，结果可能不完整$/,
+    'The platform did not return strings for $1 ledger entries. Results may be incomplete.'],
   [/^仅本机翻译上传（共 (\d+) 条，按最近上传倒序）$/,
     'Local uploads only ($1 total, newest first)'],
   [/^仅本机翻译 · 检索「(.+)」命中 (\d+) 条$/,

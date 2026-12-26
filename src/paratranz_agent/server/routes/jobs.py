@@ -28,6 +28,7 @@ def _rows_for_ids(
     *,
     file_ids: dict[int, int] | None = None,
     workers: int = 8,
+    strict: bool = False,
 ) -> list[dict]:
     """把这批 id 拉成词条行：优先按涉及文件整文件批量拉取，零散遗漏才回退逐条 GET。
 
@@ -102,15 +103,19 @@ def _rows_for_ids(
                         found[s.id] = row
                         rem.discard(s.id)
 
-    # 3) 剩余零散条回退并发逐条 GET（删除/失败的单条跳过，不让整页 500）
+    # 3) 逐条 GET 是最后一次取数。历史下钻允许部分结果，精确筛选只允许跳过 404。
     still_missing = [sid for sid in ids if sid not in found]
     if still_missing:
         def fetch(sid: int):
             try:
                 return sid, _case(client.get_string(sid))
-            except ParaTranzError:
+            except ParaTranzError as exc:
+                if strict and exc.status != 404:
+                    raise
                 return sid, None
             except Exception:  # noqa: BLE001 - 单条失败不该拖垮整个下钻
+                if strict:
+                    raise
                 return sid, None
 
         with ThreadPoolExecutor(max_workers=min(workers, len(still_missing))) as pool:

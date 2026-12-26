@@ -92,7 +92,7 @@ def main() -> int:
         .replace("state_dir: ../.ptz-state", "state_dir: ."),
         encoding="utf-8",
     )
-    CFG = smoke_cfg.relative_to(ROOT).as_posix()
+    CFG = str(smoke_cfg)
 
     def base(sub: str, *opts: str) -> list[str]:
         """typer 的子命令选项必须写在子命令之后。"""
@@ -101,8 +101,9 @@ def main() -> int:
     print("\n== 基础命令 ==")
     run("version", ["version"], expect=["paratranz-agent"])
     run("--help", ["--help"], expect=["plan", "translate", "review", "glossary", "styleguide", "watch"])
-    run("init", ["init", "--path", ".ptz-smoke/gen.yaml"], expect=["已写入"])
-    run("init 重复不覆盖", ["init", "--path", ".ptz-smoke/gen.yaml"], expect=["已存在"], code=1)
+    init_args = ["init", "--path", str(SMOKE_STATE / "gen.yaml")]
+    run("init", init_args, expect=["已写入"])
+    run("init 重复不覆盖", init_args, expect=["已存在"], code=1)
 
     print("\n== doctor / status ==")
     # 这四条**必须**走 base()（带 --config）：doctor / status 会建状态目录，
@@ -135,12 +136,12 @@ def main() -> int:
 
     print("\n== glossary ==")
     run("glossary 预览", base("glossary"), expect=["术语候选", "dry-run"])
-    run("glossary --out", base("glossary", "--out", ".ptz-smoke/terms.md"), expect=["已写入"])
+    run("glossary --out", base("glossary", "--out", str(SMOKE_STATE / "terms.md")), expect=["已写入"])
     run("glossary --yes", base("glossary", "--yes"), expect=["提交"])
 
     print("\n== styleguide ==")
     run("styleguide 预览", base("styleguide"), expect=["汉化规范", "dry-run"])
-    run("styleguide --out", base("styleguide", "--no-llm", "--out", ".ptz-smoke/style.md"),
+    run("styleguide --out", base("styleguide", "--no-llm", "--out", str(SMOKE_STATE / "style.md")),
         expect=["已写入"])
     run("styleguide --yes", base("styleguide", "--yes"), expect=["公告"])
     run("styleguide 幂等（更新非新建）", base("styleguide", "--yes"), expect=["公告 update"])

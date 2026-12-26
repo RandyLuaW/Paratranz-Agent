@@ -31,7 +31,7 @@ const state = {
      `loadedKey` 记录"当前这批数据是哪个查询条件拉回来的"——用它判断要不要发请求，
      而不是拿 `items.length===0` 当"没加载过"：后者在"查无结果"时会无限重拉（自激）。 */
   str: { file: '', stage: '0', page: 1, size: 50, q: '', serverQ: '',
-         localOnly: false, localHours: '', localTotal: 0,
+         localOnly: false, localHours: '', localTotal: 0, missing: 0, err: '',
          scanned: 0, truncated: false, searchMode: '',
          items: [], total: 0, pages: 0,
          sel: null, detail: null, loading: false, loadedKey: '',
@@ -1420,7 +1420,9 @@ async function renderStrings(main) {
   const shown = localQ
     ? s.items.filter((r) => (r.original + '\u0000' + r.translation).toLowerCase().includes(localQ))
     : s.items;
-  const searchNote = s.localOnly
+  const readError = !s.jobId && !s.loading && s.err;
+  const missing = !s.jobId && !s.loading && s.localOnly && s.missing;
+  const searchNote = readError ? '' : s.localOnly
     ? (s.searchMode === 'local_scan'
         ? `仅本机翻译 · 已扫 ${s.scanned} 条${s.truncated ? '（已达扫描上限，选定文件可精确筛选）' : ''}，命中 ${s.total} 条`
         : s.serverQ
@@ -1434,7 +1436,7 @@ async function renderStrings(main) {
 
   main.innerHTML = `
     ${pageHead('词条',
-      `${s.total} 条 · 第 ${s.page} / ${s.pages || 1} 页 · 点任意行查看原文、上下文与处理记录`,
+      readError ? '词条读取失败，请刷新重试' : `${s.total} 条 · 第 ${s.page} / ${s.pages || 1} 页 · 点任意行查看原文、上下文与处理记录`,
       '<button class="btn" id="stRefresh">刷新</button>')}
     <div id="liveHost">${livePanel()}</div>
     ${s.jobId ? `<div class="card" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1471,6 +1473,7 @@ async function renderStrings(main) {
         <button class="btn sm" id="stSearchBtn" title="后端扫描原文/译文/Key/上下文（选定文件时整文件检索，全项目最多扫 5000 条）">跨页搜索</button>
         ${s.serverQ ? '<button class="btn sm" id="stClearSearch">清除</button>' : ''}
         <span class="dim" id="stFilterInfo" style="font-size:11.5px">${esc(searchNote)}</span>
+        ${missing ? `<span class="tag w" role="status">平台未返回 ${missing} 条账本记录对应的词条，结果可能不完整</span>` : ''}
         <div class="spacer"></div>
         <button class="btn" id="stPrev"${s.page <= 1 ? ' disabled' : ''}>上一页</button>
         <button class="btn" id="stNext"${s.page >= (s.pages || 1) ? ' disabled' : ''}>下一页</button>
@@ -1498,6 +1501,8 @@ async function renderStrings(main) {
       </table>`
       : `<div class="empty">${
           s.loading ? '读取中…'
+          : readError ? esc(readError)
+          : missing ? '已读取的词条中没有匹配项'
           : (s.serverQ ? '扫描范围内没有匹配的词条（可换关键词或指定具体文件后重搜）'
              : (localQ ? '本页没有匹配条目，点「跨页搜索」或按回车扫描更多页'
                   : '这个条件下没有词条。换阶段或文件再看'))}</div>`}
@@ -1508,7 +1513,7 @@ async function renderStrings(main) {
     exitJob.onclick = () => {
       Object.assign(state.str, {
         jobId: '', items: [], loadedKey: '', page: 1, q: '', serverQ: '',
-        localOnly: false, localHours: '', localTotal: 0,
+        localOnly: false, localHours: '', localTotal: 0, missing: 0, err: '',
         scanned: 0, truncated: false, searchMode: '', stage: '',
       });
       closeDetail();
@@ -1878,6 +1883,8 @@ async function loadStrings() {
     s.pages = d.pages || 0;
     s.page = d.page || s.page;
     s.localTotal = Number(d.local_total || 0);
+    s.missing = Number(d.missing || 0);
+    s.err = '';
     s.scanned = Number(d.scanned || 0);
     s.truncated = !!d.truncated;
     s.searchMode = d.search_mode || '';
@@ -1889,6 +1896,7 @@ async function loadStrings() {
     s.total = 0;
     s.pages = 0;
     s.localTotal = 0;
+    s.missing = 0;
     s.scanned = 0;
     s.truncated = false;
     s.searchMode = '';
@@ -2305,7 +2313,7 @@ async function saveSettings() {
 function resetStringsState() {
   Object.assign(state.str, {
     page: 1, items: [], total: 0, pages: 0, sel: null, detail: null,
-    localOnly: false, localHours: '', localTotal: 0,
+    localOnly: false, localHours: '', localTotal: 0, missing: 0, err: '',
     loading: false, loadedKey: '', q: '', serverQ: '', scanned: 0, truncated: false, searchMode: '',
   });
   Object.assign(state.fileView, {

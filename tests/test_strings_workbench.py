@@ -702,3 +702,48 @@ def test_strings_local_only_filter_and_batch_clear(web):
     # 批量清空（打回未翻译）
     br = web.post("/api/strings/batch", json={"ids": [r0["id"]], "action": "clear"}).json()
     assert br["ok"] is True
+
+
+@pytest.mark.parametrize("filters", [{}, {"q": "example"}], ids=["page", "exact"])
+@pytest.mark.parametrize("status, expected", [(403, 403), (429, 429), (503, 503), (0, 502)])
+def test_local_only_propagates_read_failure(web, monkeypatch, filters, status, expected):
+    from paratranz_agent.client import ParaTranzError
+
+    ctx = web.app.state.ctx
+    ctx.store.ledger_mark("translate", "123", "write", "mt", project=ctx.settings.project_id)
+    ctx.store.ledger_commit()
+
+    def fail(sid):
+        raise ParaTranzError(status, "upstream failed", f"/strings/{sid}")
+
+    monkeypatch.setattr(ctx.client, "get_string", fail)
+    res = web.get("/api/strings", params={"local_only": True, **filters})
+    assert res.status_code == expected
+    assert "upstream failed" in res.text
+
+
+@pytest.mark.parametrize("filtered", [False, True], ids=["page", "exact"])
+def test_local_only_reports_missing_before_filtering(web, monkeypatch, filtered):
+    from paratranz_agent.client import ParaTranzError
+
+    ctx = web.app.state.ctx
+    first, second = web.get("/api/strings", params={"page_size": 2}).json()["items"]
+    for row in (first, second):
+        ctx.store.ledger_mark("translate", str(row["id"]), "write", "mt", project=ctx.settings.project_id)
+    ctx.store.ledger_commit()
+    get_string = ctx.client.get_string
+
+    def partial(sid):
+        if sid == second["id"]:
+            raise ParaTranzError(404, "not found", f"/strings/{sid}")
+        return get_string(sid)
+
+    monkeypatch.setattr(ctx.client, "get_string", partial)
+    params = {"local_only": True}
+    if filtered:
+        params["q"] = "no-such-keyword-5cd5"
+    data = web.get("/api/strings", params=params).json()
+    assert data["missing"] == 1
+    assert data["local_total"] == 2
+    assert data["total"] == (0 if filtered else 2)
+    assert [r["id"] for r in data["items"]] == ([] if filtered else [first["id"]])
