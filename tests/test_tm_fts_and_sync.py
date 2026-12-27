@@ -66,7 +66,7 @@ def test_v7_db_migrates_to_v8_and_rebuilds_fts5(tmp_path):
         CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
         INSERT INTO tm(src_hash, source, target, project, origin, quality, created_at)
         VALUES ('h1', 'The dragon guardian awaits inside the ancient obsidian citadel.',
-                '巨龙守卫在古老的黑曜石堡垒内等待。', 21698, 'platform_reviewed', 0.98, 1.0);
+                '巨龙守卫在古老的黑曜石堡垒内等待。', 900003, 'platform_reviewed', 0.98, 1.0);
         PRAGMA user_version = 7;
         """
     )
@@ -77,7 +77,7 @@ def test_v7_db_migrates_to_v8_and_rebuilds_fts5(tmp_path):
     try:
         ver = st.db.execute("PRAGMA user_version").fetchone()[0]
         assert ver == SCHEMA_VERSION == 8
-        stats = st.tm_stats(project=21698)
+        stats = st.tm_stats(project=900003)
         assert stats["total"] == 1
         assert stats["verified"] == 1
         assert stats["fts_ready"] is True
@@ -85,7 +85,7 @@ def test_v7_db_migrates_to_v8_and_rebuilds_fts5(tmp_path):
         # 句首完全改写（老 substr/LIKE 无法命中），FTS5 应直接召回
         hits = st.tm_search(
             "Actually, a dragon guardian awaits inside the ancient obsidian citadel!",
-            project=21698,
+            project=900003,
             min_score=0.45,
         )
         assert hits
@@ -97,7 +97,7 @@ def test_v7_db_migrates_to_v8_and_rebuilds_fts5(tmp_path):
     # 二次打开应幂等无异常
     st2 = Store(db_path)
     try:
-        assert st2.tm_stats(project=21698)["total"] == 1
+        assert st2.tm_stats(project=900003)["total"] == 1
     finally:
         st2.close()
 

@@ -78,6 +78,8 @@ def test_styleguide_records_sample_read_failure():
     """拉样例失败不该让整份规范生成失败，但返回值里要能看出样例为什么是空的。"""
 
     class Boom:
+        project_id = 1
+
         def get_project(self):
             class P:
                 name = "Demo"
@@ -112,7 +114,8 @@ def test_styleguide_records_sample_read_failure():
         def ledger_commit(self):
             pass
 
-        def term_all(self):
+        def term_all(self, *, project=None):
+            assert project == 1
             return {}
 
     pipe = StyleGuidePipeline(Boom(), AgentConfig.model_validate({"project": {"id": 1}}),

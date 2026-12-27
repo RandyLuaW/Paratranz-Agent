@@ -423,7 +423,7 @@ class ReviewPipeline:
         reset_empty = bool(getattr(cfg, "reset_empty", False))
 
         # 术语表只取一次：QA 与每批 prompt 的 glossary 共用同一份快照
-        terms = self.store.term_all()
+        terms = self.store.term_all(project=self.client.project_id)
         # 待复核队列已放行的译文快照：与 `BlockedReviewPipeline` 口径对齐，
         # 避免把经 Agent/人工确认放行的无害重复代词省略重新打回 stage=2
         approved_blocked = self.store.blocked_approved_translations(project=self.client.project_id)

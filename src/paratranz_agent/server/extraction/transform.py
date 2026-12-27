@@ -190,7 +190,7 @@ def export_paratranz_array(
 ) -> bytes:
     """导出为 ParaTranz 标准 5 字段 JSON 数组（保留 `context` 与 `stage`）。
 
-    已于 2026-12-10 在真实测试项目 15382 上实测确认：通过 `POST /projects/{id}/files`
+    平台实测确认：通过 `POST /projects/{id}/files`
     上传此形态 JSON 时，平台会自动解析建出词条并完整保留 `key`、`original`、`context`。
     """
     rows = [

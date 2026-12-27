@@ -103,7 +103,7 @@ class StyleGuidePipeline:
         return files, kinds
 
     def _term_table(self, limit: int = 40) -> str:
-        terms = self.store.term_all()
+        terms = self.store.term_all(project=self.client.project_id)
         if not terms:
             return "_术语表尚未建立。运行 `ptz glossary build` 后重试。_"
         rows = ["| 原文 | 译法 | 词性 | 备注 |", "| --- | --- | --- | --- |"]

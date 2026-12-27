@@ -1184,7 +1184,7 @@ def tool_extraction_upload(
     支持两种布局（由 `layout` 切换，唯一上传入口）：
     - `single`（默认）：合并成一个 `{key: original}` JSON 文件，兼容旧工作流；
     - `mirror`：按原游戏目录 1:1 镜像拆成 `<rel.parent>/<rel.name>.json`，每文件以
-      ParaTranz 标准 5 字段数组上传（保留 `context`，2026-12-10 项目 15382 实测通过）。
+      ParaTranz 标准 5 字段数组上传（保留 `context`）。
     """
     from pathlib import Path
 
@@ -1868,7 +1868,7 @@ def tool_qa_check(ctx: AppContext, *, job=None, runner=None, original: str = "",
     rep = run_qa(
         original,
         translation,
-        terms=ctx.store.term_all(),
+        terms=ctx.store.term_all(project=ctx.client.project_id),
         block_on=Severity.ERROR,
     )
     return {

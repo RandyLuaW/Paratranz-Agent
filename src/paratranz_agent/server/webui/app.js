@@ -2550,7 +2550,7 @@ async function renderBlocked(main) {
           <span class="mono"><b>#${it.string_id}</b></span>
           ${it.key_name ? `<span class="mono dim" style="font-size:11.5px">${esc(it.key_name)}</span>` : ''}
           ${statusTag(it.status)}
-          <span class="tag ${it.qa_ok ? 'ok' : 'w'} bk-qa-tag">${it.qa_ok ? '已通过占位符校验' : '仍未通过校验'}</span>
+          <span class="tag ${it.qa_ok ? 'ok' : 'w'} bk-qa-tag">${it.qa_ok ? '已通过占位符和译名校验' : '仍未通过校验'}</span>
           ${it.is_link_false_positive ? '<span class="tag" title="仅 link 链接显示文本本地化，目标与其余占位符一致">link 文本本地化误拦</span>' : ''}
           ${it.is_guard_natural_omission ? '<span class="tag bk-nat-tag" title="Agent 复核建议放行（标注自然省略/语法替代、零多余占位符），因安全护栏拦下">Agent 判定自然省略</span>' : ''}
           ${reviewTag(it.review_decision)}
@@ -2726,7 +2726,7 @@ async function renderBlocked(main) {
       const qaTag = card.querySelector('.bk-qa-tag');
       if (qaTag) {
         qaTag.className = `tag ${res.item.qa_ok ? 'ok' : 'w'} bk-qa-tag`;
-        qaTag.textContent = t(res.item.qa_ok ? '已通过占位符校验' : '仍未通过校验');
+        qaTag.textContent = t(res.item.qa_ok ? '已通过占位符和译名校验' : '仍未通过校验');
       }
       const natTag = card.querySelector('.bk-nat-tag');
       if (natTag && !res.item.is_guard_natural_omission) {
@@ -2737,7 +2737,7 @@ async function renderBlocked(main) {
       if (rTxt) {
         rTxt.textContent = (res.item.qa_issues && res.item.qa_issues.length)
           ? res.item.qa_issues.join('；')
-          : t('已通过占位符校验');
+          : t('已通过占位符和译名校验');
       }
     }
     return res && res.item;
@@ -2746,7 +2746,7 @@ async function renderBlocked(main) {
   const approveIds = async (ids, force, opts = {}) => {
     if (!ids.length) return toast('先勾选待复核条目', true);
     if (force && !opts.skipConfirm) {
-      const ok = await askConfirm('确认强制放行并写入平台？占位符差异可能会影响游戏运行。');
+      const ok = await askConfirm('确认强制放行并写入平台？将跳过译名和占位符校验，可能写入错名或影响游戏运行。');
       if (!ok) return;
     }
     const CHUNK = 200;
@@ -2831,7 +2831,7 @@ async function renderBlocked(main) {
       ? `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？（已核验仅涉及 link 链接显示文本本地化，目标与其余占位符一致）`
       : isNatKind
         ? `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？（均为 Agent 复核建议放行、标注自然省略/语法替代且零多余占位符的条目；占位符差异仍可能影响游戏运行，建议先抽查）`
-        : `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？占位符差异可能会影响游戏运行。`) + capNote;
+        : `确认强制放行当前筛选命中的全部 ${allIds.length} 条待复核记录并写入平台？将跳过译名和占位符校验，可能写入错名或影响游戏运行。`) + capNote;
     const ok = await askConfirm(msg);
     if (!ok) return;
     const btn = $('#bkBatchForceFiltered');
@@ -2949,7 +2949,7 @@ async function renderBlocked(main) {
     card.querySelector('.bk-save').onclick = async () => {
       try {
         const item = await saveCardIfDirty(card);
-        if (item) toast(item.qa_ok ? '已保存，占位符校验通过' : '已保存（仍未通过占位符校验）');
+        if (item) toast(item.qa_ok ? '已保存，校验通过' : '已保存（仍未通过校验）');
         else toast('译文未改动');
       } catch (e) { toast(e.message, true); }
     };

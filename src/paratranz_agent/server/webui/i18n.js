@@ -160,8 +160,8 @@ const LANG_RULES = [
     (m) => `Force-approve all ${m[1]} filtered pending records to platform? (Verified: link display text only; targets and other placeholders match.)${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
   [/^确认强制放行当前筛选命中的全部 (\d+) 条待复核记录并写入平台？（均为 Agent 复核建议放行、标注自然省略\/语法替代且零多余占位符的条目；占位符差异仍可能影响游戏运行，建议先抽查）(.*)$/,
     (m) => `Force-approve all ${m[1]} filtered pending records to platform? (All marked by Agent as natural omission/substitution with no extra placeholders; differences may still affect the game, spot-check recommended.)${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
-  [/^确认强制放行当前筛选命中的全部 (\d+) 条待复核记录并写入平台？占位符差异可能会影响游戏运行。(.*)$/,
-    (m) => `Force-approve all ${m[1]} filtered pending records to platform? Placeholder differences may affect the game.${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
+  [/^确认强制放行当前筛选命中的全部 (\d+) 条待复核记录并写入平台？将跳过译名和占位符校验，可能写入错名或影响游戏运行。(.*)$/,
+    (m) => `Force-approve all ${m[1]} filtered pending records to platform? Skipping name and placeholder checks may introduce incorrect names or break the game.${m[2] ? m[2].replace(/（注意：已达单次 (\d+) 条拉取上限，仅处理前 (\d+) 条，剩余 (\d+) 条请再次执行）/, ' (Note: reached the $1-item batch cap; only the first $2 will be processed. Run again for the remaining $3.)') : ''}`],
 ];
 
 /* 不参与翻译的容器：代码、脚本、输入框、以及显式标记的区域 */

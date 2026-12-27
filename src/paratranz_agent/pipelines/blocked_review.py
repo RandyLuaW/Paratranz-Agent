@@ -26,7 +26,7 @@ from ..config import AgentConfig
 from ..errors import BudgetExceeded
 from ..llm import BaseLLM, LLMError, LLMNotConfigured, build_messages, extract_json
 from ..models import Stage
-from ..qa import check_blocked_review_safety
+from ..qa import check_blocked_review_safety, check_names, name_terms
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..client import ParaTranzClient
@@ -39,11 +39,11 @@ DEFAULT_REVIEW_BATCH_SIZE = 8
 DEFAULT_REVIEW_MAX_CHARS = 3600
 MAX_SPLIT_DEPTH = 3
 
-BLOCKED_REVIEW_SYSTEM = """你是资深游戏本地化质检专家，负责快速复核「因占位符/变量数量不一致被拦截」的英文→简体中文译文。
+BLOCKED_REVIEW_SYSTEM = """你是资深游戏本地化质检专家，负责复核因占位符、变量或姓名译法被拦截的英文→简体中文译文。
 
 每条输入含 `id`、`original`、`translation`、`reason`，顶层可能附带 `glossary`（项目术语表，含可选 `note` 语境说明）。逐条给出裁决：
 1. `approve`（原样放行）：仅当译文自然完整，且被拦的唯一原因是中文自然省略了重复主语/物主/反身代词变量（如 `{{girl.pronouns.subject}}`），或历史遗留的 `<<link [[显示文本|目标]]>>` 仅本地化了显示文本（目标与开闭及其余占位符完整），无歧义、不丢人名/物品/数值/条件标签，且无任何变量拼写或大小写错误。
-2. `fix`（修正放行）：变量大小写写错（如 `Subject` 写成 `subject`）或漏掉不可省略变量时，在 `translation` 给出完整修正译文。
+2. `fix`（修正放行）：正文姓名与术语表 name=true 的译名不符、宏内姓名参数被改动、变量大小写错误或漏掉不可省略变量时，在 `translation` 给出完整修正译文。正文用指定译名，宏参数和链接目标保留原文。
 3. `manual`（留待人工）：空译文、严重错漏、或无法安全自动修复。
 
 术语说明：`glossary` 中显式指定的英文/变量名译法（如 `hair_cn`、`_toolcn`）在符合 `note` 语境时属于正确译法，**不是漏译或英文残留**，不得误判删改；若 `note` 限定了适用语境（如仅用于变量）而译文在普通语境下误套用了，则应 `fix` 修正或 `manual` 留待人工。
@@ -294,6 +294,7 @@ class BlockedReviewPipeline:
         failed = 0
         events: list[dict] = []
 
+        names = name_terms(terms) if self.cfg.translate.enforce_terms else {}
         for r in batch:
             rid = int(r["id"])
             sid = int(r["string_id"])
@@ -317,6 +318,7 @@ class BlockedReviewPipeline:
             note = verdict["note"]
             if dec == "approve":
                 unsafe = check_blocked_review_safety(orig, old_tr, terms=terms)
+                unsafe.extend(i.message for i in check_names(orig, old_tr, names))
                 if unsafe:
                     guard_rejected += 1
                     guard_msg = f"安全护栏拦截放行：{'；'.join(unsafe)}"
@@ -356,6 +358,7 @@ class BlockedReviewPipeline:
             elif dec == "fix":
                 fixed_tr = verdict["translation"]
                 unsafe = check_blocked_review_safety(orig, fixed_tr, terms=terms)
+                unsafe.extend(i.message for i in check_names(orig, fixed_tr, names))
                 if unsafe:
                     guard_rejected += 1
                     guard_msg = f"安全护栏拦截修正稿：{'；'.join(unsafe)}"
@@ -583,7 +586,7 @@ class BlockedReviewPipeline:
         stop_dispatch = False
         fatal_exc: BaseException | None = None
 
-        terms = self.store.term_all()
+        terms = self.store.term_all(project=self.client.project_id)
         in_flight: dict[Future, tuple[list[dict], int]] = {}
         with ThreadPoolExecutor(max_workers=conc) as pool:
             def _submit_next() -> bool:

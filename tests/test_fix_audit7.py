@@ -39,7 +39,7 @@ from paratranz_agent.store import Store  # noqa: E402
 def _client(handler) -> ParaTranzClient:
     return ParaTranzClient(
         token="t",
-        project_id=4780,
+        project_id=900001,
         base_url="https://paratranz.cn/api",
         transport=httpx.MockTransport(handler),
         rate_limit_per_min=100000,
@@ -53,9 +53,9 @@ def test_error_path_is_resolved_not_template():
     c = _client(lambda req: httpx.Response(404, json={"message": "Not Found"}))
     with pytest.raises(ParaTranzError) as exc:
         c.get_project()
-    assert "/projects/4780" in str(exc.value)
+    assert "/projects/900001" in str(exc.value)
     assert "{projectId}" not in str(exc.value)
-    assert exc.value.url == "https://paratranz.cn/api/projects/4780"
+    assert exc.value.url == "https://paratranz.cn/api/projects/900001"
     c.close()
 
 
@@ -65,9 +65,9 @@ def test_404_diagnose_says_not_in_public_catalog():
 
     def handler(req: httpx.Request) -> httpx.Response:
         calls.append(req.url.path)
-        if req.url.path == "/api/projects/4780":       # 带 Token / 匿名都 404
+        if req.url.path == "/api/projects/900001":       # 带 Token / 匿名都 404
             return httpx.Response(404, json={"message": "Not Found"})
-        if req.url.path == "/api/projects":            # 公开目录里没有 4780
+        if req.url.path == "/api/projects":            # 公开目录里没有 900001
             return httpx.Response(
                 200,
                 json={"results": [{"id": 2, "name": "x"}], "page": 1,
@@ -78,8 +78,8 @@ def test_404_diagnose_says_not_in_public_catalog():
     c = _client(handler)
     hints = c.diagnose_project_access()
     text = "\n".join(hints)
-    assert "不在公开项目目录" in text and "4780" in text
-    assert any("/projects/4780" in p for p in calls), "必须真的去探测过"
+    assert "不在公开项目目录" in text and "900001" in text
+    assert any("/projects/900001" in p for p in calls), "必须真的去探测过"
     c.close()
 
 
@@ -87,8 +87,8 @@ def test_404_diagnose_flags_invalid_token_for_public_project():
     """不带 Token 却能读到 → 项目是公开的 → 带上 Token 还 404 就是 Token 的问题。"""
     def handler(req: httpx.Request) -> httpx.Response:
         authed = "authorization" in {k.lower() for k in req.headers.keys()}
-        if req.url.path == "/api/projects/4780":
-            return httpx.Response(404 if authed else 200, json={"id": 4780})
+        if req.url.path == "/api/projects/900001":
+            return httpx.Response(404 if authed else 200, json={"id": 900001})
         return httpx.Response(404, json={"message": "Not Found"})
 
     c = _client(handler)
@@ -120,13 +120,13 @@ def test_settings_test_uses_unsaved_form_values(tmp_path, monkeypatch):
         monkeypatch.setattr(ctx, "client_for", spy)
         r = c.post(
             "/api/settings/test",
-            json={"project_id": 4780, "token": "abc", "base_url": "https://paratranz.cn/api"},
+            json={"project_id": 900001, "token": "abc", "base_url": "https://paratranz.cn/api"},
         )
         assert r.status_code == 200
-        assert seen.get("project_id") == 4780, f"没把界面上的编号传下去：{seen}"
+        assert seen.get("project_id") == 900001, f"没把界面上的编号传下去：{seen}"
         assert seen.get("token") == "abc"
         # 未保存的值绝不能顺手写盘
-        assert c.get("/api/settings").json()["settings"]["project_id"] != 4780
+        assert c.get("/api/settings").json()["settings"]["project_id"] != 900001
 
 
 # ------------------------------------------------------- ② 分页：平台压低 pageSize

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .qa import Issue, check_placeholders, is_link_localization_false_positive
+from .qa import Issue, check_names, check_placeholders, is_link_localization_false_positive, name_terms
 
 GUARD_BLOCKED_MARKER = "安全护栏拦截"
 GUARD_APPROVE_MARKER = "安全护栏拦截放行："
@@ -751,6 +751,7 @@ class Store:
         variants: Sequence[str] = (),
         source: str = "platform",
         status: str = "active",
+        project: int = 0,
     ) -> None:
         with self._lock:
             self.db.execute(
@@ -762,15 +763,25 @@ class Store:
                 (term, translation, pos, note, json.dumps(list(variants), ensure_ascii=False),
                  source, status, time.time()),
             )
+            # 现有 term 表按词面缓存一份。随写入记录所属项目，换项目或同步失败时
+            # 不能拿上个项目的姓名作硬约束。老库未标来源的条目沿用本地词表语义。
+            self.db.execute(
+                "INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
+                ("term_project:" + term, str(int(project))),
+            )
             # 自己提交：以前靠调用方 `term_commit()`，忘了提交就在 close()
             # 时被回滚（无返回、无日志 = 术语静默丢失），而且未提交的写事务
             # 会一直握着写锁，WebUI 与 CLI 同时跑时另一个进程 30 秒后拿到
             # `database is locked`。
             self.db.commit()
 
-    def term_all(self, *, status: str = "active") -> dict[str, dict]:
+    def term_all(self, *, status: str = "active", project: int | None = None) -> dict[str, dict]:
         with self._lock:
-            rows = self.db.execute("SELECT * FROM term WHERE status=?", (status,)).fetchall()
+            rows = self.db.execute(
+                "SELECT t.* FROM term t LEFT JOIN meta m ON m.k='term_project:' || t.term"
+                " WHERE t.status=? AND (? IS NULL OR m.v IS NULL OR m.v IN ('0', ?))",
+                (status, project, str(project)),
+            ).fetchall()
         out: dict[str, dict] = {}
         for r in rows:
             d = dict(r)
@@ -809,12 +820,16 @@ class Store:
         # 与确定性校验（`qa.check_terms`）共用同一套命中口径：ASCII 整词、中文子串。
         # 口径不一致会让原文里压根没有的术语被塞进批次上下文 —— 白占 token，
         # 还会诱导模型把无关术语硬套进去。
-        from .qa import term_hit
+        from .qa import term_hit, visible_names
 
+        names = name_terms(pool)
+        visible = visible_names(joined, names)
+        priority: list[dict] = []
         hits: list[dict] = []
         for term, meta in pool.items():
             variants = [term, *(meta.get("variants") or [])]
-            if not any(term_hit(joined, v) for v in variants if v):
+            matched = [v for v in variants if v and term_hit(joined, v)]
+            if not matched:
                 continue
             row = {"term": term, "translation": meta["translation"]}
             if with_pos:
@@ -822,10 +837,17 @@ class Store:
             note = " ".join(str(meta.get("note") or "").split())
             if note and max_note_chars > 0:
                 row["note"] = note if len(note) <= max_note_chars else note[: max_note_chars - 1] + "…"
-            hits.append(row)
-            if len(hits) >= limit:
-                break
-        return hits
+            if any(v.lower() in names for v in matched):
+                matched = [v for v in matched if v.lower() in visible]
+                if not matched:
+                    continue
+                row["name"] = True
+                if aliases := [v for v in matched if v != term]:
+                    row["variants"] = aliases
+                priority.append(row)
+            else:
+                hits.append(row)
+        return (priority + hits)[:limit]
 
     def term_commit(self) -> None:
         with self._lock:
@@ -1222,11 +1244,17 @@ ON CONFLICT(project, string_id) DO UPDATE SET
                     (*filter_params, lim, off),
                 ).fetchall()
 
+        names = name_terms(self.term_all(project=proj)) if link_candidates or nat_candidates else {}
+
+        def name_ok(row: sqlite3.Row) -> bool:
+            return not check_names(row["original"] or "", row["translation"] or "", names)
+
         link_rows = (
             [
                 r
                 for r in link_candidates
                 if is_link_localization_false_positive(str(r["original"] or ""), str(r["translation"] or ""))
+                and name_ok(r)
             ]
             if need_link
             else []
@@ -1245,6 +1273,7 @@ ON CONFLICT(project, string_id) DO UPDATE SET
                     str(r["translation"] or ""),
                     str(r["review_note"] or ""),
                 )
+                and name_ok(r)
             ]
             if need_nat
             else []

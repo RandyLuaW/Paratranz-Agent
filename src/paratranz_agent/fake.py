@@ -230,7 +230,7 @@ class FakeParaTranz:
 
         # 上传建文件（multipart: file + path）。真实平台返回 `{"file": {...}}` 包一层，
         # 且支持 `{key: original}` 扁平对象与 ParaTranz 标准 5 字段 JSON 数组
-        # `[{"key","original","translation","context","stage"}]`（2026-12-10 项目 15382 实测）。
+        # `[{"key","original","translation","context","stage"}]`。
         if method == "POST" and re.fullmatch(rf"/api/projects/{pid}/files", path):
             raw = request.content.decode("utf-8", errors="replace")
             fname = ""

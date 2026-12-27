@@ -585,7 +585,7 @@ def test_detail_exposes_both_record_sources(web):
 def test_task_summary_counts_only_tasks_with_pending():
     """「平台任务 N 个进行中」不能说谎。
 
-    实测（2026-11-22，项目 4780）：8 个任务全是 status=0（未结项），但其中一个
+    实测：8 个任务全是 status=0（未结项），但其中一个
     「衣服」已经 0 条待翻译 —— 只按 status 计数会让用户以为有 8 个任务正在被处理。
     """
     from types import SimpleNamespace as NS

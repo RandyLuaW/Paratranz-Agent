@@ -599,6 +599,108 @@ def term_hit(text: str, variant: str) -> bool:
     return _ascii_term_re(variant).search(text) is not None
 
 
+_NAME_NOTE = re.compile(r"^(?:【|\[)?(?:人名|姓名|角色名|人物名|character name|person name)\b", re.I)
+_NAME_CONDITION = re.compile(r"仅|限定|候选|根据|视情况|例外|除外|时用|男[:：]|女[:：]|only|except|when", re.I)
+_NAME_WORD = re.compile(r"[A-Za-z]+(?:[-' ][A-Za-z]+)*")
+_LINK_LABEL = re.compile(r"\[\[((?:[^|\[\]\n]|\[\d+\])+)\|[^\[\]\n]+\]\]")
+_LINK_WITH_LABEL = re.compile(r"<<link\s+" + _LINK_LABEL.pattern + r"\s*>>")
+_MACRO = re.compile(r'''<<(\w+)\b((?:"[^"\n]*"|'[^'\n]*'|[^"'\n>]|>(?!>))*)>>''')
+_LINK_FIRST_ARG = re.compile(r'''\s*(?:"([^"]*)"|'([^']*)'|\x60([^\x60]*)\x60)''')
+_NAME_QUALIFIED = re.compile(r"[$_]?[a-zA-Z]\w*(?:\.\w+)+", re.ASCII)
+
+
+def name_terms(terms: dict[str, dict] | None) -> dict[str, str]:
+    """只收单一译名。普通名词、带条件或多种候选的备注仍交给模型按语境判断。"""
+    names: dict[str, str] = {}
+    conflicts: set[str] = set()
+    for term, meta in (terms or {}).items():
+        note = (meta.get("note") or "").strip()
+        want = (meta.get("translation") or "").strip()
+        # 部分项目只在备注里重复专名译法，没有「人名」标签。
+        labelled = _NAME_NOTE.match(note) or meta.get("pos") in ("proper noun", "propn")
+        if not labelled and not (note == want and meta.get("pos") == "noun" and term.istitle()):
+            continue
+        if _NAME_CONDITION.search(note) or not re.fullmatch(r"[\u3400-\u9fff·]+", want):
+            continue
+        for variant in (term, *(meta.get("variants") or ())):
+            if not variant or not _NAME_WORD.fullmatch(variant):
+                continue
+            key = variant.lower()
+            if names.setdefault(key, want) != want:
+                conflicts.add(key)
+    return {k: v for k, v in names.items() if k not in conflicts}
+
+
+def _name_text(text: str) -> tuple[str, dict[str, list[str]]]:
+    """只取可见正文与链接显示端。另记宏参数，避免把参数当作正文译名。"""
+    args: dict[str, list[str]] = {}
+
+    def macro(m: re.Match[str]) -> str:
+        key, body = m.groups()
+        if key in {"link", "note", "button"}:
+            label = _LINK_FIRST_ARG.match(body)
+            return " " + (next(filter(None, label.groups()), "") if label else "") + " "
+        if key not in {"print", "set", "if", "elseif", "run"}:
+            # 只比较独立参数，宏的完整对白字符串仍可翻译。
+            args.setdefault(key, []).extend(
+                token.strip("\"'") for token in re.findall(r'''"[^"]*"|'[^']*'|[^\s'"]+''', body)
+            )
+        return " "
+
+    text = re.sub(r"/\*.*?\*/|<!--.*?-->", " ", text, flags=re.S)
+    # 显示文本也可包含 <<his>> 等宏，先拆链接，避免把目标名误作正文。
+    text = _LINK_WITH_LABEL.sub(r" \1 ", text)
+    text = _MACRO.sub(macro, text)
+    text = re.sub(r"<<(?:set|if|elseif|run)\b[^\n]*$", " ", text)
+    text = _LINK_LABEL.sub(r" \1 ", text)
+    text = re.sub(r"</?[A-Za-z][^<>\n]*>", " ", text)
+    return _prose_text(_NAME_QUALIFIED.sub(" ", text)), args
+
+
+def _visible_name(text: str, name: str) -> re.Match[str] | None:
+    return next((m for m in _ascii_term_re(name).finditer(text) if m[0][0].isupper()), None)
+
+
+def visible_names(text: str, names: dict[str, str]) -> set[str]:
+    """提示词只优先列出正文命中的姓名，避免把小写普通词和宏内标识符当作译名。"""
+    if not names:
+        return set()
+    source, _ = _name_text(text)
+    return {name for name in names if _visible_name(source, name)}
+
+
+def check_names(src: str, dst: str, names: dict[str, str]) -> list[Issue]:
+    """有明确术语依据才拦截。英文普通小写词不套人名，所有格沿用 ASCII 整词边界。"""
+    if not names:
+        return []
+    lower = src.lower()
+    candidates = [name for name in names if name in lower]
+    if not candidates:
+        return []
+    source, macros = _name_text(src)
+    target, translated_macros = _name_text(dst)
+    issues = []
+    for name in candidates:
+        want = names[name]
+        pat = _ascii_term_re(name)
+        match = _visible_name(source, name)
+        if match and want not in target:
+            issues.append(Issue("name_mismatch", Severity.ERROR,
+                                f"正文「{match[0]}」未使用术语表译名「{want}」"))
+        for key, args in macros.items():
+            # 整个代词宏的省略由原占位符规则处理。此处只检查保留下来的宏内改名。
+            old = Counter(a for a in args if pat.fullmatch(a))
+            if not old:
+                continue
+            new_args = translated_macros.get(key, [])
+            changed = old - Counter(new_args)
+            omitted = max(0, len(args) - len(new_args)) if key.startswith("nnpc_") else 0
+            if sum(changed.values()) > omitted:
+                issues.append(Issue("name_argument", Severity.ERROR,
+                                    f"宏内姓名参数「{next(iter(changed))}」须原样保留"))
+    return issues
+
+
 def check_terms(src: str, dst: str, terms: dict[str, dict]) -> list[Issue]:
     """术语一致性：原文出现术语时，译文必须使用术语表指定译法。
 

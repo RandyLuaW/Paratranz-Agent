@@ -108,7 +108,7 @@ def main() -> int:
     print("\n== doctor / status ==")
     # 这四条**必须**走 base()（带 --config）：doctor / status 会建状态目录，
     # 不带配置就落到 `config/agent.yaml` 旁边的 `.ptz-state/`——每次跑冒烟
-    # 都往那个目录写一份（且那份配置里的 project.id 是别人项目的 15382）。
+    # 都会把模拟状态写到用户配置目录。
     # version / --help / init 不解析配置（typer 提前退出 / 只按 --path 写文件），
     # 所以它们不需要隔离，也没有可泄漏的状态。
     run("doctor --mock", base("doctor"), expect=["ptz doctor", "OK"])

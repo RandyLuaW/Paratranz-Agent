@@ -571,7 +571,7 @@ class GlossaryPipeline:
             )
         if not pairs:
             return []
-        existing = self.store.term_all()
+        existing = self.store.term_all(project=self.client.project_id)
         platform_terms = {}
         try:
             platform_terms = {t.term: t for t in self.client.iter_terms()}
@@ -664,7 +664,7 @@ class GlossaryPipeline:
                 "读取平台术语表失败，为避免覆盖人工术语，本次不发布：" + str(exc)
             ) from exc
 
-        existing = self.store.term_all()
+        existing = self.store.term_all(project=self.client.project_id)
         payload: list[dict] = []
         skipped = 0
         skipped_mt = 0
@@ -717,6 +717,7 @@ class GlossaryPipeline:
                 note=p.get("note"),
                 variants=p.get("variants") or (),
                 source="agent",
+                project=self.client.project_id,
             )
             self.store.ledger_mark(
                 self.name, p["term"], "publish", p["translation"],

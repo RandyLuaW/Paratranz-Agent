@@ -21,10 +21,10 @@ from ..config import AgentConfig
 from ..filematch import matches_any
 from ..llm import BaseLLM, LLMError, LLMNotConfigured, build_messages
 from ..models import Stage, StringItem
-from ..qa import Severity, check_placeholders, run_qa
+from ..qa import Severity, check_names, check_placeholders, name_terms, run_qa
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ..store import Store
+    from ..store import Store, TMHit
 
 SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游戏文本译成简体中文。
 
@@ -37,6 +37,7 @@ SYSTEM_PROMPT = """你是一名资深游戏本地化译者，负责把英文游�
 6. 语气贴合游戏语境：对话自然口语，系统提示简洁，道具/技能名名词化。
 7. 译文不要出现英文原词（专有名词、UI 缩写，以及术语表显式指定的英文/变量名译法如 `hair_cn`、`cn_name_cap`、`_toolcn` 除外；后者在符合术语语境时必须原样保留，不得擅自改译成中文）。
 8. 若某条输入带有 `tm_reference`，它是该条原文的高相似度旧译文。优先复用其中合适的术语和句式，再按当前原文调整；不得照抄与当前原文不符的内容，并遵守术语表及占位符规则。
+9. 术语中 name=true 的正文姓名（含变体、所有格、链接显示文字）须用指定译名，优先于旧译。宏内姓名参数、变量和链接目标保留原文，不得音译或替换。
 
 输出格式：严格 JSON，形如 {"items":[{"id":<原样回传>,"translation":"<译文>"}]}，顺序与输入一致，不得遗漏条目。"""
 
@@ -264,6 +265,7 @@ class TranslatePipeline:
                     note=t.note,
                     variants=t.variants,
                     source="platform",
+                    project=self.client.project_id,
                 )
                 seen.add(t.term)
                 n += 1
@@ -305,7 +307,7 @@ class TranslatePipeline:
         平台返回空表但本地有平台术语时**不清理**：那多半是接口/权限异常返回了
         空列表，批量置 stale 等于把整张术语表废掉。
         """
-        local = self.store.term_all()
+        local = self.store.term_all(project=self.client.project_id)
         stale = [
             term
             for term, meta in local.items()
@@ -325,6 +327,7 @@ class TranslatePipeline:
                 variants=meta.get("variants") or (),
                 source="platform",
                 status="stale",
+                project=self.client.project_id,
             )
         self.store.term_commit()
         return len(stale), ""
@@ -434,7 +437,8 @@ class TranslatePipeline:
         max_chars = max(0, int(getattr(self.cfg.translate, "tm_max_chars", DEFAULT_TM_MAX_CHARS)))
         primary: list[tuple[float, float, object]] = []
         secondary: list[tuple[float, float, object]] = []
-        best_by_item: dict[int, object] = {}
+        best_by_item: dict[int, TMHit] = {}
+        names = name_terms(terms) if self.cfg.translate.enforce_terms else {}
         for s in batch:
             hits = self.store.tm_search(
                 s.original,
@@ -443,6 +447,8 @@ class TranslatePipeline:
                 # 只在「本项目 + 通用池」里找：跨项目的机翻串味会直接写进平台
                 project=self.client.project_id,
             )
+            # 旧机翻或人工强制放行的错名不能再作为示范（包括点名重翻）。
+            hits = [h for h in hits if not check_names(h.source, h.target, names)]
             high_matches = [hit for hit in hits if hit.score >= 0.90]
             if high_matches:
                 best_by_item[s.id] = high_matches[0]
@@ -491,7 +497,8 @@ class TranslatePipeline:
                     "id": s.id,
                     "original": s.original,
                     **(
-                        {"tm_reference": selected_by_source[best_by_item[s.id].source]}
+                        {"tm_reference": {**selected_by_source[best_by_item[s.id].source],
+                                          "score": round(best_by_item[s.id].score, 2)}}
                         if s.id in best_by_item and best_by_item[s.id].source in selected_by_source
                         else {}
                     ),
@@ -578,6 +585,7 @@ class TranslatePipeline:
         # 逐条上报给界面用的事件（ok / blocked / failed）。写回是否成功在
         # `_write_chunks` 里另有一轮 status 更新，这里只说"模型产出了什么"。
         final: list[dict] = []
+        names = name_terms(terms) if self.cfg.translate.enforce_terms else {}
         for s in batch:
             tr = mapping.get(s.id)
             if tr is None:
@@ -590,6 +598,7 @@ class TranslatePipeline:
             # 硬拦：占位符/控制符不一致，或空译文 —— 返回完整明细，由 run() 落本地待复核队列
             # （dry_run 不落盘；blocked_mode=dispute 时由 run() 写入平台 stage=2）
             hard = check_placeholders(s.original, tr, terms=terms)
+            hard.extend(check_names(s.original, tr, names))
             if hard or not tr.strip():
                 reason = "; ".join(i.message for i in hard) or "空译文"
                 blocked.append(
@@ -799,7 +808,8 @@ class TranslatePipeline:
 
         # 术语表只取一次：QA 与每批 prompt 的 glossary 共用同一份快照，
         # 不再每批 term_all() 重读全表（9087 条 ÷ 40 条/批 = 227 次）
-        terms = self.store.term_all()
+        terms = self.store.term_all(project=self.client.project_id)
+        names = name_terms(terms) if self.cfg.translate.enforce_terms else {}
         todo: list[StringItem] = []
         writes: list[dict] = []
         tm_items: list[dict] = []
@@ -814,7 +824,7 @@ class TranslatePipeline:
             )
             if exact:
                 report = run_qa(s.original, exact, terms=terms, block_on=Severity.ERROR)
-                if report.ok:
+                if report.ok and not check_names(s.original, exact, names):
                     writes.append({"id": s.id, "translation": exact, "stage": int(Stage.TRANSLATED)})
                     stats.tm_hit += 1
                     tm_items.append(

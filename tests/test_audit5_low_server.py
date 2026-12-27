@@ -204,12 +204,12 @@ def test_settings_patch_accepts_legal_values(client):
     r = client.put("/api/settings", json={"review_block_on": "warn",
                                           "writeback_min_stage": 5,
                                           "writeback_mode": "patch",
-                                          "project_id": 15382,
+                                          "project_id": 900002,
                                           "batch_size": 30})
     assert r.status_code == 200
     s = r.json()["settings"]
     assert s["review_block_on"] == "warn" and s["writeback_min_stage"] == 5
-    assert s["project_id"] == 15382 and s["batch_size"] == 30
+    assert s["project_id"] == 900002 and s["batch_size"] == 30
 
 
 # --------------------------------------------------- 低 13：extensions 两处瑕疵

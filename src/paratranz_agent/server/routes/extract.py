@@ -413,7 +413,7 @@ def register(app: FastAPI, d: Deps) -> None:
         支持两种布局：
         - `layout="single"`（默认）：打包成单个 `{key: original}` JSON；
         - `layout="mirror"`：按原游戏目录 1:1 镜像拆成 `<rel.parent>/<rel.name>.json`，
-          以 ParaTranz 标准 5 字段 JSON 数组上传（保留 `context`，项目 15382 已实测验证）。
+          以 ParaTranz 标准 5 字段 JSON 数组上传（保留 `context`）。
         """
         from pathlib import Path
 
@@ -502,12 +502,12 @@ def register(app: FastAPI, d: Deps) -> None:
                 "merge": merge_stats,
                 "preview": first_preview,
                 "note": (
-                    "将按原游戏目录 1:1 镜像上传为标准 5 字段 ParaTranz JSON 数组（保留 context，"
-                    "2026-12-10 已在真实测试项目 15382 实测通过）。已存在的同名文件会自动跳过。"
+                    "将按原游戏目录 1:1 镜像上传为标准 5 字段 ParaTranz JSON 数组，"
+                    "保留 context。已存在的同名文件会自动跳过。"
                 ),
                 "note_en": (
-                    "Uploads 1:1 mirrored ParaTranz 5-field JSON arrays preserving context "
-                    "(verified on real project 15382 on 2026-12-10). Existing files on the "
+                    "Uploads 1:1 mirrored ParaTranz 5-field JSON arrays preserving context. "
+                    "Existing files on the "
                     "platform with the same path are skipped automatically."
                 ),
             }
@@ -524,14 +524,9 @@ def register(app: FastAPI, d: Deps) -> None:
             "bytes": len(content),
             "merge": merge_stats,
             "preview": preview,
-            "note": "上传前请先看一遍预览。实测把 {key: original} 的 JSON 传进 "
-                    "twee 项目也能正确建出词条（2026-10-24，项目 15382），"
-                    "但不同项目格式的解析行为没有逐一验证；上传会真的改平台数据，"
-                    "确认内容无误再传。",
-            "note_en": "Check the preview first. Uploading a {key: original} JSON into a "
-                       "twee project did create the strings correctly (2026-10-24, project "
-                       "15382), but parsing has not been verified for every project format; "
-                       "an upload really changes platform data, so confirm the content first.",
+            "note": "上传会修改平台数据。不同项目对 {key: original} 格式的 JSON 解析方式可能不同，请先核对预览中的词条。",
+            "note_en": "Uploading changes platform data. Projects may parse {key: original} JSON differently. "
+                       "Check the preview before uploading.",
         }
 
     @app.get("/api/extractions/{jid}/sync-hint")

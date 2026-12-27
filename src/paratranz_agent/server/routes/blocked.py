@@ -8,18 +8,19 @@ from fastapi import FastAPI, HTTPException, Query
 
 from ...client import ParaTranzError
 from ...models import Stage
-from ...qa import check_placeholders, is_link_localization_false_positive
+from ...qa import check_names, check_placeholders, is_link_localization_false_positive, name_terms
 from ...store import BLOCKED_KINDS, is_guard_natural_omission
 from ..deps import Deps
 from ..params import as_bool, as_int
 from ..settings import join_ref
 
 
-def _attach_qa(item: dict[str, Any], *, terms: dict[str, dict] | None = None) -> dict[str, Any]:
-    """为复核条目附带实时占位符校验结论，方便前端显示修改后是否已过关。"""
+def _attach_qa(item: dict[str, Any], *, terms: dict[str, dict], names: dict[str, str]) -> dict[str, Any]:
+    """实时校验占位符和正文译名，与普通放行保持一致。"""
     orig = item.get("original") or ""
     tr = item.get("translation") or ""
     issues = check_placeholders(orig, tr, terms=terms)
+    issues.extend(check_names(orig, tr, names))
     msgs = [i.message for i in issues]
     if not tr.strip():
         msgs.append("译文为空")
@@ -65,8 +66,9 @@ def register(app: FastAPI, d: Deps) -> None:
             offset=offset,
             include_counts=bool(include_counts),
         )
-        terms = ctx.store.term_all()
-        res["items"] = [_attach_qa(it, terms=terms) for it in res.get("items") or []]
+        terms = ctx.store.term_all(project=_project_filter())
+        names = name_terms(terms)
+        res["items"] = [_attach_qa(it, terms=terms, names=names) for it in res.get("items") or []]
         s = store.load()
         got, note = s.resolve_reason("blocked_review")
         res["review_model"] = join_ref(got[0].id, got[1].id) if got else ""
@@ -82,7 +84,8 @@ def register(app: FastAPI, d: Deps) -> None:
         )
         if updated is None:
             raise HTTPException(404, "待复核记录不存在")
-        return {"ok": True, "item": _attach_qa(updated, terms=ctx.store.term_all())}
+        terms = ctx.store.term_all(project=_project_filter())
+        return {"ok": True, "item": _attach_qa(updated, terms=terms, names=name_terms(terms))}
 
     @app.post("/api/blocked/approve")
     def approve_blocked(body: dict) -> dict[str, Any]:
@@ -113,7 +116,8 @@ def register(app: FastAPI, d: Deps) -> None:
         if not rows:
             raise HTTPException(404, "未找到对应的待复核记录")
 
-        terms = ctx.store.term_all() if not force_pass else None
+        terms = ctx.store.term_all(project=proj) if not force_pass else None
+        names = name_terms(terms)
         to_write: list[dict[str, Any]] = []
         skipped_empty: list[int] = []
         skipped_qa: list[dict[str, Any]] = []
@@ -125,6 +129,7 @@ def register(app: FastAPI, d: Deps) -> None:
                 continue
             if not force_pass:
                 issues = check_placeholders(orig, tr, terms=terms)
+                issues.extend(check_names(orig, tr, names))
                 if issues:
                     skipped_qa.append(
                         {
@@ -149,7 +154,7 @@ def register(app: FastAPI, d: Deps) -> None:
             if skipped_qa:
                 raise HTTPException(
                     400,
-                    f"所选 {len(skipped_qa)} 条译文仍未通过占位符校验（例：{skipped_qa[0]['reason'][:80]}），"
+                    f"所选 {len(skipped_qa)} 条译文仍未通过校验（例：{skipped_qa[0]['reason'][:80]}），"
                     "请先修正译文，或确认无误后点「强制放行」",
                 )
             raise HTTPException(400, "所选条目译文均为空，无法写回平台（请先补充译文）")
