@@ -188,13 +188,27 @@ def load_entries(
     *,
     offset: int = 0,
     limit: int | None = None,
+    strict: bool = False,
 ) -> list[dict]:
     """读某次提取的词条。分页时给 offset/limit，避免整份解析（见 `_read_jsonl`）。"""
     f = _job_root(state_dir) / check_id(job_id, "提取记录 id") / "entries.jsonl"
     if not f.exists():
         raise ExtractionError(f"该记录没有词条文件：{job_id}")
-    entries, _ = read_jsonl(f, offset=offset, limit=limit)
+    entries, bad = read_jsonl(f, offset=offset, limit=limit)
+    if strict and bad:
+        raise ExtractionError(f"提取记录含 {bad} 行无效 JSONL，拒绝使用不完整数据")
     return entries
+
+
+def load_completed(state_dir: Path, job_id: str) -> tuple[dict, list[dict]]:
+    """校验、同步与回写共用，避免把失败或缺行的输出误判为词条删除。"""
+    meta = get_job(state_dir, job_id)
+    if meta.get("status", "done") != "done":
+        raise ExtractionError("提取任务未成功完成")
+    rows = load_entries(state_dir, job_id, strict=True)
+    if "entries" in meta and meta["entries"] != len(rows):
+        raise ExtractionError("提取记录与实际词条数不符，请重新提取")
+    return meta, rows
 
 
 def job_log(state_dir: Path, job_id: str, tail: int = 200) -> str:

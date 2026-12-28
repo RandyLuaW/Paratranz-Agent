@@ -14,15 +14,18 @@ from pathlib import Path
 from typing import Optional
 
 import typer
+import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
+from .cli_extract import extract, extractors, validate_extraction
 from .client import ParaTranzClient, ParaTranzError
-from .config import AgentConfig, load_config
+from .config import DEFAULT_CONFIG, AgentConfig, load_config
 from .llm import build_llm
 from .models import STAGE_ZH
+from .server.redact import redact
 from .pipelines import (
     GlossaryPipeline,
     PlanPipeline,
@@ -41,13 +44,15 @@ for _stream in (sys.stdout, sys.stderr):
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="ParaTranz 汉化项目全自动 Agent：分派 / 翻译 / 校对 / 术语 / 规范",
+    help="ParaTranz 汉化执行工具：提取 / 校验 / 同步 / 翻译 / 校对 / 回写",
 )
 console = Console()
 # 进度/诊断走 stderr：`--json` 的 stdout 必须保持是纯 JSON，方便上层编排解析
 err_console = Console(stderr=True)
 
-DEFAULT_CONFIG = "config/agent.yaml"
+app.command("extractors")(extractors)
+app.command("extract")(extract)
+app.command("validate-extraction")(validate_extraction)
 
 CONFIG_TEMPLATE = """\
 # paratranz-agent 配置。复制为 config/agent.yaml 后修改。
@@ -180,17 +185,25 @@ class Ctx:
             self._store.close()
 
 
-def _ctx(config: str, mock: bool) -> Ctx:
+def _ctx(config: str, mock: bool, *, platform_json: bool = False) -> Ctx:
     try:
-        return Ctx(config, force_mock=mock)
-    except FileNotFoundError as exc:
-        console.print(f"[red]{exc}[/red]\n先运行 [bold]ptz init[/bold] 生成配置模板")
+        ctx = Ctx(config, force_mock=mock)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        msg = "配置文件不存在，请先运行 ptz init" if isinstance(exc, FileNotFoundError) else "请检查配置文件和环境变量"
+        if platform_json:
+            _emit({"ok": False, "error": msg}, True)
+        else:
+            console.print(msg, style="red")
         raise typer.Exit(2) from exc
+    if platform_json and not mock and (not ctx.cfg.api.token or not ctx.cfg.project.id):
+        _emit({"ok": False, "error": "缺少 API Token 或 project.id"}, True)
+        raise typer.Exit(2)
+    return ctx
 
 
 def _emit(data: dict, as_json: bool) -> None:
     if as_json:
-        console.print_json(_json.dumps(data, ensure_ascii=False, default=str))
+        typer.echo(_json.dumps(data, ensure_ascii=False, default=str), color=False)
 
 
 # ----------------------------------------------------------------------- 命令
@@ -209,10 +222,10 @@ def serve(
     mock: bool = typer.Option(False, "--mock", help="演示模式：用内存假平台，不需要 Token"),
 ) -> None:
     """启动 WebUI 控制台（浏览器里填 Token、下发任务）。"""
-    from .server import serve as _serve
-
-    console.print("[bold]paratranz-agent WebUI[/bold] 启动中…")
     try:
+        from .server import serve as _serve
+
+        console.print("[bold]paratranz-agent WebUI[/bold] 启动中…")
         _serve(
             host=host,
             port=port,
@@ -222,7 +235,7 @@ def serve(
         )
     except ImportError as exc:  # 缺 fastapi/uvicorn
         console.print(f"[red]缺少 Web 依赖：{exc}[/red]")
-        console.print('装一下：uv pip install fastapi "uvicorn[standard]"')
+        err_console.print('请在源码目录安装 Web 组件：pip install -e ".[web]"', markup=False)
         raise typer.Exit(2) from exc
 
 
@@ -609,7 +622,7 @@ def writeback(
     """把平台上确认过的译文回写到游戏文件（提取的反向链路）。"""
     from paratranz_agent.writeback import WritebackError, run_writeback
 
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, platform_json=as_json)
 
     def _progress(msg: str) -> None:
         err_console.print(f"[dim]· {msg}[/dim]")
@@ -633,8 +646,12 @@ def writeback(
             syntax_check=syntax_check,
             log=_progress,
         )
-    except WritebackError as exc:
-        console.print(f"[red]{exc}[/red]")
+    except (WritebackError, ParaTranzError, OSError, ValueError) as exc:
+        msg = redact(str(exc), [ctx.cfg.api.token, ctx.cfg.llm.api_key])
+        if as_json:
+            _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
+        else:
+            err_console.print(msg, style="red", markup=False)
         ctx.close()
         raise typer.Exit(2) from exc
 
@@ -938,7 +955,7 @@ def sync_extraction_cmd(
     """将新版游戏提取结果与平台增/减量同步、无损迁移译文并可选更新版本号。"""
     from .server.extraction import execute_version_sync
 
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, platform_json=as_json)
     try:
         res = execute_version_sync(
             ctx.client,
@@ -964,7 +981,11 @@ def sync_extraction_cmd(
         )
     except Exception as exc:  # noqa: BLE001
         ctx.close()
-        console.print(f"[red]同步失败：{exc}[/red]")
+        msg = redact(str(exc), [ctx.cfg.api.token, ctx.cfg.llm.api_key])
+        if as_json:
+            _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
+        else:
+            err_console.print(f"同步失败：{msg}", style="red", markup=False)
         raise typer.Exit(1) from exc
 
     if as_json:
@@ -1041,7 +1062,13 @@ def self_patch_cmd(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """管理或急救回滚 Layer 2 本地源码自修改补丁（即使 WebUI 异常也可在命令行秒恢复）。"""
-    from .server.hub.self_patch import SelfPatchManager
+    try:
+        from .server.hub.self_patch import SelfPatchManager
+    except ModuleNotFoundError as exc:
+        if exc.name != "fastapi":
+            raise
+        err_console.print('旧版补丁管理需要 Web 组件：pip install -e ".[web]"', markup=False)
+        raise typer.Exit(2) from exc
 
     mgr = SelfPatchManager(Path(state_dir))
     act = (action or "list").strip().lower()

@@ -11,6 +11,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
+DEFAULT_CONFIG = "config/agent.yaml"
+
 
 class _Strict(BaseModel):
     """所有配置节都**拒绝未知键**。
@@ -212,10 +214,16 @@ class AgentConfig(_Strict):
         return self
 
     @property
-    def state_path(self) -> Path:
+    def state_location(self) -> Path:
+        """仅解析路径，预览和检查输入时不创建目录。"""
         p = Path(self.state_dir)
         if not p.is_absolute():
             p = (self._base_dir or Path.cwd()) / p
+        return p
+
+    @property
+    def state_path(self) -> Path:
+        p = self.state_location
         p.mkdir(parents=True, exist_ok=True)
         return p
 

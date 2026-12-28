@@ -58,7 +58,7 @@ from .paths import (
     _job_root,
     check_id,
 )
-from .records import delete_job, delete_jobs, get_job, job_log, list_jobs, load_entries
+from .records import delete_job, delete_jobs, get_job, job_log, list_jobs, load_completed, load_entries
 from .registry import (
     ExtractorMeta,
     _load_meta,
@@ -143,6 +143,7 @@ __all__ = [
     "list_extractors",
     "list_jobs",
     "load_entries",
+    "load_completed",
     "match_pattern",
     "mirrored_target_rel",
     "normalize",

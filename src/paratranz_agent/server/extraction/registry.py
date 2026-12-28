@@ -12,6 +12,7 @@ import yaml
 from .errors import ExtractionError
 from .paths import (
     ENTRY_FILE,
+    EXTRACTOR_DIR,
     _builtin_root,
     _extractor_root,
     check_id,
@@ -101,8 +102,8 @@ def list_extractors(state_dir: Path) -> list[ExtractorMeta]:
     """用户导入的优先，同 id 覆盖内置。"""
     out: list[ExtractorMeta] = []
     seen: set[str] = set()
-    root = _extractor_root(state_dir)
-    for d in sorted(root.iterdir()):
+    root = state_dir / EXTRACTOR_DIR
+    for d in sorted(root.iterdir()) if root.exists() else ():
         if not d.is_dir():
             continue
         try:

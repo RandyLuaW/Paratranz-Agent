@@ -29,6 +29,7 @@ from ..pipelines import (
 from ..store import Store
 from .extensions import ExtensionStore
 from .jobs import ToolFailed, current_job
+from ..risk import DANGEROUS_TOOLS, require_risk_ack as _require_risk_ack
 from .logs import LogStore
 from .params import as_bool, as_int
 from .redact import make_redactor
@@ -42,7 +43,6 @@ from .usage import BudgetConfig, UsageStore
 # `POST /api/jobs {tool, args}`（通用任务口）与 `/api/agent`（模型给的步骤），
 # 只在路由层校验会被绕过（审计实测：改走通用口，提取器照跑、任意代码照执行）。
 # 放在这里之后，三条路共用同一道闸。
-DANGEROUS_TOOLS = frozenset({"extract", "extractor_generate", "extractor_improve"})
 
 # 配置类错误：客户端改一下设置就能解决，不该按 500 报（见 app.py 的处理器）
 class NotConfigured(RuntimeError):
@@ -51,10 +51,8 @@ class NotConfigured(RuntimeError):
 
 def require_risk_ack(tool: str, accept_risk: object) -> None:
     """危险工具缺少显式确认时抛 `PermissionError`（任务终态 failed，拦在动手之前）。"""
-    if tool in DANGEROUS_TOOLS and not as_bool(accept_risk, name="accept_risk"):
-        raise PermissionError(
-            f"{tool} 等于在本机执行任意代码，需要先勾选风险确认（accept_risk=true）"
-        )
+    if tool in DANGEROUS_TOOLS:
+        _require_risk_ack(tool, as_bool(accept_risk, name="accept_risk"))
 
 
 class AppContext:

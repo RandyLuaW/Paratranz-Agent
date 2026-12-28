@@ -12,7 +12,7 @@ if exist "%~dp0local-env.bat" call "%~dp0local-env.bat"
 if not exist ".venv\Scripts\python.exe" (
     echo [error] venv missing. Run first:
     echo     uv venv .venv --python 3.13
-    echo     uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+    echo     uv pip install --python .venv\Scripts\python.exe -e .
     exit /b 1
 )
 

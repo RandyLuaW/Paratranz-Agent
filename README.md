@@ -4,7 +4,7 @@
 
 # Paratranz Agent
 
-**面向 ParaTranz 汉化项目的全流程 Agent 工具：分派、翻译、校对、术语、规范，以及「游戏文件 ↔ 平台」的双向链路。**
+**供外部 Harness 和汉化人员调用的 ParaTranz 命令行工具，支持提取、增量同步、翻译、复核和回写。**
 
 [![CI](https://github.com/RandyLuaW/Paratranz-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/RandyLuaW/Paratranz-Agent/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/RandyLuaW/Paratranz-Agent?color=76bad9)](https://github.com/RandyLuaW/Paratranz-Agent/releases/latest)
@@ -20,20 +20,15 @@
 
 ## ✨ 项目定位
 
-汉化项目的主要成本并不在于单条译文的翻译，而在于随之而来的流程性工作：将数千条词条切分为任务、跟踪进度、逐条校对格式、维护术语表、撰写规范公告，最终再把译文逐条写回游戏文件。
+本开发分支优先支持无头 CLI。Harness 根据游戏样本准备规则、选择提取器并处理例外，`ptz` 执行批处理并返回 JSON。基础安装无需 Web 服务、浏览器或 MCP。提取和校验可离线运行，真实平台操作需要 ParaTranz 凭据，模型任务另需模型配置。
 
-**Paratranz Agent** 将上述流程交由 Agent 执行。本工具并非批量上传工具，而是一套**平台侧全流程自动化与本地文件双向同步**工具：以单条命令启动可视化控制台，可在界面中填写 Token、点击操作，或直接以自然语言下达指令。
-
-- **唯一硬依赖**为 ParaTranz OpenAPI，不依赖任何第三方 SDK 或 MCP
-- **前端零构建**：安装后即可运行，无需 Node 环境
-- **不模拟模型**：未配置 API 时直接报错，不提供「看似运行、实则未翻译」的降级表现
-- **凭据仅存本机**：Token 与 API Key 只写入本地 `settings.json`，日志与错误信息统一脱敏
+**[从零跑通无头流程](docs/headless.md)** · 源码安装用 `pip install -e .`，随后执行 `ptz init` 和 `ptz extractors --json`。旧版 WebUI 保留在 v0.5.7，本分支过渡期可额外安装 `.[web]`。上方下载链接指向已发布的版本。
 
 ---
 
 ## 🚀 功能
 
-### 全局 Agent 中台（Harness 对话与项目自定制）
+### 旧版 WebUI 可选功能（Agent 中台与项目自定制）
 
 侧栏「工作台 → Agent 中台」提供类似 Harness 软件的三栏全局多会话工作台，支持 OpenAI 原生 `tools` 与不支持原生工具网关的自动 JSON 降级协议：
 
@@ -157,9 +152,10 @@ python -m venv .venv
 pip install -e .
 ```
 
-需要 Python 3.11 及以上版本。随后执行：
+需要 Python 3.11 及以上版本。CLI 用法见[无头流程](docs/headless.md)。需要使用原有 WebUI 时再执行以下命令。
 
 ```bash
+pip install -e ".[web]"
 ptz serve            # 打开 http://127.0.0.1:8787
 ptz serve --mock     # 演示模式：无需 Token，翻译仍需要模型 API
 ```
@@ -189,7 +185,7 @@ ptz writeback <提取记录id> --yes  # 将确认译文写回游戏文件
 ptz watch                        # 常驻守护：有任务即执行，无任务则等待
 ```
 
-写操作默认以 **dry-run** 执行，需显式指定 `--yes` 才会实际写入；所有命令均支持 `--json`，便于上层编排。
+同步和回写默认预览，显式指定 `--yes` 才会实际写入。提取脚本还需 `--accept-risk`。各命令支持的参数以 `--help` 为准。
 
 ---
 

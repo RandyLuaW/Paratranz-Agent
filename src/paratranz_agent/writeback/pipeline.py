@@ -502,8 +502,10 @@ def run_writeback(
     from ..server import extraction
 
     say = log or (lambda _m: None)
-    meta = extraction.get_job(state_dir, job_id)
-    entries = extraction.load_entries(state_dir, job_id)
+    try:
+        meta, entries = extraction.load_completed(state_dir, job_id)
+    except extraction.ExtractionError as exc:
+        raise WritebackError(str(exc)) from exc
     if not entries:
         raise WritebackError("该提取记录没有词条（entries.jsonl 为空）")
 

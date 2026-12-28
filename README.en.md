@@ -4,7 +4,7 @@
 
 # Paratranz Agent
 
-**An end-to-end agent toolkit for Chinese localization (汉化) projects on ParaTranz: plan, translate, review, glossary, and style guide, plus a bidirectional link between game files and the platform.**
+**A headless ParaTranz CLI for localization teams and external agents. Extract game text, sync revisions, translate, review and write back approved translations.**
 
 [![CI](https://github.com/RandyLuaW/Paratranz-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/RandyLuaW/Paratranz-Agent/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/RandyLuaW/Paratranz-Agent?color=76bad9)](https://github.com/RandyLuaW/Paratranz-Agent/releases/latest)
@@ -20,14 +20,9 @@
 
 ## ✨ What This Project Is For
 
-The dominant cost of a localization project is not translating any individual string. It is the process work that follows: splitting thousands of strings into tasks, tracking progress, checking formatting string by string, maintaining a glossary, writing the style guide announcement, and finally writing the translations back into the game files one by one.
+This development branch uses the CLI by default. An external agent prepares game-specific rules and handles exceptions. The CLI runs batches and returns JSON. Local extraction and validation work offline without a web server, browser, MCP server or model credentials.
 
-**Paratranz Agent** hands that workflow to an agent. It is not a bulk-upload tool, but a **platform-side workflow automation and local bidirectional file synchronization** toolkit: a single command starts the visual console, where you can enter a token, click through operations, or issue instructions in natural language.
-
-- **One hard dependency only**: the ParaTranz OpenAPI. No third-party SDK or MCP server is required.
-- **Zero front-end build**: it runs as soon as it is installed; no Node.js environment is needed.
-- **No simulated model output**: if no API is configured, the tool fails with a clear error instead of degrading into a mode that appears to run but translates nothing.
-- **Credentials stay on the local machine**: tokens and API keys are written only to the local `settings.json`, and logs and error messages are redacted uniformly.
+Install with `pip install -e .`, then run `ptz init` and `ptz extractors --json`. See the [headless walkthrough in Chinese](docs/headless.md). The Windows download points to the published release. The legacy WebUI remains available as an optional extra during migration.
 
 ---
 
@@ -156,9 +151,10 @@ python -m venv .venv
 pip install -e .
 ```
 
-Python 3.11 or newer is required. Then run:
+Python 3.11 or newer is required. For the optional legacy WebUI, run the following commands.
 
 ```bash
+pip install -e ".[web]"
 ptz serve            # open http://127.0.0.1:8787
 ptz serve --mock     # demo mode: no token required; the model API is still required
 ```
@@ -188,7 +184,7 @@ ptz writeback <extraction-record-id> --yes  # write confirmed translations back 
 ptz watch                        # resident daemon: run jobs as they arrive, otherwise wait
 ```
 
-Write operations default to a **dry run** and only write when `--yes` is given explicitly; every command supports `--json` for orchestration by higher-level tools.
+Sync and writeback default to a preview. Use `--yes` to apply changes. Running an extractor also requires `--accept-risk`. Check each command’s `--help` for JSON support.
 
 ---
 

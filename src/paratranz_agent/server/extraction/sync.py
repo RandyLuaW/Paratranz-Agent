@@ -29,7 +29,7 @@ from typing import Any, Callable
 from ...client import ParaTranzClient
 from ...models import FileItem, ProjectInfo, Stage, StringItem
 from ...store import Store
-from .records import get_job, load_entries
+from .records import get_job, load_completed, load_entries
 from .transform import export_paratranz_array, group_entries_by_file, normalize, validate
 
 VALID_SYNC_MODES = ("incremental", "sync")
@@ -918,8 +918,7 @@ def plan_version_sync(
     migrated_stage = opts["migrated_stage"]
     original_change_policy = opts["original_change_policy"]
 
-    meta = get_job(state_dir, extraction_id)
-    raw_entries = load_entries(state_dir, extraction_id)
+    meta, raw_entries = load_completed(state_dir, extraction_id)
     report = validate(raw_entries)
     if report["errors"] and not force:
         raise ValueError(
