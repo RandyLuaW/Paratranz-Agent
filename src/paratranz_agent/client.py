@@ -164,8 +164,18 @@ def _check_query_page(batch: Sequence[Any], meta: dict, page: int, seen: set[int
         raise ValueError("平台分页重复，结果不完整")
 
 
-def _check_query_total(meta: dict, scanned: int) -> None:
-    if "rowCount" in meta and meta["rowCount"] != scanned:
+def _merge_query_total(expected: int | None, meta: dict) -> int | None:
+    if "rowCount" not in meta:
+        return expected
+    declared = meta["rowCount"]
+    if expected is not None and declared != expected:
+        raise ValueError("平台分页声明总数前后不一致，结果不完整")
+    return declared
+
+
+def _check_query_total(meta: dict, scanned: int, expected: int | None = None) -> None:
+    declared = meta["rowCount"] if "rowCount" in meta else expected
+    if declared is not None and declared != scanned:
         raise ValueError("平台分页词条数量与声明总数不一致，结果不完整")
 
 
@@ -853,6 +863,7 @@ class ParaTranzClient:
             chunk_files = queue_chunks.pop(0)
             page = 1
             chunk_start = yielded
+            expected_total: int | None = None
             while pages_used < hard_cap:
                 try:
                     batch, meta = self._strings_page(
@@ -868,9 +879,10 @@ class ParaTranzClient:
                 pages_used += 1
                 if strict:
                     _check_query_page(batch, meta, page, seen)
+                    expected_total = _merge_query_total(expected_total, meta)
                 if not batch:
                     if strict:
-                        _check_query_total(meta, yielded - chunk_start)
+                        _check_query_total(meta, yielded - chunk_start, expected_total)
                     break
                 fresh = [s for s in batch if s.id not in seen]
                 if not fresh:
@@ -885,7 +897,7 @@ class ParaTranzClient:
                 page_count = meta.get("pageCount")
                 if (page >= page_count if page_count is not None else len(batch) < page_size):
                     if strict:
-                        _check_query_total(meta, yielded - chunk_start)
+                        _check_query_total(meta, yielded - chunk_start, expected_total)
                     break
                 if strict and pages_used >= hard_cap:
                     raise ValueError("平台词条超过读取页数上限，结果不完整")
@@ -1065,13 +1077,15 @@ class ParaTranzClient:
         """
         page = 1
         seen: set[int] = set()
+        expected_total: int | None = None
         while page <= max_pages:
             batch, meta = self._terms_page(page=page, page_size=page_size)
             if strict:
                 _check_query_page(batch, meta, page, seen)
+                expected_total = _merge_query_total(expected_total, meta)
             if not batch:
                 if strict:
-                    _check_query_total(meta, len(seen))
+                    _check_query_total(meta, len(seen), expected_total)
                 return
             fresh = [t for t in batch if t.id not in seen]
             if not fresh:
@@ -1083,7 +1097,7 @@ class ParaTranzClient:
             page_count = meta.get("pageCount")
             if (page >= page_count if page_count is not None else len(batch) < page_size):
                 if strict:
-                    _check_query_total(meta, len(seen))
+                    _check_query_total(meta, len(seen), expected_total)
                 return
             page += 1
         if strict:

@@ -8,7 +8,9 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -18,21 +20,22 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
-from .cli_extract import extract, extractors, validate_extraction
-from .client import ParaTranzError
-from .config import DEFAULT_CONFIG, default_state_dir
-from .cli_context import _ctx, _emit, console
+from .cli_context import CLI_EXIT_EXCEPTIONS, _ctx, _emit, console
+from .cli_extract import extract, extractions, extractors, validate_extraction
 from .cli_harness import harness, translation
 from .cli_translate import translate_with_provider
+from .client import ParaTranzError
+from .config import DEFAULT_CONFIG, default_state_dir
 from .llm import UnavailableLLM
 from .models import STAGE_ZH
-from .project_memory import counters
 from .pipelines import (
     GlossaryPipeline,
     PlanPipeline,
     ReviewPipeline,
     StyleGuidePipeline,
 )
+from .project_memory import counters
+from .server.redact import redact
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -49,7 +52,27 @@ app.add_typer(harness)
 # 进度/诊断走 stderr：`--json` 的 stdout 必须保持是纯 JSON，方便上层编排解析
 err_console = Console(stderr=True)
 
+
+@contextmanager
+def _guard(ctx, as_json: bool):
+    """命令级异常兜底：转成结构化 JSON/脱敏文本，不把 traceback 和原始报错泄给上层。
+
+    放行 typer/click 的 Exit，避免把我们主动抛出的退出码误当成业务异常吞掉。
+    """
+    try:
+        yield
+    except CLI_EXIT_EXCEPTIONS:
+        raise
+    except Exception as exc:  # CLI 边界必须兜底成机器可读结果
+        message = ctx.redact(str(exc))
+        if as_json:
+            _emit({"ok": False, "error": message}, True)
+        else:
+            err_console.print(message, style="red", markup=False)
+        raise typer.Exit(2 if isinstance(exc, ValueError) else 1) from exc
+
 app.command("extractors")(extractors)
+app.command("extractions")(extractions)
 app.command("extract")(extract)
 app.command("validate-extraction")(validate_extraction)
 
@@ -179,58 +202,63 @@ def doctor(
 ) -> None:
     """体检：Token、项目、权限、平台能力开关。"""
     ctx = _ctx(config, mock, as_json=as_json, platform=False)
-    report: dict = {"ok": True, "checks": []}
+    try:
+        with _guard(ctx, as_json):
+            report: dict = {"ok": True, "checks": []}
 
-    def check(name: str, ok: bool, detail: str = "") -> None:
-        report["checks"].append({"name": name, "ok": ok, "detail": detail})
-        if not ok:
-            report["ok"] = False
+            def check(name: str, ok: bool, detail: str = "") -> None:
+                report["checks"].append({"name": name, "ok": ok, "detail": detail})
+                if not ok:
+                    report["ok"] = False
 
-    check("config", True, f"project.id={ctx.cfg.project.id}")
-    if mock:
-        check("token", True, "mock 模式跳过")
-    else:
-        check("token", bool(ctx.cfg.api.token), "已配置" if ctx.cfg.api.token else "缺失")
-    llm = ctx.llm_for("translate")
-    check("llm", llm.available(), ctx.redact(llm.message if isinstance(llm, UnavailableLLM) else llm.name))
-    report["config_path"] = str(ctx.source)
+            check("config", True, f"project.id={ctx.cfg.project.id}")
+            if mock:
+                check("token", True, "mock 模式跳过")
+            else:
+                check("token", bool(ctx.cfg.api.token), "已配置" if ctx.cfg.api.token else "缺失")
+            llm = ctx.llm_for("translate")
+            check("llm", llm.available(), ctx.redact(llm.message if isinstance(llm, UnavailableLLM) else llm.name))
+            report["config_path"] = str(ctx.source)
 
-    if not mock and ctx.cfg.api.token and ctx.cfg.project.id:
-        try:
-            info = ctx.client.get_project()
-            report["project"] = info.model_dump()
-            check("api", True, f"{info.name}（{info.source}→{info.dest}）")
-            check("task_feature", bool(info.extra.get("task")),
-                  "已开启，可自动分派任务" if info.extra.get("task") else "未开启（extra.task=false），plan 会失败")
-            check("api_edit", not bool(info.extra.get("disableApiEdit")),
-                  "允许 API 写入" if not info.extra.get("disableApiEdit") else "项目禁止非管理员 API 写入")
-            check("review_mode", True, f"校对等级 {info.review_mode}")
-            try:
-                members = ctx.client.list_members()
-                report["members"] = len(members)
-                check("members", True, f"{len(members)} 名成员")
-            except Exception as exc:  # noqa: BLE001
-                check("members", False, str(exc)[:120])
-        except ParaTranzError as exc:
-            check("api", False, str(exc))
-    elif mock:
-        check("api", True, "mock 模式跳过")
+            if not mock and ctx.cfg.api.token and ctx.cfg.project.id:
+                try:
+                    info = ctx.client.get_project()
+                    report["project"] = info.model_dump()
+                    check("api", True, f"{info.name}（{info.source}→{info.dest}）")
+                    check("task_feature", bool(info.extra.get("task")),
+                          "已开启，可自动分派任务" if info.extra.get("task") else "未开启（extra.task=false），plan 会失败")
+                    check("api_edit", not bool(info.extra.get("disableApiEdit")),
+                          "允许 API 写入" if not info.extra.get("disableApiEdit") else "项目禁止非管理员 API 写入")
+                    check("review_mode", True, f"校对等级 {info.review_mode}")
+                    try:
+                        members = ctx.client.list_members()
+                        report["members"] = len(members)
+                        check("members", True, f"{len(members)} 名成员")
+                    except CLI_EXIT_EXCEPTIONS:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        check("members", False, ctx.redact(str(exc))[:120])
+                except ParaTranzError as exc:
+                    check("api", False, ctx.redact(str(exc)))
+            elif mock:
+                check("api", True, "mock 模式跳过")
 
-    check("state", True, str(ctx.cfg.state_path))
+            check("state", True, str(ctx.cfg.state_path))
 
-    if as_json:
-        _emit(report, True)
-    else:
-        t = Table(title="ptz doctor")
-        t.add_column("检查项")
-        t.add_column("结果")
-        t.add_column("说明")
-        for c in report["checks"]:
-            t.add_row(c["name"], "[green]OK[/green]" if c["ok"] else "[red]FAIL[/red]", c["detail"])
-        console.print(t)
-    ctx.close()
-    if not report["ok"]:
-        raise typer.Exit(1)
+            if as_json:
+                _emit(report, True)
+            else:
+                t = Table(title="ptz doctor")
+                t.add_column("检查项")
+                t.add_column("结果")
+                t.add_column("说明")
+                for c in report["checks"]:
+                    t.add_row(c["name"], "[green]OK[/green]" if c["ok"] else "[red]FAIL[/red]", c["detail"])
+                console.print(t)
+            if not report["ok"]:
+                raise typer.Exit(1)
+    finally:
+        ctx.close()
 
 
 @app.command()
@@ -241,72 +269,76 @@ def status(
 ) -> None:
     """项目进度概览：文件、状态分布、任务、术语、本地 TM。"""
     ctx = _ctx(config, mock, as_json=as_json)
-    info = ctx.client.get_project()
-    files = ctx.client.list_files()
-
-    total = sum(f.total for f in files)
-    translated = sum(f.translated for f in files)
-    checked = sum(f.checked for f in files)
-    reviewed = sum(f.reviewed for f in files)
-    words = sum(f.words for f in files)
-
-    stage_counts: dict[int, int] = {}
-    for st in (0, 1, 2, 3, 5):
-        try:
-            n = sum(1 for _ in ctx.client.iter_strings(stage=st, page_size=500))
-            stage_counts[st] = n
-        except ParaTranzError:
-            stage_counts[st] = -1
-
-    tasks: list = []
     try:
-        # 跨页取全：`page_size=100` 单页长度当「任务总数」在任务多的项目上会说谎
-        tasks = list(ctx.client.iter_tasks(page_size=100))
-    except ParaTranzError:
-        pass
+        with _guard(ctx, as_json):
+            info = ctx.client.get_project()
+            files = ctx.client.list_files()
 
-    terms = 0
-    try:
-        terms = sum(1 for _ in ctx.client.iter_terms())
-    except ParaTranzError:
-        pass
+            total = sum(f.total for f in files)
+            translated = sum(f.translated for f in files)
+            checked = sum(f.checked for f in files)
+            reviewed = sum(f.reviewed for f in files)
+            words = sum(f.words for f in files)
 
-    data = {
-        "project": info.name,
-        "files": len(files),
-        "total": total,
-        "translated": translated,
-        "checked": checked,
-        "reviewed": reviewed,
-        "words": words,
-        "progress": round(translated / total * 100, 1) if total else 0.0,
-        "stages": {STAGE_ZH.get(k, str(k)): v for k, v in stage_counts.items()},
-        "tasks": {"total": len(tasks), "open": sum(1 for t in tasks if t.status == 0)},
-        "terms": terms,
-        "local_tm": ctx.store.tm_size(),
-        "ledger": {
-            p: ctx.store.ledger_stats(p, project=ctx.client.project_id)
-            for p in ("plan", "translate", "review", "glossary", "styleguide")
-        },
-    }
+            stage_counts: dict[int, int] = {}
+            for st in (0, 1, 2, 3, 5):
+                try:
+                    n = sum(1 for _ in ctx.client.iter_strings(stage=st, page_size=500))
+                    stage_counts[st] = n
+                except ParaTranzError:
+                    stage_counts[st] = -1
 
-    if as_json:
-        _emit(data, True)
-    else:
-        console.print(Panel(
-            f"[bold]{info.name}[/bold]（{info.source} → {info.dest}）\n"
-            f"文件 {len(files)} · 词条 {total} · 词数 {words}\n"
-            f"已翻译 {translated}（{data['progress']}%）· 已检查 {checked} · 已审核 {reviewed}\n"
-            f"任务 {len(tasks)}（进行中 {data['tasks']['open']}）· 术语 {terms} 条 · 本地 TM {ctx.store.tm_size()} 条",
-            title="项目状态",
-        ))
-        t = Table(title="词条状态分布")
-        t.add_column("状态")
-        t.add_column("数量", justify="right")
-        for st, n in stage_counts.items():
-            t.add_row(STAGE_ZH.get(st, str(st)), "—" if n < 0 else str(n))
-        console.print(t)
-    ctx.close()
+            tasks: list = []
+            try:
+                # 跨页取全：`page_size=100` 单页长度当「任务总数」在任务多的项目上会说谎
+                tasks = list(ctx.client.iter_tasks(page_size=100))
+            except ParaTranzError:
+                pass
+
+            terms = 0
+            try:
+                terms = sum(1 for _ in ctx.client.iter_terms())
+            except ParaTranzError:
+                pass
+
+            data = {
+                "ok": True,
+                "project": info.name,
+                "files": len(files),
+                "total": total,
+                "translated": translated,
+                "checked": checked,
+                "reviewed": reviewed,
+                "words": words,
+                "progress": round(translated / total * 100, 1) if total else 0.0,
+                "stages": {STAGE_ZH.get(k, str(k)): v for k, v in stage_counts.items()},
+                "tasks": {"total": len(tasks), "open": sum(1 for t in tasks if t.status == 0)},
+                "terms": terms,
+                "local_tm": ctx.store.tm_size(),
+                "ledger": {
+                    p: ctx.store.ledger_stats(p, project=ctx.client.project_id)
+                    for p in ("plan", "translate", "review", "glossary", "styleguide")
+                },
+            }
+
+            if as_json:
+                _emit(data, True)
+            else:
+                console.print(Panel(
+                    f"[bold]{info.name}[/bold]（{info.source} → {info.dest}）\n"
+                    f"文件 {len(files)} · 词条 {total} · 词数 {words}\n"
+                    f"已翻译 {translated}（{data['progress']}%）· 已检查 {checked} · 已审核 {reviewed}\n"
+                    f"任务 {len(tasks)}（进行中 {data['tasks']['open']}）· 术语 {terms} 条 · 本地 TM {ctx.store.tm_size()} 条",
+                    title="项目状态",
+                ))
+                t = Table(title="词条状态分布")
+                t.add_column("状态")
+                t.add_column("数量", justify="right")
+                for st, n in stage_counts.items():
+                    t.add_row(STAGE_ZH.get(st, str(st)), "—" if n < 0 else str(n))
+                console.print(t)
+    finally:
+        ctx.close()
 
 
 @app.command()
@@ -318,44 +350,44 @@ def plan(
 ) -> None:
     """自动编写并分派翻译任务。"""
     ctx = _ctx(config, mock, as_json=as_json)
-    pipe = PlanPipeline(ctx.client, ctx.cfg, ctx.store)
-    planned = pipe.build_plan()
-
-    if not as_json:
-        if not planned:
-            console.print("[green]没有待分派的内容[/green]（所有文件都已翻译）")
-        else:
-            t = Table(title=f"分派计划（{len(planned)} 个任务）")
-            t.add_column("#", justify="right")
-            t.add_column("标题")
-            t.add_column("词条", justify="right")
-            t.add_column("模式")
-            for i, p in enumerate(planned, 1):
-                t.add_row(str(i), p.title, str(p.strings), "文件模式" if p.mode == 1 else "词条模式")
-            console.print(t)
-            console.print(Panel(planned[0].content, title="首个任务说明预览", border_style="dim"))
-
     try:
-        created = pipe.execute(planned, dry_run=dry_run)
-    except RuntimeError as exc:  # 项目未开启任务功能
-        err_console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1) from exc
-    if as_json:
-        # `created` 必须在 execute 之后报：以前写死 0 且在 execute 之前 emit，
-        # 真建了 N 个任务也报 0 —— 编排层会据此重复调用，平台上就多出一整套重复任务。
-        _emit(
-            {
-                "planned": [p.summary() for p in planned],
-                "created": len(created),
-                "dry_run": dry_run,
-            },
-            True,
-        )
-    elif dry_run:
-        console.print("[yellow]dry-run：未创建任务[/yellow]，加 --yes 执行")
-    else:
-        console.print(f"[green]已创建 {len(created)} 个任务[/green]")
-    ctx.close()
+        with _guard(ctx, as_json):
+            pipe = PlanPipeline(ctx.client, ctx.cfg, ctx.store)
+            planned = pipe.build_plan()
+
+            if not as_json:
+                if not planned:
+                    console.print("[green]没有待分派的内容[/green]（所有文件都已翻译）")
+                else:
+                    t = Table(title=f"分派计划（{len(planned)} 个任务）")
+                    t.add_column("#", justify="right")
+                    t.add_column("标题")
+                    t.add_column("词条", justify="right")
+                    t.add_column("模式")
+                    for i, p in enumerate(planned, 1):
+                        t.add_row(str(i), p.title, str(p.strings), "文件模式" if p.mode == 1 else "词条模式")
+                    console.print(t)
+                    console.print(Panel(planned[0].content, title="首个任务说明预览", border_style="dim"))
+
+            created = pipe.execute(planned, dry_run=dry_run)
+            if as_json:
+                # `created` 必须在 execute 之后报：以前写死 0 且在 execute 之前 emit，
+                # 真建了 N 个任务也报 0 —— 编排层会据此重复调用，平台上就多出一整套重复任务。
+                _emit(
+                    {
+                        "ok": True,
+                        "planned": [p.summary() for p in planned],
+                        "created": len(created),
+                        "dry_run": dry_run,
+                    },
+                    True,
+                )
+            elif dry_run:
+                console.print("[yellow]dry-run：未创建任务[/yellow]，加 --yes 执行")
+            else:
+                console.print(f"[green]已创建 {len(created)} 个任务[/green]")
+    finally:
+        ctx.close()
 
 
 app.add_typer(translation, name="translate")
@@ -436,39 +468,45 @@ def review(
 ) -> None:
     """校对：确定性 QA + LLM 二审，通过→已检查，打回→有疑问。"""
     ctx = _ctx(config, mock, as_json=as_json)
+    try:
+        with _guard(ctx, as_json):
 
-    def _progress(msg: str) -> None:
-        # 打到 stderr：--json 的 stdout 必须保持是纯 JSON，上层还要解析
-        err_console.print(f"[dim]· {msg}[/dim]")
+            def _progress(msg: str) -> None:
+                # 打到 stderr：--json 的 stdout 必须保持是纯 JSON，上层还要解析
+                err_console.print(f"[dim]· {msg}[/dim]")
 
-    with ctx.model_step("review") as job_id:
-        pipe = ctx.pipeline("review", ReviewPipeline, job_id=job_id, log=None if as_json else _progress)
-        stats = pipe.run(task=task, limit=ctx.run_limit(limit), dry_run=dry_run,
-                         include_disputed=include_disputed)
+            with ctx.model_step("review") as job_id:
+                pipe = ctx.pipeline("review", ReviewPipeline, job_id=job_id, log=None if as_json else _progress)
+                stats = pipe.run(task=task, limit=ctx.run_limit(limit), dry_run=dry_run,
+                                 include_disputed=include_disputed)
 
-    if as_json:
-        _emit({**counters(stats.as_dict()), "dry_run": dry_run}, True)
-    else:
-        t = Table(title="校对结果")
-        t.add_column("指标")
-        t.add_column("值", justify="right")
-        for k, v in stats.as_dict().items():
-            t.add_row(k, str(v))
-        console.print(t)
-        if stats.samples:
-            console.print(Panel(
-                "\n".join(
-                    f"#{s['id']} [{s['stage']}] {s['original'][:50]!r} → {s['translation'][:50]!r}"
-                    + (f"\n    {s.get('reason') or ''}" if s.get("reason") else "")
-                    + (f"\n    {[i['message'] for i in s.get('issues', [])][:2]}" if s.get("issues") else "")
-                    for s in stats.samples[:10]
-                ),
-                title="打回样例",
-                border_style="yellow",
-            ))
-        if dry_run:
-            console.print("[yellow]dry-run：未修改 stage[/yellow]，加 --yes 执行")
-    ctx.close()
+            ok = not (stats.errors or stats.failed_batches)
+            if as_json:
+                _emit({**counters(stats.as_dict()), "dry_run": dry_run, "ok": ok}, True)
+            else:
+                t = Table(title="校对结果")
+                t.add_column("指标")
+                t.add_column("值", justify="right")
+                for k, v in stats.as_dict().items():
+                    t.add_row(k, str(v))
+                console.print(t)
+                if stats.samples:
+                    console.print(Panel(
+                        "\n".join(
+                            f"#{s['id']} [{s['stage']}] {s['original'][:50]!r} → {s['translation'][:50]!r}"
+                            + (f"\n    {s.get('reason') or ''}" if s.get("reason") else "")
+                            + (f"\n    {[i['message'] for i in s.get('issues', [])][:2]}" if s.get("issues") else "")
+                            for s in stats.samples[:10]
+                        ),
+                        title="打回样例",
+                        border_style="yellow",
+                    ))
+                if dry_run:
+                    console.print("[yellow]dry-run：未修改 stage[/yellow]，加 --yes 执行")
+            if not ok:
+                raise typer.Exit(1)
+    finally:
+        ctx.close()
 
 
 @app.command()
@@ -482,28 +520,31 @@ def glossary(
 ) -> None:
     """整理并发布术语表。"""
     ctx = _ctx(config, mock, as_json=as_json)
-    with ctx.model_step("glossary"):
-        pipe = ctx.pipeline("glossary", GlossaryPipeline)
-        candidates = pipe.build()
-    md = pipe.to_markdown(candidates)
+    try:
+        with _guard(ctx, as_json):
+            with ctx.model_step("glossary"):
+                pipe = ctx.pipeline("glossary", GlossaryPipeline)
+                candidates = pipe.build()
+            md = pipe.to_markdown(candidates)
 
-    if out:
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_text(md, encoding="utf-8")
-        # --json 时 stdout 必须是纯 JSON：这行提示改走 stderr
-        if not as_json:
-            err_console.print(f"[green]候选表已写入[/green] {out}")
+            if out:
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                Path(out).write_text(md, encoding="utf-8")
+                # --json 时 stdout 必须是纯 JSON：这行提示改走 stderr
+                if not as_json:
+                    err_console.print(f"[green]候选表已写入[/green] {out}")
 
-    result = pipe.publish(candidates, dry_run=dry_run, overwrite=overwrite)
-    if as_json:
-        _emit({"candidates": len(candidates), "dry_run": dry_run, **counters(result)}, True)
-    else:
-        console.print(Panel(md or "（无候选）", title=f"术语候选 {len(candidates)} 条", border_style="dim"))
-        console.print(
-            f"提交 {result['submitted']} 条，跳过 {result['skipped']} 条"
-            + ("（dry-run，未写入）" if result["dry_run"] else "")
-        )
-    ctx.close()
+            result = pipe.publish(candidates, dry_run=dry_run, overwrite=overwrite)
+            if as_json:
+                _emit({"ok": True, "candidates": len(candidates), "dry_run": dry_run, **counters(result)}, True)
+            else:
+                console.print(Panel(md or "（无候选）", title=f"术语候选 {len(candidates)} 条", border_style="dim"))
+                console.print(
+                    f"提交 {result['submitted']} 条，跳过 {result['skipped']} 条"
+                    + ("（dry-run，未写入）" if result["dry_run"] else "")
+                )
+    finally:
+        ctx.close()
 
 
 @app.command()
@@ -517,37 +558,40 @@ def styleguide(
 ) -> None:
     """生成汉化规范并发布为项目公告。"""
     ctx = _ctx(config, mock, as_json=as_json)
-    if no_llm:
-        pipe = ctx.pipeline("styleguide", StyleGuidePipeline)
-        md = pipe.build(with_llm=False)
-    else:
-        with ctx.model_step("styleguide"):
-            pipe = ctx.pipeline("styleguide", StyleGuidePipeline)
-            md = pipe.build()
+    try:
+        with _guard(ctx, as_json):
+            if no_llm:
+                pipe = ctx.pipeline("styleguide", StyleGuidePipeline)
+                md = pipe.build(with_llm=False)
+            else:
+                with ctx.model_step("styleguide"):
+                    pipe = ctx.pipeline("styleguide", StyleGuidePipeline)
+                    md = pipe.build()
 
-    if out:
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_text(md, encoding="utf-8")
-        # --json 时 stdout 必须是纯 JSON：这行提示改走 stderr
-        if not as_json:
-            err_console.print(f"[green]规范已写入[/green] {out}")
+            if out:
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                Path(out).write_text(md, encoding="utf-8")
+                # --json 时 stdout 必须是纯 JSON：这行提示改走 stderr
+                if not as_json:
+                    err_console.print(f"[green]规范已写入[/green] {out}")
 
-    result = pipe.publish(md, dry_run=dry_run)
-    if as_json:
-        _emit({"dry_run": dry_run, "action": result["action"], "characters": len(md)}, True)
-    else:
-        console.print(Panel(md[:2500] + ("\n…（已截断）" if len(md) > 2500 else ""),
-                            title="汉化规范预览", border_style="dim"))
-        console.print(
-            f"公告 {result['action']}：{result['title']}"
-            + ("（dry-run，未发布）" if result["dry_run"] else f"（id={result.get('id')}）")
-        )
-    ctx.close()
+            result = pipe.publish(md, dry_run=dry_run)
+            if as_json:
+                _emit({"ok": True, "dry_run": dry_run, "action": result["action"], "characters": len(md)}, True)
+            else:
+                console.print(Panel(md[:2500] + ("\n…（已截断）" if len(md) > 2500 else ""),
+                                    title="汉化规范预览", border_style="dim"))
+                console.print(
+                    f"公告 {result['action']}：{result['title']}"
+                    + ("（dry-run，未发布）" if result["dry_run"] else f"（id={result.get('id')}）")
+                )
+    finally:
+        ctx.close()
 
 
 @app.command()
 def writeback(
-    extraction_id: str = typer.Argument(..., help="提取记录 id（ptz status 或 WebUI 提取页可见）"),
+    extraction_id: str = typer.Argument(..., help="提取记录 id（ptz extractions 或 WebUI 提取页可见）"),
     config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     min_stage: int = typer.Option(3, "--min-stage", help="译文门槛：1 已翻译 / 3 已检查 / 5 已审核"),
     out_dir: str = typer.Option("", "--out-dir", help="输出目录，空=游戏目录旁的 <游戏目录>_cn"),
@@ -569,73 +613,75 @@ def writeback(
     from paratranz_agent.writeback import WritebackError, run_writeback
 
     ctx = _ctx(config, mock, as_json=as_json)
-
-    def _progress(msg: str) -> None:
-        err_console.print(f"[dim]· {msg}[/dim]")
-
-    only_files = [s.strip() for s in only.split(",") if s.strip()]
-    eff_ph: bool | str = placeholder_mode.strip() if placeholder_mode.strip() else check_placeholders
     try:
-        rep = run_writeback(
-            client=ctx.client,
-            state_dir=ctx.cfg.state_path,
-            job_id=extraction_id,
-            min_stage=min_stage,
-            out_dir=out_dir,
-            mode=mode,
-            in_place=in_place,
-            dry_run=dry_run,
-            platform_file=platform_file or None,
-            only_files=only_files,
-            special_dir=special_dir,
-            check_placeholders=eff_ph,
-            syntax_check=syntax_check,
-            log=_progress,
-        )
-    except (WritebackError, ParaTranzError, OSError, ValueError) as exc:
-        msg = ctx.redact(str(exc))
-        if as_json:
-            _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
-        else:
-            err_console.print(msg, style="red", markup=False)
-        ctx.close()
-        raise typer.Exit(2) from exc
+        def _progress(msg: str) -> None:
+            err_console.print(f"[dim]· {msg}[/dim]")
 
-    data = rep.as_dict()
-    data["ok"] = not (rep.failed_files or rep.errors or rep.pulled_truncated)
-    if as_json:
-        _emit(data, True)
-    else:
-        t = Table(title="回写结果")
-        t.add_column("指标")
-        t.add_column("值", justify="right")
-        for k in (
-            "min_stage", "mode", "entries", "pulled", "skipped_stage",
-            "skipped_disputed", "skipped_empty", "skipped_placeholder",
-            "skipped_no_original", "skipped_untracked", "files", "copied",
-            "special_copied", "written",
-            "mismatched", "missing", "unsupported", "failed_files",
-        ):
-            t.add_row(k, str(data[k]))
-        console.print(t)
-        console.print(f"输出目录：{data['out_dir']}" + ("（预览，未落盘）" if dry_run else ""))
-        if data["mode"] == "mirror" and data["copied"]:
-            console.print(f"[dim]整包镜像：{data['copied']} 个未改动文件已原样复制[/dim]")
-        if data["backup_dir"]:
-            console.print(f"备份目录：{data['backup_dir']}")
-        if data["details"]:
-            console.print(Panel(
-                "\n".join(f"[{d['kind']}] {d['key']}\n    {d['reason']}" for d in data["details"][:12]),
-                title="问题明细（最多显示 12 条）",
-                border_style="yellow",
-            ))
-        if dry_run:
-            console.print("[yellow]dry-run：未写入任何文件[/yellow]，加 --yes 执行")
-        for message in rep.errors:
-            err_console.print(message, style="red", markup=False)
-    ctx.close()
-    if not data["ok"]:
-        raise typer.Exit(1)
+        only_files = [s.strip() for s in only.split(",") if s.strip()]
+        eff_ph: bool | str = placeholder_mode.strip() if placeholder_mode.strip() else check_placeholders
+        try:
+            rep = run_writeback(
+                client=ctx.client,
+                state_dir=ctx.cfg.state_path,
+                job_id=extraction_id,
+                min_stage=min_stage,
+                out_dir=out_dir,
+                mode=mode,
+                in_place=in_place,
+                dry_run=dry_run,
+                platform_file=platform_file or None,
+                only_files=only_files,
+                special_dir=special_dir,
+                check_placeholders=eff_ph,
+                syntax_check=syntax_check,
+                log=_progress,
+            )
+        except CLI_EXIT_EXCEPTIONS:
+            raise
+        except (WritebackError, ParaTranzError, OSError, ValueError, sqlite3.Error) as exc:
+            msg = ctx.redact(str(exc))
+            if as_json:
+                _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
+            else:
+                err_console.print(msg, style="red", markup=False)
+            raise typer.Exit(2) from exc
+
+        data = rep.as_dict()
+        data["ok"] = not (rep.failed_files or rep.errors or rep.pulled_truncated)
+        if as_json:
+            _emit(data, True)
+        else:
+            t = Table(title="回写结果")
+            t.add_column("指标")
+            t.add_column("值", justify="right")
+            for k in (
+                "min_stage", "mode", "entries", "pulled", "skipped_stage",
+                "skipped_disputed", "skipped_empty", "skipped_placeholder",
+                "skipped_no_original", "skipped_untracked", "files", "copied",
+                "special_copied", "written",
+                "mismatched", "missing", "unsupported", "failed_files",
+            ):
+                t.add_row(k, str(data[k]))
+            console.print(t)
+            console.print(f"输出目录：{data['out_dir']}" + ("（预览，未落盘）" if dry_run else ""))
+            if data["mode"] == "mirror" and data["copied"]:
+                console.print(f"[dim]整包镜像：{data['copied']} 个未改动文件已原样复制[/dim]")
+            if data["backup_dir"]:
+                console.print(f"备份目录：{data['backup_dir']}")
+            if data["details"]:
+                console.print(Panel(
+                    "\n".join(f"[{d['kind']}] {d['key']}\n    {d['reason']}" for d in data["details"][:12]),
+                    title="问题明细（最多显示 12 条）",
+                    border_style="yellow",
+                ))
+            if dry_run:
+                console.print("[yellow]dry-run：未写入任何文件[/yellow]，加 --yes 执行")
+            for message in rep.errors:
+                err_console.print(message, style="red", markup=False)
+        if not data["ok"]:
+            raise typer.Exit(1)
+    finally:
+        ctx.close()
 
 
 @app.command()
@@ -664,6 +710,8 @@ def run(
             planned = pipe.build_plan()
             try:
                 created = pipe.execute(planned, dry_run=dry_run)
+            except CLI_EXIT_EXCEPTIONS:
+                raise
             except RuntimeError as exc:  # 任务功能未开启：不阻断后续步骤
                 created = []
                 report.setdefault("warnings", []).append(ctx.redact(str(exc))[:240])
@@ -699,7 +747,9 @@ def run(
             with ctx.model_step("styleguide"):
                 res = ctx.pipeline("styleguide", StyleGuidePipeline).publish(dry_run=dry_run)
             report["stages"]["styleguide"] = {"action": res["action"]}
-    except (OSError, RuntimeError, ValueError) as exc:
+    except CLI_EXIT_EXCEPTIONS:
+        raise
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         report["error"] = ctx.redact(str(exc))[:240]
         exit_code = 1
     finally:
@@ -804,6 +854,8 @@ def watch(
                 if not round_report["actions"]:
                     emit("  无事可做，等待下一轮")
 
+            except CLI_EXIT_EXCEPTIONS:
+                raise
             except Exception as exc:  # noqa: BLE001 - 单轮失败仍能输出本轮摘要
                 msg = ctx.redact(str(exc))[:240]
                 emit("  本轮失败 " + msg)
@@ -842,49 +894,50 @@ def project_version_cmd(
 ) -> None:
     """读取或更新 ParaTranz 项目设置中的游戏版本与项目版本号。"""
     ctx = _ctx(config, mock, as_json=as_json)
-    info = ctx.client.get_project()
-    before = {"game_version": info.game_version, "project_version": info.project_version}
-    if game is None and project is None:
-        out = {"ok": True, "updated": False, "before": before, "after": before}
-        if as_json:
-            _emit(out, True)
-        else:
-            console.print(
-                f"项目 [bold]{info.name}[/bold]（#{info.id}）："
-                f"游戏版本 = [cyan]{before['game_version'] or '（未设置）'}[/cyan]，"
-                f"项目版本 = [cyan]{before['project_version'] or '（未设置）'}[/cyan]"
-            )
-        ctx.close()
-        return
+    try:
+        with _guard(ctx, as_json):
+            info = ctx.client.get_project()
+            before = {"game_version": info.game_version, "project_version": info.project_version}
+            if game is None and project is None:
+                out = {"ok": True, "updated": False, "before": before, "after": before}
+                if as_json:
+                    _emit(out, True)
+                else:
+                    console.print(
+                        f"项目 [bold]{info.name}[/bold]（#{info.id}）："
+                        f"游戏版本 = [cyan]{before['game_version'] or '（未设置）'}[/cyan]，"
+                        f"项目版本 = [cyan]{before['project_version'] or '（未设置）'}[/cyan]"
+                    )
+                return
 
-    planned = {
-        "game_version": game.strip() if game is not None else before["game_version"],
-        "project_version": project.strip() if project is not None else before["project_version"],
-    }
-    if dry_run:
-        out = {"ok": True, "updated": False, "dry_run": True, "before": before, "after": planned}
-        if as_json:
-            _emit(out, True)
-        else:
-            console.print(
-                f"[yellow]dry-run[/yellow] 将更新版本："
-                f"游戏版本 {before['game_version'] or '(空)'} → {planned['game_version'] or '(空)'}，"
-                f"项目版本 {before['project_version'] or '(空)'} → {planned['project_version'] or '(空)'}（加 --yes 生效）"
-            )
-        ctx.close()
-        return
+            planned = {
+                "game_version": game.strip() if game is not None else before["game_version"],
+                "project_version": project.strip() if project is not None else before["project_version"],
+            }
+            if dry_run:
+                out = {"ok": True, "updated": False, "dry_run": True, "before": before, "after": planned}
+                if as_json:
+                    _emit(out, True)
+                else:
+                    console.print(
+                        f"[yellow]dry-run[/yellow] 将更新版本："
+                        f"游戏版本 {before['game_version'] or '(空)'} → {planned['game_version'] or '(空)'}，"
+                        f"项目版本 {before['project_version'] or '(空)'} → {planned['project_version'] or '(空)'}（加 --yes 生效）"
+                    )
+                return
 
-    updated = ctx.client.update_project_version(game_version=game, project_version=project)
-    after = {"game_version": updated.game_version, "project_version": updated.project_version}
-    out = {"ok": True, "updated": True, "dry_run": False, "before": before, "after": after}
-    if as_json:
-        _emit(out, True)
-    else:
-        console.print(
-            f"[green]已更新[/green] 游戏版本={after['game_version'] or '(空)'}，"
-            f"项目版本={after['project_version'] or '(空)'}"
-        )
-    ctx.close()
+            updated = ctx.client.update_project_version(game_version=game, project_version=project)
+            after = {"game_version": updated.game_version, "project_version": updated.project_version}
+            out = {"ok": True, "updated": True, "dry_run": False, "before": before, "after": after}
+            if as_json:
+                _emit(out, True)
+            else:
+                console.print(
+                    f"[green]已更新[/green] 游戏版本={after['game_version'] or '(空)'}，"
+                    f"项目版本={after['project_version'] or '(空)'}"
+                )
+    finally:
+        ctx.close()
 
 
 @app.command("sync-extraction")
@@ -936,14 +989,17 @@ def sync_extraction_cmd(
             dry_run=dry_run,
             log=(None if as_json else lambda m, lv: err_console.print(f"[{lv}] {m}")),
         )
-    except Exception as exc:  # noqa: BLE001
-        ctx.close()
+    except CLI_EXIT_EXCEPTIONS:
+        raise
+    except Exception as exc:
         msg = ctx.redact(str(exc))
         if as_json:
             _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
         else:
             err_console.print(f"同步失败：{msg}", style="red", markup=False)
         raise typer.Exit(1) from exc
+    finally:
+        ctx.close()
 
     if as_json:
         _emit(res, True)
@@ -956,12 +1012,11 @@ def sync_extraction_cmd(
             f"原文变更 {t.get('strings_changed_original', 0)} · 消失词条 {t.get('strings_removed', 0)} · "
             f"无损迁移 {t.get('strings_migrated', 0)}"
         )
-        if dry_run:
+        if dry_run and res.get("ok") is not False:
             console.print("[yellow]dry-run 未改动平台，确认无误后加 --yes 执行[/yellow]")
-        elif not res.get("ok", True):
+        elif res.get("ok") is False:
             console.print(f"[red]同步存在 {res.get('failed_count', 0)} 项失败，请检查上述日志[/red]")
-    ctx.close()
-    if not dry_run and not res.get("ok", True):
+    if res.get("ok") is False:
         raise typer.Exit(1)
 
 
@@ -982,32 +1037,39 @@ def sync_tm_cmd(
     file_list = [p.strip() for raw in (files or []) for p in raw.split(",") if p.strip()] or None
     ctx = _ctx(config, mock, as_json=as_json)
     try:
-        stats = sync_tm_from_platform(
-            ctx.client,
-            ctx.store,
-            min_stage=min_stage,
-            files=file_list,
-            max_items=max_items,
-            dry_run=dry_run,
-            placeholder_mode=placeholder_mode,
-            log=(None if as_json else lambda m: err_console.print(f"[dim]{m}[/dim]")),
-        )
-    except Exception as exc:  # noqa: BLE001
-        ctx.close()
-        console.print(f"[red]同步 TM 失败：{exc}[/red]")
-        raise typer.Exit(1) from exc
+        try:
+            stats = sync_tm_from_platform(
+                ctx.client,
+                ctx.store,
+                min_stage=min_stage,
+                files=file_list,
+                max_items=max_items,
+                dry_run=dry_run,
+                placeholder_mode=placeholder_mode,
+                log=(None if as_json else lambda m: err_console.print(f"[dim]{m}[/dim]")),
+            )
+        except CLI_EXIT_EXCEPTIONS:
+            raise
+        except Exception as exc:
+            msg = ctx.redact(str(exc))
+            if as_json:
+                _emit({"ok": False, "error": msg}, True)
+            else:
+                err_console.print(f"同步 TM 失败：{msg}", style="red", markup=False)
+            raise typer.Exit(2 if isinstance(exc, ValueError) else 1) from exc
 
-    if as_json:
-        _emit(stats.as_dict(), True)
-    else:
-        console.print(
-            f"{'[yellow]预览[/yellow]' if dry_run else '[green]TM 同步完成[/green]'}："
-            f"拉取 {stats.fetched} · "
-            f"{'预计入库 ' + str(stats.would_store) if dry_run else '入库 ' + str(stats.stored)} · "
-            f"已审核 {stats.stages.get('reviewed', 0)} / 已检查 {stats.stages.get('checked', 0)} / 已翻译 {stats.stages.get('translated', 0)} · "
-            f"当前项目 TM 共 {stats.tm_total} 条（高质 {stats.tm_verified} 条）"
-        )
-    ctx.close()
+        if as_json:
+            _emit({"ok": True, **stats.as_dict()}, True)
+        else:
+            console.print(
+                f"{'[yellow]预览[/yellow]' if dry_run else '[green]TM 同步完成[/green]'}："
+                f"拉取 {stats.fetched} · "
+                f"{'预计入库 ' + str(stats.would_store) if dry_run else '入库 ' + str(stats.stored)} · "
+                f"已审核 {stats.stages.get('reviewed', 0)} / 已检查 {stats.stages.get('checked', 0)} / 已翻译 {stats.stages.get('translated', 0)} · "
+                f"当前项目 TM 共 {stats.tm_total} 条（高质 {stats.tm_verified} 条）"
+            )
+    finally:
+        ctx.close()
 
 
 @app.command("self-patch")
@@ -1019,21 +1081,25 @@ def self_patch_cmd(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """管理或急救回滚 Layer 2 本地源码自修改补丁（即使 WebUI 异常也可在命令行秒恢复）。"""
+    web_msg = '旧版补丁管理需要 Web 组件：pip install -e ".[web]"'
     try:
         from .server.hub.self_patch import SelfPatchManager
     except ModuleNotFoundError as exc:
         if exc.name != "fastapi":
             raise
-        err_console.print('旧版补丁管理需要 Web 组件：pip install -e ".[web]"', markup=False)
+        if as_json:
+            _emit({"ok": False, "error": web_msg}, True)
+        else:
+            err_console.print(web_msg, markup=False)
         raise typer.Exit(2) from exc
 
-    mgr = SelfPatchManager(Path(state_dir))
     act = (action or "list").strip().lower()
     try:
+        mgr = SelfPatchManager(Path(state_dir))
         if act == "list":
             snap = mgr.status_snapshot()
             if as_json:
-                _emit(snap, True)
+                _emit({"ok": True, **snap}, True)
                 return
             patches = snap["patches"]
             if not patches:
@@ -1053,7 +1119,7 @@ def self_patch_cmd(
                 raise ValueError("diff 需要指定 patch_id")
             diff = mgr.get_patch_diff(patch_id)
             if as_json:
-                _emit({"patch_id": patch_id, "diff": diff}, True)
+                _emit({"ok": True, "patch_id": patch_id, "diff": diff}, True)
             else:
                 console.print(diff)
         elif act == "rollback":
@@ -1069,12 +1135,15 @@ def self_patch_cmd(
                 console.print(f"[green]回滚完成[/green]：{res}")
         else:
             raise ValueError(f"未知操作：{act}（支持 list / diff / rollback）")
-    except Exception as exc:  # noqa: BLE001
+    except CLI_EXIT_EXCEPTIONS:
+        raise
+    except Exception as exc:
+        msg = redact(str(exc))
         if as_json:
-            _emit({"ok": False, "error": str(exc)}, True)
+            _emit({"ok": False, "error": msg}, True)
         else:
-            console.print(f"[red]失败：{exc}[/red]")
-        raise typer.Exit(1) from exc
+            console.print(f"失败：{msg}", style="red", markup=False)
+        raise typer.Exit(2 if isinstance(exc, ValueError) else 1) from exc
 
 
 def main() -> None:  # pragma: no cover

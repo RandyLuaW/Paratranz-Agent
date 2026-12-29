@@ -2,28 +2,40 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/headless-cli]
   pull_request:
   workflow_dispatch:
 
-# 一套跑完就够：这是纯 Python 包 + 零构建前端，没有需要分平台构建的产物。
-# 之所以仍然上 windows-latest，是因为本项目大量逻辑与 Windows 路径/编码行为纠缠
-# （GBK 控制台、CRLF、反斜杠），只在 Linux 上绿过一次后再回 Windows 炸过太多次。
+# 无 Web 安装与完整开发安装使用独立任务。
+# Windows 路径、控制台编码和换行行为在原生 runner 上验证。
 
 jobs:
   headless:
-    runs-on: ubuntu-latest
+    name: Headless / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    env:
+      PYTHONIOENCODING: utf-8
+      PTZ_API_TOKEN: ""
+      PTZ_LLM_API_KEY: ""
+      OPENAI_API_KEY: ""
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: CLI without Web dependencies
-        run: |
-          python -m pip install . pytest
-          python -c "import importlib.util as u; assert not any(u.find_spec(k) for k in ('fastapi', 'starlette', 'uvicorn'))"
-          ptz extract --help
-          python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py
+          python-version: ${{ matrix.python }}
+      - name: Install base package
+        run: python -m pip install . pytest
+      - name: Verify Web dependencies are absent
+        run: python -c "import importlib.util as u; assert not any(u.find_spec(k) for k in ('fastapi', 'starlette', 'uvicorn'))"
+      - name: Verify installed CLI entry point
+        run: ptz extract --help
+      - name: Run headless tests
+        run: python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py
 
   check:
     name: ${{ matrix.os }} / py${{ matrix.python }}

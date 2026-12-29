@@ -20,7 +20,7 @@
 
 ## ✨ What This Project Is For
 
-This development branch uses the CLI by default. An external agent prepares game-specific rules and handles exceptions. The CLI runs batches and returns JSON. Local extraction and validation work offline without a web server, browser, MCP server or model credentials.
+Starting with v0.6, `ptz` is the primary interface for day-to-day localization and automation. An external agent prepares game-specific rules and handles exceptions. The CLI runs batches and can return JSON. Local extraction and validation work offline without a web server, browser, MCP server or model credentials. The WebUI remains available as an optional install.
 
 Use `ptz import-local` to create files from five-field JSON mirrors, `ptz sync-local` for incremental updates, and `ptz export-local` to deliver checked translations. All three preview by default. Query strings, terms, QA findings and local records from the CLI without starting a server. See the [mirror workflow](docs/headless.md#直接接入外部五字段工程).
 
@@ -28,13 +28,13 @@ For drafts prepared outside the CLI, run `ptz translate export-batch`, fill in e
 
 To use your configured model, preview with `ptz translate --config <settings.json>` and add `--yes` when you are ready to submit. A preview can incur model charges. Run `ptz project-memory` to find the local handoff files. See [provider translation and project handoff](docs/headless.md#api-商源翻译与项目接力) (Chinese).
 
-Try the [v0.6.0-beta.1 portable Windows package](https://github.com/RandyLuaW/Paratranz-Agent/releases/tag/v0.6.0-beta.1) with `.\ptz.bat version` in PowerShell. The package also includes `web.bat`. To install from source, use `pip install -e .` for the CLI or `pip install -e ".[web]"` to include the WebUI. See the [headless walkthrough in Chinese](docs/headless.md). The download link above still points to the stable v0.5 release.
+Start with the [headless walkthrough in Chinese](docs/headless.md). The download link above points to the current stable release. To try v0.6, choose a v0.6 package from [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases) or install from a source revision that includes the commands you need.
 
 ---
 
 ## 🚀 Features
 
-### Global Agent Hub (Harness Console & Per-Project Customization)
+### Optional WebUI (Global Agent Hub and Per-Project Customization)
 
 The **Agent Hub** view under Workbench upgrades the single-turn command box into a three-pane, multi-session Harness console supporting both native OpenAI `tools` and automatic JSON-action fallback for gateways without tool-calling support:
 
@@ -133,12 +133,12 @@ Translation and review modify remote data in batches, so failures need to be vis
 ### Option 1: Windows portable package (no programming environment required)
 
 Download `paratranz-agent-x.y.z-win64.zip` from
-[**Releases**](https://github.com/RandyLuaW/Paratranz-Agent/releases/latest), extract it to any directory (the path may contain non-ASCII characters and spaces), then:
+[**Releases**](https://github.com/RandyLuaW/Paratranz-Agent/releases/latest) and extract it to any directory. The path may contain non-ASCII characters and spaces. Run `.\ptz.bat version` in PowerShell to check the version. The headless commands below require v0.6.
 
 | File | Purpose |
 | --- | --- |
-| **`web.bat`** | Starts the visual console and opens `http://127.0.0.1:8787` in the browser |
 | **`ptz.bat`** | Command-line entry point (equivalent to `ptz`; arguments pass through unchanged, e.g. `ptz.bat status`) |
+| **`web.bat`** | Starts the optional visual console and opens `http://127.0.0.1:8787` in the browser |
 
 **No Python installation and no online dependency install required**: the archive bundles the official Python runtime and all dependencies, about 20 MB in total.
 
@@ -151,7 +151,7 @@ Download `paratranz-agent-x.y.z-win64.zip` from
 
 ```bash
 git clone https://github.com/RandyLuaW/Paratranz-Agent.git
-cd paratranz-agent
+cd Paratranz-Agent
 python -m venv .venv
 # Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
 pip install -e .
@@ -169,7 +169,9 @@ On Windows you can also double-click `web.bat` in the repository.
 
 ### Configure the project and models
 
-All configuration happens in the UI; no file editing is required:
+For headless use, run `ptz init` to create `config/agent.yaml`, fill in `project.id`, and provide the platform token through `PTZ_API_TOKEN`. Configure a model endpoint, name and credentials when a task requires a model. To reuse existing WebUI settings, pass `--config <settings.json>`. See the [configuration lookup order](docs/headless.md#harness-调用约定) (Chinese).
+
+For WebUI setup, use the Project and Models pages.
 
 1. **Project page**: enter the ParaTranz API token and the project ID, then click **Test connection**
 2. **Models page**: configure an OpenAI-compatible API (base URL, key, model name); **Fetch model list** probes it automatically
@@ -181,6 +183,8 @@ Once this is done, you can issue instructions directly on the Overview page or a
 ```bash
 ptz doctor                       # health check: token, permissions, platform capability flags
 ptz status                       # project progress overview
+ptz extractions --json           # list local extraction records and their IDs for writeback
+ptz sync-terms --dry-run --json   # preview local term cache refresh, then omit --dry-run to apply
 ptz plan --dry-run               # dry-run the plan, no writes to the platform
 ptz translate --limit 200 --yes  # translate 200 strings for real
 ptz review --yes                 # review and write the results back to stage

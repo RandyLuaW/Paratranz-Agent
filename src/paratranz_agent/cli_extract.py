@@ -49,6 +49,22 @@ def extractors(
                 "\n".join(f"{m['id']}  {m['name']}  {m['path']}" for m in items))
 
 
+def extractions(
+    limit: int = typer.Option(50, "--limit", min=1, max=500, help="最多返回多少条最近记录"),
+    config: str | None = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """列出最近的提取记录（只读本地状态，不访问平台或模型）。"""
+    with _local(config, as_json) as state:
+        rows = extraction.list_jobs(state, limit=limit)
+        message = "\n".join(
+            f"{row.get('job_id', '')}  {row.get('extractor_id', '')}  "
+            f"{row.get('status', '')}  {row.get('entries', 0)} 条  {row.get('storage_bytes', 0)} B"
+            for row in rows
+        ) or "（暂无提取记录）"
+        _output({"ok": True, "extractions": rows}, as_json, message)
+
+
 def _options(pairs: list[str]) -> dict[str, str]:
     result = {}
     for pair in pairs:

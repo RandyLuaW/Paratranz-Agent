@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 from .qa import Issue, check_names, check_placeholders, is_link_localization_false_positive, name_terms
 
@@ -783,6 +783,81 @@ class Store:
             # 会一直握着写锁，WebUI 与 CLI 同时跑时另一个进程 30 秒后拿到
             # `database is locked`。
             self.db.commit()
+
+    def term_sync_platform(
+        self,
+        terms: Sequence[dict[str, Any]],
+        *,
+        project: int = 0,
+    ) -> tuple[int, int, str]:
+        """单事务原子同步平台术语，并对本项目已移除的 `source='platform'` 术语置 stale。
+
+        调用方应先完成全量严格分页读取再调用本方法；使用 `BEGIN IMMEDIATE` 先拿写锁
+        再读取当前归属并执行更新，防止多连接并发修改词条归属时误退其他项目的术语。
+        若平台返回空表但本地存在平台术语，则拒绝清空并返回 `note='empty_platform'`。
+        """
+        now = time.time()
+        proj_str = str(int(project))
+        seen = {str(t["term"]) for t in terms}
+        with self._lock:
+            if self.db.in_transaction:  # pragma: no cover - 避免嵌套事务
+                self.db.rollback()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self.db.execute(
+                    "SELECT t.term, t.source FROM term t"
+                    " LEFT JOIN meta m ON m.k='term_project:' || t.term"
+                    " WHERE t.status='active' AND (m.v IS NULL OR m.v IN ('0', ?))",
+                    (proj_str,),
+                ).fetchall()
+                stale = [
+                    str(r["term"])
+                    for r in rows
+                    if r["source"] == "platform" and str(r["term"]) not in seen
+                ]
+                if not seen and stale:
+                    self.db.rollback()
+                    return 0, 0, "empty_platform"
+                for t in terms:
+                    term = str(t["term"])
+                    self.db.execute(
+                        "INSERT INTO term(term, translation, pos, note, variants, source, status, updated_at)"
+                        " VALUES(?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(term) DO UPDATE SET translation=excluded.translation,"
+                        " pos=excluded.pos, note=excluded.note, variants=excluded.variants,"
+                        " source=excluded.source, status=excluded.status, updated_at=excluded.updated_at",
+                        (
+                            term,
+                            str(t.get("translation") or ""),
+                            t.get("pos"),
+                            t.get("note"),
+                            json.dumps(list(t.get("variants") or ()), ensure_ascii=False),
+                            "platform",
+                            "active",
+                            now,
+                        ),
+                    )
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
+                        ("term_project:" + term, proj_str),
+                    )
+                retired = 0
+                for term in stale:
+                    cur = self.db.execute(
+                        "UPDATE term SET status='stale', updated_at=?"
+                        " WHERE term=? AND source='platform'"
+                        "   AND ("
+                        "     NOT EXISTS (SELECT 1 FROM meta m WHERE m.k='term_project:' || term.term)"
+                        "     OR EXISTS (SELECT 1 FROM meta m WHERE m.k='term_project:' || term.term AND m.v IN ('0', ?))"
+                        "   )",
+                        (now, term, proj_str),
+                    )
+                    retired += int(cur.rowcount or 0)
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+        return len(terms), retired, ""
 
     def term_all(self, *, status: str = "active", project: int | None = None) -> dict[str, dict]:
         with self._lock:

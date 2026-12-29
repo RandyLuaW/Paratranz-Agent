@@ -22,6 +22,13 @@ from .store import Store
 
 console = Console()
 
+try:
+    from click.exceptions import Exit as _ClickExit
+
+    CLI_EXIT_EXCEPTIONS: tuple[type[BaseException], ...] = (typer.Exit, _ClickExit)
+except ImportError:
+    CLI_EXIT_EXCEPTIONS = (typer.Exit,)
+
 
 def config_source(config_path: str | None) -> Path:
     if config_path is not None:

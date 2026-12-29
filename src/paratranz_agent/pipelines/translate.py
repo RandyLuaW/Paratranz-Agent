@@ -262,97 +262,15 @@ class TranslatePipeline:
 
     # ------------------------------------------------------------------ 术语
     def sync_terms_from_platform(self, *, raise_on_error: bool = True) -> dict:
-        """把平台术语表拉进本地，供 QA 与 prompt 使用。
+        """把平台术语表完整拉进本地，供 QA 与 prompt 使用（共享实现见 `term_sync.py`）。"""
+        from .term_sync import sync_terms_from_platform
 
-        返回 `{"ok": bool, "reason": str, "count": int, "retired": int}`，**不再吞异常**：
-        - `reason="forbidden"` / `"not_found"`：术语表对该成员不可见（403/404，
-          如 termsMode=1 且非成员）。这是常态而非故障，返回 ok=False 不抛，
-          且**不做任何清理**（拿不到完整表就没有差集的依据）；
-        - `reason="error"`：超时/5xx 等真失败。默认抛出（谁都别当没事发生）；
-          `raise_on_error=False` 时返回 ok=False，由调用方决定怎么处置。
-
-        同步成功后按 `source="platform"` 做差集，把平台上已删除/改名的术语
-        在本地置为 stale —— 否则 `check_terms` 会一直按旧译法报 term_violation。
-        """
-        from ..client import ParaTranzError
-
-        seen: set[str] = set()
-        n = 0
-        try:
-            for t in self.client.iter_terms():
-                self.store.term_upsert(
-                    t.term,
-                    t.translation,
-                    pos=t.pos,
-                    note=t.note,
-                    variants=t.variants,
-                    source="platform",
-                    project=self.client.project_id,
-                )
-                seen.add(t.term)
-                n += 1
-        except Exception as exc:  # noqa: BLE001 - 需要区分"不可见"与"真失败"，见 docstring
-            self.store.term_commit()
-            status = getattr(exc, "status", None) if isinstance(exc, ParaTranzError) else None
-            if status in (403, 404):
-                return {
-                    "ok": False,
-                    "reason": "forbidden" if status == 403 else "not_found",
-                    "count": n,
-                    "retired": 0,
-                }
-            if raise_on_error:
-                raise
-            return {
-                "ok": False,
-                "reason": "error",
-                "count": n,
-                "retired": 0,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-
-        self.store.term_commit()
-        retired, note = self._retire_stale_terms(seen)
-        out = {"ok": True, "reason": "ok", "count": n, "retired": retired}
-        if note:
-            out["note"] = note
-        return out
-
-    def _retire_stale_terms(self, platform_terms: set[str]) -> tuple[int, str]:
-        """把平台上已不存在的 `source="platform"` 术语置为 stale。
-
-        store 只有 `term_upsert` 没有 `term_delete`，所以退的是**状态**而不是行：
-        `term_upsert(..., status="stale")` 之后 `term_all()`（默认只取 active）
-        就查不到它，QA 与 prompt 立刻不受影响；将来平台再出现同名术语，
-        upsert 会把 status 改回 active，天然可逆。
-
-        平台返回空表但本地有平台术语时**不清理**：那多半是接口/权限异常返回了
-        空列表，批量置 stale 等于把整张术语表废掉。
-        """
-        local = self.store.term_all(project=self.client.project_id)
-        stale = [
-            term
-            for term, meta in local.items()
-            if meta.get("source") == "platform" and term not in platform_terms
-        ]
-        if not stale:
-            return 0, ""
-        if not platform_terms:
-            return 0, "empty_platform"
-        for term in stale:
-            meta = local[term]
-            self.store.term_upsert(
-                term,
-                meta.get("translation") or "",
-                pos=meta.get("pos"),
-                note=meta.get("note"),
-                variants=meta.get("variants") or (),
-                source="platform",
-                status="stale",
-                project=self.client.project_id,
-            )
-        self.store.term_commit()
-        return len(stale), ""
+        return sync_terms_from_platform(
+            self.client,
+            self.store,
+            dry_run=False,
+            raise_on_error=raise_on_error,
+        )
 
     def _glossary_for(
         self, texts: Sequence[str], limit: int = 40, *, terms: dict[str, dict]

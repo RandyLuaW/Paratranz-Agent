@@ -20,7 +20,7 @@
 
 ## ✨ 项目定位
 
-本开发分支优先支持无头 CLI。Harness 根据游戏样本准备规则、选择提取器并处理例外，`ptz` 执行批处理并返回 JSON。基础安装无需 Web 服务、浏览器或 MCP。提取和校验可离线运行，真实平台操作需要 ParaTranz 凭据，模型任务另需模型配置。
+从 v0.6 起，`ptz` 是日常本地化和自动化的主要入口。外部 Harness 根据游戏样本准备规则、选择提取器并处理例外，`ptz` 执行批处理并提供 JSON 结果。基础安装无需 Web 服务、浏览器或 MCP。提取和校验可离线运行，真实平台操作需要 ParaTranz 凭据，模型任务另需模型配置。WebUI 可按需安装。
 
 外部工程已有五字段镜像时，直接用 `ptz import-local`、`ptz sync-local` 和 `ptz export-local`。写入默认预览。按文件、原键和原文查证译文可用 `ptz strings`，再用 `ptz string` 和 `ptz qa` 复核。参见[镜像工程与只读查询](docs/headless.md#直接接入外部五字段工程)。
 
@@ -28,13 +28,13 @@
 
 要使用已配置的模型，可用 `ptz translate --config <settings.json>` 预览，再决定是否加 `--yes` 提交。预览仍可能产生模型费用。`ptz project-memory` 提供本地任务交接文件。参见 [API 商源翻译与项目接力](docs/headless.md#api-商源翻译与项目接力)。
 
-**[从零跑通无头流程](docs/headless.md)** · 下载 [v0.6.0-beta.1 Windows 免安装包](https://github.com/RandyLuaW/Paratranz-Agent/releases/tag/v0.6.0-beta.1)，在 PowerShell 中执行 `.\ptz.bat version`。包内也可用 `web.bat` 启动 WebUI。源码用户可用 `pip install -e .` 安装 CLI，或用 `pip install -e ".[web]"` 一并安装 WebUI。上方下载链接仍指向 v0.5 系列的稳定版。
+**[从零跑通无头流程](docs/headless.md)**。上方下载链接指向当前稳定版，测试 v0.6 可在 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases) 中选择 v0.6 安装包，或从包含所需命令的源码版本安装。
 
 ---
 
 ## 🚀 功能
 
-### 旧版 WebUI 可选功能（Agent 中台与项目自定制）
+### 可选 WebUI（Agent 中台与项目自定制）
 
 侧栏「工作台 → Agent 中台」提供类似 Harness 软件的三栏全局多会话工作台，支持 OpenAI 原生 `tools` 与不支持原生工具网关的自动 JSON 降级协议：
 
@@ -134,12 +134,12 @@
 ### 方式一：Windows 免安装包（无需编程环境）
 
 在 [**Releases**](https://github.com/RandyLuaW/Paratranz-Agent/releases/latest) 下载
-`paratranz-agent-x.y.z-win64.zip`，解压至任意目录（路径可含中文与空格），随后：
+`paratranz-agent-x.y.z-win64.zip`，解压至任意目录（路径可含中文与空格）。在 PowerShell 中运行 `.\ptz.bat version` 确认版本。以下无头命令需要 v0.6 系列。
 
 | 文件 | 作用 |
 | --- | --- |
-| **`web.bat`** | 启动可视化控制台，浏览器自动打开 `http://127.0.0.1:8787` |
 | **`ptz.bat`** | 命令行入口（等价于 `ptz`，参数原样传递，如 `ptz.bat status`） |
+| **`web.bat`** | 启动可选的可视化控制台，浏览器自动打开 `http://127.0.0.1:8787` |
 
 **无需安装 Python，也无需联网安装依赖**：压缩包内已附带官方 Python 运行时与全部依赖，约 20 MB。
 
@@ -152,7 +152,7 @@
 
 ```bash
 git clone https://github.com/RandyLuaW/Paratranz-Agent.git
-cd paratranz-agent
+cd Paratranz-Agent
 python -m venv .venv
 # Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
 pip install -e .
@@ -170,7 +170,9 @@ Windows 环境下也可直接双击仓库中的 `web.bat`。
 
 ### 配置项目与模型
 
-全部配置均在界面中完成，无需修改文件：
+无头使用可先运行 `ptz init` 生成 `config/agent.yaml`，填入 `project.id`，通过环境变量 `PTZ_API_TOKEN` 提供平台凭据。需要模型时，再配置模型地址、模型名和凭据。已有 WebUI 设置可通过 `--config <settings.json>` 复用。配置查找顺序见 [Harness 调用约定](docs/headless.md#harness-调用约定)。
+
+使用 WebUI 时，可在以下页面完成配置。
 
 1. **「项目」页**：填写 ParaTranz API Token 与项目编号，点击「测试连接」
 2. **「模型」页**：配置一个 OpenAI 兼容 API（地址、Key、模型名），可点击「获取模型列表」自动探测
@@ -182,6 +184,8 @@ Windows 环境下也可直接双击仓库中的 `web.bat`。
 ```bash
 ptz doctor                       # 体检：Token、权限、平台能力开关
 ptz status                       # 项目进度概览
+ptz extractions --json           # 查看本地提取记录和回写所需的 ID
+ptz sync-terms --dry-run --json   # 预览本地术语缓存刷新，去掉 --dry-run 即刷新
 ptz plan --dry-run               # 预演分派，不写入平台
 ptz translate --limit 200 --yes  # 实际翻译 200 条
 ptz review --yes                 # 校对并写回 stage

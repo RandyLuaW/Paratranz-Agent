@@ -2,6 +2,16 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.6.0
+
+> 2026-12-30。无头 CLI 成为主入口；基础源码安装不依赖 Web 组件，Windows 免安装包同时附带 `ptz.bat` 与 `web.bat`。
+
+- **无头全链路执行**：源码基础安装（`pip install -e .`）无需 `fastapi`/`uvicorn`，通过 `ptz` 完成离线提取、校验、增量同步、翻译、校对、回写与项目接力（`ptz project-memory`），兼容 Typer 0.31+ 无 `click` 干净安装环境；WebUI 保留为可选组件（`.[web]`）。
+- **外部五字段镜像与只读查证**：支持 `import-local`、`sync-local`、`export-local` 直接接入外部五字段 JSON 工程；提供 `files`、`strings`、`string`、`terms`、`tm lookup`、`blocked list`、`qa`、`history`、`usage`、`extractions` 只读查询。
+- **外部翻译批次与商源复用**：支持 `translate export-batch` / `validate-batch` / `apply-batch`（仅写入空白未译条目至阶段 1，支持断线恢复与冲突检测）；商源 `ptz translate` 可直接复用共享 `settings.json` 的模型路由、备用链、预算与用量记账。
+- **严格术语缓存同步**：新增 `ptz sync-terms` 并重构共享同步逻辑，采用严格分页与跨页总数校验，全量读取完整后在单事务（`BEGIN IMMEDIATE` + 归属双限定）内写入与标记过期，杜绝分页异常、中途失败或并发写导致的误退术语。
+- **统一机器可读契约**：为 `status`、`plan`、`review`、`glossary`、`styleguide`、`sync-tm`、`self-patch` 补齐 `--json` 的 `ok` 字段，统一命令级异常 JSON 兜底、凭据脱敏与退出码（`0`/`1`/`2`），并在 CI 中纳入 Linux / Windows × Python 3.11 / 3.13 无 Web 回归矩阵。
+
 ## v0.6.0-beta.1
 
 > 2026-12-30。无头 CLI 预发布。Windows 免安装包同时提供 CLI 和 WebUI。

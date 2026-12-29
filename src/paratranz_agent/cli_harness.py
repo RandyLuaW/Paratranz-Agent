@@ -12,9 +12,10 @@ from typing import Annotated
 import httpx
 import typer
 
-from .cli_context import Ctx, _ctx, _emit, console
+from .cli_context import CLI_EXIT_EXCEPTIONS, Ctx, _ctx, _emit, console
 from .mirror import LocalMirror, checked_path, export_local
 from .models import STAGE_ZH, FileItem, Term, history_rows, string_view
+from .pipelines.term_sync import sync_terms_from_platform
 from .pipelines.translation_batch import apply_batch, export_batch, read_batch, validate_batch
 from .qa import candidate_qa, name_terms
 from .server.redact import redact_diagnostic
@@ -50,6 +51,8 @@ def _command(config, mock, as_json, *, platform=True, readonly=True):
         yield ctx, result
         if not result["ok"]:
             code = 1
+    except CLI_EXIT_EXCEPTIONS:
+        raise
     except (ValueError, OSError, RuntimeError, sqlite3.Error, httpx.HTTPError) as exc:
         code = 2 if isinstance(exc, ValueError) else 1
         result = {"ok": False, "error": str(exc)}
@@ -177,6 +180,28 @@ def terms(query: Query = "", limit: Limit = 100, offset: Offset = 0,
                 if not query or any(query.casefold() in v.casefold() for v in
                                     (t.term, t.translation, t.note or "", *t.variants)))
         result.update(_page(rows, limit, offset))
+
+
+@harness.command("sync-terms")
+def sync_terms_cmd(
+    dry_run: Annotated[bool, typer.Option("--dry-run/--yes", help="默认写入本地缓存，--dry-run 仅统计不落盘")] = False,
+    config: Config = None,
+    mock: Mock = False,
+    as_json: Json = False,
+):
+    """从平台严格拉取完整术语表并刷新本地项目缓存（只读平台）。"""
+    with _command(config, mock, as_json, readonly=True) as (ctx, result):
+        if dry_run:
+            with _local(ctx, result) as store:
+                res = sync_terms_from_platform(
+                    ctx.client, store, dry_run=True, raise_on_error=False
+                )
+        else:
+            res = sync_terms_from_platform(
+                ctx.client, lambda: ctx.store, dry_run=False, raise_on_error=False
+            )
+            result["database_exists"] = (ctx.cfg.state_location / "agent.db").is_file()
+        result.update(res, dry_run=dry_run)
 
 
 @tm.command("lookup")
