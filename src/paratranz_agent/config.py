@@ -14,6 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 DEFAULT_CONFIG = "config/agent.yaml"
 
 
+def default_state_dir() -> Path:
+    return Path(os.getenv("PTZ_STATE_DIR") or ".ptz-state").resolve()
+
+
 class _Strict(BaseModel):
     """所有配置节都**拒绝未知键**。
 

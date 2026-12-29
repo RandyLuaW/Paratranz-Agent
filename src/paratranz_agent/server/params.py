@@ -15,7 +15,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import HTTPException, Query
+def _bad_param(message: str) -> Exception:
+    # 共享工具也可在没有 Web 组件的 CLI 中调用。
+    try:
+        from fastapi import HTTPException
+    except ModuleNotFoundError as exc:
+        if exc.name != "fastapi":
+            raise
+        return ValueError(message)
+    return HTTPException(400, message)
 
 
 def as_int(value: Any, *, name: str, default: int = 0) -> int:
@@ -25,7 +33,7 @@ def as_int(value: Any, *, name: str, default: int = 0) -> int:
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
-        raise HTTPException(400, f"{name} 必须是整数，收到的是 {value!r}") from exc
+        raise _bad_param(f"{name} 必须是整数，收到的是 {value!r}") from exc
 
 
 def as_float(value: Any, *, name: str, default: float = 0.0) -> float:
@@ -35,7 +43,7 @@ def as_float(value: Any, *, name: str, default: float = 0.0) -> float:
     try:
         return float(value)
     except (TypeError, ValueError) as exc:
-        raise HTTPException(400, f"{name} 必须是数字，收到的是 {value!r}") from exc
+        raise _bad_param(f"{name} 必须是数字，收到的是 {value!r}") from exc
 
 
 # 布尔入参的**唯一**解析口径。
@@ -62,15 +70,21 @@ def as_bool(value: Any, *, name: str, default: bool = False) -> bool:
             return True
         if v in _FALSE_WORDS:
             return False
-    raise HTTPException(
-        400, f"{name} 必须是布尔值（true/false），收到的是 {value!r}"
-    )
+    raise _bad_param(f"{name} 必须是布尔值（true/false），收到的是 {value!r}")
 
 
 # 一次列 500 条已远超界面显示能力，再大只会把响应体撑大；
 # 上限写在这里，免得每个端点各写一个数字。
 MAX_PAGE = 500
 
-LIST_LIMIT = Query(50, ge=1, le=MAX_PAGE, description="返回条数（1~500）")
-PAGE_LIMIT = Query(100, ge=1, le=MAX_PAGE, description="返回条数（1~500）")
-LOG_LIMIT = Query(300, ge=1, le=MAX_PAGE * 4, description="返回条数（1~2000）")
+def __getattr__(name: str):
+    if name not in {"LIST_LIMIT", "PAGE_LIMIT", "LOG_LIMIT"}:
+        raise AttributeError(name)
+    from fastapi import Query
+
+    default, maximum = {
+        "LIST_LIMIT": (50, MAX_PAGE),
+        "PAGE_LIMIT": (100, MAX_PAGE),
+        "LOG_LIMIT": (300, MAX_PAGE * 4),
+    }[name]
+    return Query(default, ge=1, le=maximum, description=f"返回条数（1~{maximum}）")

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ...client import ParaTranzClient
+from ...mirror import LocalMirror, platform_rows
 from ...models import FileItem, ProjectInfo, Stage, StringItem
 from ...store import Store
 from .records import get_job, load_completed, load_entries
@@ -766,7 +767,7 @@ def _fetch_bulk_project_strings(
     return by_fid
 
 
-def _fetch_files_strings(
+def fetch_files_strings(
     client: ParaTranzClient,
     file_ids: list[int],
     *,
@@ -877,6 +878,7 @@ def plan_version_sync(
     state_dir: Path,
     extraction_id: str,
     *,
+    mirror: LocalMirror | None = None,
     mode: str = "incremental",
     layout: str = "mirror",
     path: str = "",
@@ -918,17 +920,25 @@ def plan_version_sync(
     migrated_stage = opts["migrated_stage"]
     original_change_policy = opts["original_change_policy"]
 
-    meta, raw_entries = load_completed(state_dir, extraction_id)
-    report = validate(raw_entries)
-    if report["errors"] and not force:
-        raise ValueError(
-            f"提取结果校验有 {report['stats']['error_count']} 个错误，先修复或勾选强制同步"
-        )
-    merged, _ = normalize(raw_entries)
-    if not merged:
-        raise ValueError("提取结果归并后为空，无法同步")
+    if mirror is not None:
+        if (layout != "mirror" or mode != "incremental" or delete_removed_files
+                or migrate_translations != "off" or scope_dir or only_list or file_id):
+            raise ValueError("五字段镜像只支持按文件增量同步，禁止删除或猜测迁移")
+        report = {"stats": {"files": len(mirror.tables),
+                            "entries": sum(map(len, mirror.tables.values())), "error_count": 0}}
+        detected_ver = {}
+    else:
+        meta, raw_entries = load_completed(state_dir, extraction_id)
+        report = validate(raw_entries)
+        if report["errors"] and not force:
+            raise ValueError(
+                f"提取结果校验有 {report['stats']['error_count']} 个错误，先修复或勾选强制同步"
+            )
+        merged, _ = normalize(raw_entries)
+        if not merged:
+            raise ValueError("提取结果归并后为空，无法同步")
 
-    detected_ver = detect_game_version(meta.get("game_dir"))
+        detected_ver = detect_game_version(meta.get("game_dir"))
     project = client.get_project()
     platform_files = client.list_files()
     by_name: dict[str, FileItem] = {_norm_platform_path(f.name): f for f in platform_files}
@@ -941,7 +951,12 @@ def plan_version_sync(
     warnings: list[str] = []
     suggested_prefix: dict[str, Any] = {}
 
-    if layout == "single":
+    if mirror is not None:
+        targets, skipped = mirror.targets(base_prefix, platform_files)
+        skipped_out_of_scope_files = len(skipped)
+        if skipped:
+            warnings.append(f"仅新建，跳过已有文件 {len(skipped)} 个，例如 {skipped[:5]}")
+    elif layout == "single":
         if not file_id:
             raise ValueError("单文件同步模式必须指定目标 file_id")
         target_f = next((f for f in platform_files if f.id == int(file_id)), None)
@@ -1095,7 +1110,7 @@ def plan_version_sync(
         pf = spec["platform_file"]
         if pf is None:
             continue
-        if _hash_matches_file(pf, spec["entries"]):
+        if mirror is None and _hash_matches_file(pf, spec["entries"]):
             hash_skipped_names.add(full_name)
         else:
             need_fetch_ids.append(pf.id)
@@ -1113,7 +1128,7 @@ def plan_version_sync(
             parts.append(f"范围外跳过 {skipped_out_of_scope_files} 个提取文件")
         log("差异分析准备：" + "，".join(parts) + "…")
 
-    existing_by_fid, fetch_perf = _fetch_files_strings(
+    existing_by_fid, fetch_perf = fetch_files_strings(
         client,
         need_fetch_ids,
         platform_files=platform_files,
@@ -1177,6 +1192,8 @@ def plan_version_sync(
             continue
 
         old_rows = existing_by_fid.get(pf.id, [])
+        if mirror is not None:
+            platform_rows(old_rows, full_name, pf.id, pf.total)
         old_by_key: dict[str, StringItem] = {s.key: s for s in old_rows}
         new_by_key: dict[str, dict[str, Any]] = {e["key"]: e for e in entries}
 
@@ -1195,7 +1212,13 @@ def plan_version_sync(
                 continue
             if _eligible_donor(old):
                 surv_idx.add(old.original, old.translation, int(old.stage))
-            if _norm_text(old.original) != _norm_text(e["original"]):
+            if mirror is not None:
+                # 只给新增 key 传入本地译文。旧 key 的人工校对结果始终由平台管理。
+                e = {**e, "translation": "", "stage": 0}
+                new_by_key[k] = e
+            changed = (old.original != e["original"] if mirror is not None
+                       else _norm_text(old.original) != _norm_text(e["original"]))
+            if changed:
                 changed_originals.append({
                     "id": old.id,
                     "key": k,
@@ -1207,8 +1230,9 @@ def plan_version_sync(
                 })
                 _queue_tm_backup(old)
             else:
-                old_ctx = (old.context or "").strip()
-                new_ctx = (e.get("context") or "").strip()
+                old_ctx, new_ctx = old.context or "", e.get("context") or ""
+                if mirror is None:
+                    old_ctx, new_ctx = old_ctx.strip(), new_ctx.strip()
                 if new_ctx and new_ctx != old_ctx:
                     changed_contexts += 1
                 else:
@@ -1238,6 +1262,8 @@ def plan_version_sync(
             or changed_contexts
             or (mode == "sync" and removed_keys)
         )
+        if mirror is not None:
+            entries = list(new_by_key.values())
         fp = FileSyncPlan(
             action="update" if has_changes else "unchanged",
             full_name=full_name,
@@ -1284,7 +1310,13 @@ def plan_version_sync(
         )
 
     # 第二遍：对所有新增词条执行确定性无损译文迁移（绝不猜测多译文歧义）
-    if migrate_translations != "off":
+    if mirror is not None:
+        # 更新文件接口可能只插入原文。复用回读和空译文保护回填已有草稿。
+        for fp, new_entries in pending_migration_targets:
+            if fp.action == "update":
+                fp.migrated = {e["key"]: {**e, "source": "local"}
+                               for e in new_entries if e["translation"] or e["stage"]}
+    elif migrate_translations != "off":
         for fp, new_entries in pending_migration_targets:
             same_rem = per_file_removed_donors.get(fp.full_name)
             same_surv = per_file_surviving_donors.get(fp.full_name)
@@ -1353,6 +1385,7 @@ def execute_version_sync(
     state_dir: Path,
     extraction_id: str,
     *,
+    mirror: LocalMirror | None = None,
     store: Store | None = None,
     mode: str = "incremental",
     layout: str = "mirror",
@@ -1397,6 +1430,7 @@ def execute_version_sync(
         client,
         state_dir,
         extraction_id,
+        mirror=mirror,
         mode=opts["mode"],
         layout=opts["layout"],
         path=opts["path_prefix"],
@@ -1490,6 +1524,13 @@ def execute_version_sync(
             blob = export_paratranz_array(rows_payload)
             try:
                 fobj = client.create_file(fp.filename, blob, path=fp.target_dir)
+                if mirror is not None:
+                    if _norm_platform_path(fobj.name) != fp.full_name:
+                        raise ValueError(f"新建文件路径不符 {fobj.name}")
+                    rows = platform_rows(client.get_file_strings(fobj.id), fp.full_name,
+                                         fobj.id, len(fp.entries))
+                    if {r["key"]: r for r in rows} != {e["key"]: e for e in fp.entries}:
+                        raise ValueError("新建文件五字段回读不一致，请核对平台")
                 return fp, fobj, None, False
             except Exception as exc:  # noqa: BLE001 - 单文件失败记入报告，不阻断其余文件
                 return fp, None, exc, False
@@ -1549,13 +1590,20 @@ def execute_version_sync(
 
                 # 需要回填迁移译文、应用原文变更策略、或在 sync 模式下核对删减时，回读该文件词条
                 need_post = bool(
-                    fp.migrated
+                    mirror is not None or fp.migrated
                     or (fp.changed_originals and plan.original_change_policy != "keep_untranslated")
                     or (plan.mode == "sync" and fp.removed_keys)
                 )
                 if need_post:
                     after_rows = client.get_file_strings(fp.file_id)
                     after_by_key = {s.key: s for s in after_rows}
+                    if mirror is not None:
+                        platform_rows(after_rows, fp.full_name, fp.file_id)
+                        for e in fp.entries:
+                            actual = after_by_key.get(e["key"])
+                            if (not actual or actual.original != e["original"]
+                                    or (e["context"] and actual.context != e["context"])):
+                                raise ValueError(f"更新后原文或上下文不符 {e['key']!r}")
                     edits: list[dict[str, Any]] = []
                     ledger_entries: list[tuple[int, str, str]] = []
 
@@ -1564,7 +1612,11 @@ def execute_version_sync(
                         cur = after_by_key.get(k)
                         if cur is None:
                             continue
-                        if (cur.translation or "").strip() or int(cur.stage) != 0:
+                        occupied = cur.translation if mirror is not None else (cur.translation or "").strip()
+                        if occupied or int(cur.stage) != 0:
+                            if mirror is not None and (cur.translation != mig["translation"]
+                                                       or cur.stage != mig["stage"]):
+                                raise ValueError(f"新增词条译文或阶段冲突，停止覆盖 {k!r}")
                             continue
                         edits.append({
                             "id": cur.id,
@@ -1582,6 +1634,8 @@ def execute_version_sync(
                             cur = after_by_key.get(ch["key"])
                             if cur is None:
                                 continue
+                            if mirror is not None and (cur.stage != 0 or cur.translation != ch["old_translation"]):
+                                raise ValueError(f"平台译文已变化，停止覆盖 {cur.key!r}")
                             if plan.original_change_policy == "keep_disputed":
                                 edits.append({
                                     "id": cur.id,
@@ -1601,6 +1655,13 @@ def execute_version_sync(
 
                     if edits:
                         client.batch_edit_strings(edits)
+                        if mirror is not None:
+                            verified = {s.id: s for s in client.get_file_strings(fp.file_id)}
+                            for edit in edits:
+                                current = verified.get(edit["id"])
+                                if (not current or current.translation != edit["translation"]
+                                        or current.stage != edit["stage"]):
+                                    raise ValueError(f"更新后译文或阶段不符 id={edit['id']}")
                         if store is not None:
                             for sid, act, det in ledger_entries:
                                 store.ledger_mark(
@@ -1722,6 +1783,16 @@ def execute_version_sync(
     # 写操作后立即失效受影响文件的快照缓存，避免紧接下一次预览读到旧状态
     if mutated_fids:
         invalidate_sync_cache(client, mutated_fids)
+
+    if mirror is not None:
+        refresh = [f["id"] for f in updated_files if f["migrated"] or f["policy_edits"]]
+        if refresh:
+            try:
+                progress = client.sync_file_progress(refresh)
+                if progress["synced"] != len(refresh):
+                    plan.warnings.append(f"部分文件统计未刷新，请核对平台进度 {progress['failed']}")
+            except Exception as exc:  # 已回读确认译文，统计刷新失败需单独提示
+                plan.warnings.append(f"平台进度刷新失败 {exc}")
 
     # 5. 同步版本号：仅在全部文件无失败且未取消时才写入平台项目设置
     version_update: dict[str, Any] = {

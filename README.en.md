@@ -22,7 +22,13 @@
 
 This development branch uses the CLI by default. An external agent prepares game-specific rules and handles exceptions. The CLI runs batches and returns JSON. Local extraction and validation work offline without a web server, browser, MCP server or model credentials.
 
-Install with `pip install -e .`, then run `ptz init` and `ptz extractors --json`. See the [headless walkthrough in Chinese](docs/headless.md). The Windows download points to the published release. The legacy WebUI remains available as an optional extra during migration.
+Use `ptz import-local` to create files from five-field JSON mirrors, `ptz sync-local` for incremental updates, and `ptz export-local` to deliver checked translations. All three preview by default. Query strings, terms, QA findings and local records from the CLI without starting a server. See the [mirror workflow](docs/headless.md#直接接入外部五字段工程).
+
+For drafts prepared outside the CLI, run `ptz translate export-batch`, fill in each translation, then run `ptz translate validate-batch` offline. Preview with `ptz translate apply-batch` before adding `--yes`. Only blank, untranslated entries are eligible. They enter stage 1 and still need review. See [batch translation and recovery](docs/headless.md#外部翻译批次) (Chinese).
+
+To use your configured model, preview with `ptz translate --config <settings.json>` and add `--yes` when you are ready to submit. A preview can incur model charges. Run `ptz project-memory` to find the local handoff files. See [provider translation and project handoff](docs/headless.md#api-商源翻译与项目接力) (Chinese).
+
+Try the [v0.6.0-beta.1 portable Windows package](https://github.com/RandyLuaW/Paratranz-Agent/releases/tag/v0.6.0-beta.1) with `.\ptz.bat version` in PowerShell. The package also includes `web.bat`. To install from source, use `pip install -e .` for the CLI or `pip install -e ".[web]"` to include the WebUI. See the [headless walkthrough in Chinese](docs/headless.md). The download link above still points to the stable v0.5 release.
 
 ---
 

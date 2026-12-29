@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import ValidationError
 
 from ...client import ParaTranzError
-from ...models import STAGE_ZH, Stage, StringItem
+from ...models import Stage, StringItem, history_rows as _history_rows, string_view as _case
 from ..deps import Deps
 from ..params import MAX_PAGE, as_int
 
@@ -46,46 +46,6 @@ def _ids_of(raw: Any, *, limit: int = MAX_BATCH) -> list[int]:
             continue
         seen.add(v)
         out.append(v)
-    return out
-
-
-def _case(row: Any) -> dict[str, Any]:
-    """词条的统一出参形状（前端只认这一种）。"""
-    file_obj = row.file if isinstance(row.file, dict) else {}
-    return {
-        "id": row.id,
-        "key": row.key,
-        "original": row.original,
-        "translation": row.translation,
-        "stage": int(row.stage),
-        "stage_zh": STAGE_ZH.get(int(row.stage), str(row.stage)),
-        "context": row.context or "",
-        "file_id": row.file_id,
-        # 真实平台会给 `file: {id,name}`；假平台/精简响应只有 fileId，
-        # 这时显示 `#id` 而不是空白——空白会让人以为"这条不属于任何文件"。
-        "file_name": file_obj.get("name") or (f"#{row.file_id}" if row.file_id else ""),
-    }
-
-
-def _history_rows(raw: Any) -> list[dict[str, Any]]:
-    """平台改动记录 → 界面用形状。`from`/`to` 是 Python 关键字之外的字段名，原样保留。"""
-    out: list[dict[str, Any]] = []
-    for h in raw or []:
-        if not isinstance(h, dict):
-            continue
-        user = h.get("user") or {}
-        out.append(
-            {
-                "id": h.get("id"),
-                "at": h.get("createdAt"),
-                "operation": h.get("operation") or "",
-                "field": h.get("field") or "",
-                "before": h.get("from") or "",
-                "after": h.get("to") or "",
-                "user": user.get("username") or "",
-                "user_id": user.get("id"),
-            }
-        )
     return out
 
 

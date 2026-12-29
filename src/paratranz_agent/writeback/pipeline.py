@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ..client import _check_query_page, _check_query_total
 from ..filematch import matches_any
 from ..qa import (
     check_blocked_review_safety as qa_check_safe_placeholders,
@@ -272,6 +273,19 @@ def _match_platform_files_for_rels(
     return matched_fids, matched_strings, total_proj_strings
 
 
+def delivery_skip_reason(stage: int, translation: str, original: str, min_stage: int) -> str:
+    """交付与回写共享同一门槛，有疑问的译文永不交付。"""
+    if stage == 2:
+        return "skipped_disputed"
+    if stage < min_stage and stage != 9:
+        return "skipped_stage"
+    if not (translation or "").strip():
+        return "skipped_empty"
+    if not (original or "").strip():
+        return "skipped_no_original"
+    return ""
+
+
 def pull_translations(
     client: Any,
     *,
@@ -321,17 +335,9 @@ def pull_translations(
         stats["scanned"] += 1
         stage = int(s.stage)
         translation = (s.translation or "").strip()
-        # stage 2 = 有疑问（校对打回）。它本身就是「这条不可信」的标记，**绝不能**
-        # 进成品：`--min-stage 1` 以前把 2 也放过去了（2 >= 1），于是打回条目
-        # 会跟着写进游戏文件。
-        if stage == 2:
-            stats["skipped_disputed"] += 1
-        elif stage < min_stage and stage != 9:
-            stats["skipped_stage"] += 1
-        elif not translation:
-            stats["skipped_empty"] += 1
-        elif not (s.original or "").strip():
-            stats["skipped_no_original"] += 1
+        reason = delivery_skip_reason(stage, translation, s.original, min_stage)
+        if reason:
+            stats[reason] += 1
         else:
             out[s.key] = WriteItem(
                 key=s.key,
@@ -417,11 +423,13 @@ def pull_translations(
         first_rows, meta = client.page_strings(page=1, page_size=500, file=files)
         page_count_raw = meta.get("pageCount") if isinstance(meta, dict) else None
         if page_count_raw is not None:
+            _check_query_page(first_rows, meta, 1, seen_ids)
             page_count = max(0, int(page_count_raw))
             for s in first_rows:
                 if _consume(s):
                     return _finish("concurrent_pages")
             if page_count <= 1 or not first_rows:
+                _check_query_total(meta, stats["scanned"])
                 return _finish("concurrent_pages")
 
             target_pages = min(page_count, _PULL_HARD_MAX_PAGES)
@@ -438,27 +446,21 @@ def pull_translations(
                     for p in pages
                 }
                 for fut in as_completed(futs):
-                    rows, _ = fut.result()
+                    rows, page_meta = fut.result()
                     stats["requests"] += 1
                     done_pages += 1
-                    if rows:
-                        before = stats["scanned"]
-                        stopped = False
-                        for s in rows:
-                            if _consume(s):
-                                stopped = True
-                                break
-                        if stopped:
+                    if not rows:
+                        raise ValueError("平台分页提前结束，结果不完整")
+                    _check_query_page(rows, page_meta, futs[fut], seen_ids)
+                    for s in rows:
+                        if _consume(s):
                             for pending in futs:
                                 pending.cancel()
                             return _finish("concurrent_pages")
-                        if stats["scanned"] == before:
-                            # 平台翻页异常（整页全是已见 id），提前中止避免空转
-                            for pending in futs:
-                                pending.cancel()
-                            break
                     if done_pages == target_pages or done_pages % 25 == 0:
                         say(f"已并发拉取平台词条 {done_pages}/{target_pages} 页（累计 {stats['scanned']} 条）…")
+            if not stats["truncated"]:
+                _check_query_total(meta, stats["scanned"])
             return _finish("concurrent_pages")
 
     # 兜底：不支持 page_strings 或裸数组响应时回退原串行 iter_strings

@@ -9,10 +9,9 @@ from typing import Annotated
 import typer
 import yaml
 
-from .config import DEFAULT_CONFIG, load_config
+from .cli_context import Ctx
 from .risk import require_risk_ack
 from .server import extraction
-from .server.redact import redact
 
 
 def _output(data: dict, as_json: bool, message: str) -> None:
@@ -23,24 +22,24 @@ def _output(data: dict, as_json: bool, message: str) -> None:
 
 
 @contextmanager
-def _local(config: str, as_json: bool):
+def _local(config: str | None, as_json: bool):
     try:
-        cfg = load_config(config)
+        ctx = Ctx(config)
     except (ValueError, OSError, yaml.YAMLError) as exc:
         # YAML 与 Pydantic 的错误可能包含配置原文。
         msg = "配置不存在或格式错误，请检查 --config 和环境变量，首次使用可先运行 ptz init"
         _output({"ok": False, "error": msg}, as_json, msg)
         raise typer.Exit(2) from exc
     try:
-        yield cfg.state_location.resolve()
+        yield ctx.cfg.state_location.resolve()
     except (extraction.ExtractionError, OSError, ValueError) as exc:
-        msg = redact(str(exc), [cfg.api.token, cfg.llm.api_key])
+        msg = ctx.redact(str(exc))
         _output({"ok": False, "error": msg}, as_json, msg)
         raise typer.Exit(2) from exc
 
 
 def extractors(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: str | None = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """列出当前项目可用的提取器及参数，不执行脚本。"""
@@ -88,7 +87,7 @@ def _report(report: dict, as_json: bool) -> None:
 
 def validate_extraction(
     extraction_id: str = typer.Argument(..., help="提取记录 ID"),
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: str | None = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """重新检查本地原始记录，在归并前报告重复 key 等问题。"""
@@ -100,7 +99,7 @@ def extract(
     extractor_id: str,
     game_dir: Path,
     opt: Annotated[list[str] | None, typer.Option("--opt", help="名称=值，可重复")] = None,
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: str | None = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认只预览，--yes 执行本地提取"),
     accept_risk: bool = typer.Option(False, "--accept-risk", help="确认受信脚本会以当前用户权限运行"),
     as_json: bool = typer.Option(False, "--json"),

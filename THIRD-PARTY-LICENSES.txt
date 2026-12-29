@@ -20,21 +20,16 @@ httpcore                        1.0.9         BSD-3-Clause   (https://www.encode
 httptools                       0.9.0         MIT   (https://github.com/MagicStack/httptools)
 httpx                           0.28.1        BSD-3-Clause   (https://github.com/encode/httpx)
 idna                            3.20          BSD-3-Clause
-iniconfig                       2.3.1         MIT   (https://github.com/pytest-dev/iniconfig)
 markdown-it-py                  4.2.0         MIT License   (https://github.com/executablebooks/markdown-it-py)
 mdurl                           0.1.2         MIT License   (https://github.com/executablebooks/mdurl)
 opentelemetry-api               1.45.1        Apache-2.0   (https://github.com/open-telemetry/opentelemetry-python/tree/main/opentelemetry-api)
-packaging                       26.3          Apache-2.0 OR BSD-2-Clause
-pluggy                          1.7.0         MIT   (https://github.com/pytest-dev/pluggy)
 pydantic                        2.14.1        MIT   (https://github.com/pydantic/pydantic)
 pydantic-settings               2.16.1        MIT   (https://github.com/pydantic/pydantic-settings)
 pydantic_core                   2.50.1        MIT   (https://github.com/pydantic/pydantic)
 Pygments                        2.21.0        BSD-2-Clause   (https://pygments.org)
-pytest                          9.1.1         MIT   (https://docs.pytest.org/en/latest/)
 python-dotenv                   1.2.4         BSD-3-Clause
 PyYAML                          6.0.3         MIT   (https://pyyaml.org/)
 rich                            15.0.0        MIT   (https://github.com/Textualize/rich)
-ruff                            0.17.1        MIT   (https://docs.astral.sh/ruff)
 shellingham                     1.5.4         ISC License   (https://github.com/sarugaku/shellingham)
 starlette                       1.9.0         BSD-3-Clause   (https://github.com/Kludex/starlette)
 typer                           0.27.3        MIT   (https://github.com/fastapi/typer)

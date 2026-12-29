@@ -74,11 +74,48 @@ def test_roundtrip(project):
             row.update(translation="关闭", stage=3)
     platform.write_text(json.dumps(data), encoding="utf-8")
     write = ["writeback", jid, "--mock", "--out-dir", "成品"]
-    assert cli(*write)["dry_run"] and not Path("成品").exists()
-    assert cli(*write, "--yes")["written"] == 1
+    preview = cli(*write)
+    assert preview["ok"] and preview["dry_run"] and not Path("成品").exists()
+    report = cli(*write, "--yes")
+    assert report["ok"] and report["written"] == 1
     assert json.loads(Path("成品/a/menu.json").read_text("utf-8"))["label"] == "Open"
     assert json.loads(Path("成品/b/menu.json").read_text("utf-8")) == {"label": "关闭", "action": "go"}
     assert "Close" in Path("原始 游戏/b/menu.json").read_text("utf-8")
+
+
+@pytest.mark.parametrize("fault", ["empty", "repeated", "short"])
+def test_writeback_rejects_incomplete_concurrent_pages(project, monkeypatch, fault):
+    from paratranz_agent.client import ParaTranzClient
+    from paratranz_agent.models import StringItem
+
+    jid = cli(*project, "--yes", "--accept-risk")["extraction_id"]
+
+    def page(self, *, page, **kwargs):
+        row = StringItem(id=1, key="a/menu.json::/label", original="Open", translation="打开", stage=3)
+        if page == 1 or fault == "repeated":
+            rows = [row]
+        elif fault == "short":
+            rows = [row.model_copy(update={"id": 2, "key": "other.json::/label"})]
+        else:
+            rows = []
+        return rows, {"page": page, "pageCount": 2, "rowCount": 3}
+
+    monkeypatch.setattr(ParaTranzClient, "page_strings", page)
+    report = cli("writeback", jid, "--mock", "--out-dir", "成品", "--yes", code=2)
+    assert not report["ok"] and "结果不完整" in report["error"]
+    assert not Path("成品").exists()
+
+
+def test_writeback_report_failure_exits_nonzero(project, monkeypatch):
+    from paratranz_agent import writeback
+    from paratranz_agent.writeback.pipeline import WritebackReport
+
+    def fail(**kwargs):
+        return WritebackReport(job_id="test", failed_files=1, errors=["文件写入失败"])
+
+    monkeypatch.setattr(writeback, "run_writeback", fail)
+    report = cli("writeback", "test", "--mock", "--yes", code=1)
+    assert not report["ok"] and report["failed_files"] == 1
 
 
 def test_incomplete_record_cannot_sync_or_write(project):

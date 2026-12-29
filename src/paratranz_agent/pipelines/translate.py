@@ -213,6 +213,28 @@ class WriteInterrupted(RuntimeError):
         self.stats = stats
 
 
+def record_translations(store: Store, project: int, ids: list[int], by_id: dict[int, StringItem],
+                        translations: dict[int, str], *, touched_files: set[int] | None = None,
+                        origin: str = "mt", batch_id: str = "") -> None:
+    """仅接收已确认写入的 ID，模型翻译与外部批次共用 TM、账本和队列收尾。"""
+    store.tm_add_many(
+        [(by_id[i].original, translations[i]) for i in ids if i in by_id and i in translations],
+        project=project, origin=origin,
+    )
+    for i in ids:
+        fid = (by_id[i].file_id or 0) if i in by_id else 0
+        if fid > 0 and touched_files is not None:
+            touched_files.add(int(fid))
+        store.ledger_mark("translate", str(i), "write", f"{origin}:{batch_id}" if batch_id else origin,
+                          project=project, file_id=fid, replace=bool(batch_id))
+    store.ledger_commit()
+    try:
+        store.blocked_resolve_strings(ids, project=project)
+    except Exception:  # 兼容内置流水线。外部批次保留未完成凭据以便重试。
+        if batch_id:
+            raise
+
+
 class TranslatePipeline:
     name = "translate"
 
@@ -736,28 +758,8 @@ class TranslatePipeline:
                     f"{missing_n} 条按未写入处理（下一轮重试）"
                 )
             targets_of = {w["id"]: w["translation"] for w in part}
-            self.store.tm_add_many(
-                [
-                    (by_id[i].original, targets_of[i])
-                    for i in ids
-                    if i in by_id and i in targets_of
-                ],
-                project=self.client.project_id,
-                origin="mt",
-            )
-            for i in ids:
-                fid = (by_id[i].file_id or 0) if i in by_id else 0
-                if fid > 0 and touched_files is not None:
-                    touched_files.add(int(fid))
-                self.store.ledger_mark(
-                    self.name, str(i), "write", "mt",
-                    project=self.client.project_id, file_id=fid,
-                )
-            self.store.ledger_commit()
-            try:
-                self.store.blocked_resolve_strings(ids, project=self.client.project_id)
-            except Exception:  # noqa: BLE001 - 清理旧待复核记录失败不影响已写回账目
-                pass
+            record_translations(self.store, self.client.project_id, ids, by_id, targets_of,
+                                touched_files=touched_files)
             stats.written += len(ids)
 
     def run(

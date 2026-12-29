@@ -180,14 +180,15 @@ class BudgetConfig:
 class UsageStore:
     """用量与预算的持久化。线程安全（翻译流水线是并发的）。"""
 
-    def __init__(self, path: str | Path, pricing_overrides: dict[str, dict[str, float]] | None = None):
+    def __init__(self, path: str | Path, pricing_overrides: dict[str, dict[str, float]] | None = None, *, readonly: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not readonly:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         # 与 agent.db 共用同一个打开方式：WebUI 常驻 + 命令行同时跑时，
         # 默认 5 秒等待会让第二个写者直接 `database is locked`。
-        self.db = open_sqlite(self.path)
-        with self._lock:
+        self.db = open_sqlite(self.path, readonly=readonly)
+        if not readonly:
             self.db.executescript(SCHEMA)
             self.db.commit()
         self.pricing: dict[str, dict[str, float]] = {**DEFAULT_PRICING, **(pricing_overrides or {})}

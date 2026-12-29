@@ -117,13 +117,13 @@ def patch_pth(py_dir: Path, py_ver: str) -> None:
     )
 
 
-def copy_deps(py_dir: Path) -> None:
+def copy_deps(py_dir: Path, site: Path) -> None:
     """复制依赖；剔除 editable 残留（它指回本机源码，换机器必崩）。"""
     dst = py_dir / "Lib" / "site-packages"
     if dst.exists():
         force_rmtree(dst)
     shutil.copytree(
-        SITE, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.dist-info")
+        site, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "direct_url.json")
     )
     # 注意去重：`_editable_impl_paratranz_agent.pth` 同时命中 *editable* 和 *paratranz*
     junk = {p for pat in ("*editable*", "*paratranz*") for p in dst.glob(pat)}
@@ -195,6 +195,7 @@ def strip_pycache(root: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--python", default="3.13.7", help="embeddable 版本（默认 3.13.7）")
+    ap.add_argument("--site-packages", type=Path, default=SITE, help="打包所用的依赖目录")
     args = ap.parse_args()
 
     ver = project_version()
@@ -202,8 +203,8 @@ def main() -> int:
     stage = DIST / name
     print(f"构建 {name}（Python {args.python}）")
 
-    if not SITE.is_dir():
-        raise SystemExit(f"找不到依赖目录 {SITE}，先在项目根建好 venv 并 pip install -e .")
+    if not args.site_packages.is_dir():
+        raise SystemExit(f"找不到依赖目录 {args.site_packages}，请先安装 .[web] 依赖")
 
     if stage.exists():
         force_rmtree(stage)
@@ -216,7 +217,7 @@ def main() -> int:
 
     patch_pth(stage / "python", args.python)
     print("  复制依赖与包 …")
-    copy_deps(stage / "python")
+    copy_deps(stage / "python", args.site_packages)
     write_extras(stage)
     clear_readonly(stage)          # 从附件/压缩包复制来的图可能带只读位
     print("  自检 …")

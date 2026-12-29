@@ -72,7 +72,9 @@ def _resolve_state_dir(state_dir: Path | None, mock: bool) -> tuple[Path, bool]:
         return Path(state_dir), False
     if mock:
         return Path(tempfile.mkdtemp(prefix="ptz-mock-")), True
-    return Path.cwd() / ".ptz-state", False
+    from ..config import default_state_dir
+
+    return default_state_dir(), False
 
 
 def create_app(

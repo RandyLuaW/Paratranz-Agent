@@ -780,3 +780,14 @@ def run_qa(
     ):
         rep.add(issue)
     return rep.finalize(block_on)
+
+
+def candidate_qa(src, dst, cfg, terms, names) -> QAReport:
+    """CLI 单条与批量草稿共用的确定性检查，不授予审核状态。"""
+    threshold = Severity.parse(cfg.block_on)
+    report = run_qa(src, dst, terms=terms, block_on=threshold,
+                    length_ratio_limit=cfg.length_ratio_limit,
+                    ascii_ratio_limit=cfg.ascii_ratio_limit)
+    for issue in check_names(src, dst, names):
+        report.add(issue)
+    return report.finalize(threshold)

@@ -153,6 +153,22 @@ def unwrap_page_meta(data: Any, *, path: str = "") -> tuple[list[Any], dict[str,
     )
 
 
+def _check_query_page(batch: Sequence[Any], meta: dict, page: int, seen: set[int]) -> None:
+    """只读检索不能将分页中断解释为没有其他匹配。"""
+    if meta.get("page", page) != page:
+        raise ValueError("平台返回的页码与请求不一致，结果不完整")
+    if not batch and (meta.get("rowCount", 0) or meta.get("pageCount", 0) > page):
+        raise ValueError("平台分页提前结束，结果不完整")
+    ids = {item.id for item in batch}
+    if len(ids) != len(batch) or not ids.isdisjoint(seen):
+        raise ValueError("平台分页重复，结果不完整")
+
+
+def _check_query_total(meta: dict, scanned: int) -> None:
+    if "rowCount" in meta and meta["rowCount"] != scanned:
+        raise ValueError("平台分页词条数量与声明总数不一致，结果不完整")
+
+
 def unwrap_page(data: Any, *, path: str = "") -> list[Any]:
     """只要列表的便捷包装（唯一实现仍是 `unwrap_page_meta`）。"""
     return unwrap_page_meta(data, path=path)[0]
@@ -798,6 +814,7 @@ class ParaTranzClient:
         stage: Stage | int | None = None,
         max_pages: int | None = None,
         max_items: int | None = None,
+        strict: bool = False,
     ) -> Iterator[StringItem]:
         """分页迭代词条。
 
@@ -835,6 +852,7 @@ class ParaTranzClient:
         while queue_chunks and pages_used < hard_cap:
             chunk_files = queue_chunks.pop(0)
             page = 1
+            chunk_start = yielded
             while pages_used < hard_cap:
                 try:
                     batch, meta = self._strings_page(
@@ -848,7 +866,11 @@ class ParaTranzClient:
                         break
                     raise
                 pages_used += 1
+                if strict:
+                    _check_query_page(batch, meta, page, seen)
                 if not batch:
+                    if strict:
+                        _check_query_total(meta, yielded - chunk_start)
                     break
                 fresh = [s for s in batch if s.id not in seen]
                 if not fresh:
@@ -861,12 +883,15 @@ class ParaTranzClient:
                     if max_items and yielded >= max_items:
                         return
                 page_count = meta.get("pageCount")
-                if page_count is not None:
-                    if page >= int(page_count):
-                        break
-                elif len(batch) < page_size:
+                if (page >= page_count if page_count is not None else len(batch) < page_size):
+                    if strict:
+                        _check_query_total(meta, yielded - chunk_start)
                     break
+                if strict and pages_used >= hard_cap:
+                    raise ValueError("平台词条超过读取页数上限，结果不完整")
                 page += 1
+        if strict and queue_chunks:
+            raise ValueError("平台词条超过读取页数上限，结果不完整")
 
     def get_string(self, string_id: int) -> StringItem:
         data = self.request("GET", f"/projects/{{projectId}}/strings/{string_id}")
@@ -875,11 +900,14 @@ class ParaTranzClient:
             raise ParaTranzError(404, "词条不存在（可能已删除）", f"/strings/{string_id}")
         return StringItem.model_validate(data)
 
-    def batch_edit_strings(self, items: Sequence[dict], *, chunk: int = BATCH_LIMIT) -> BatchWrite:
+    def batch_edit_strings(
+        self, items: Sequence[dict], *, chunk: int = BATCH_LIMIT, idempotent: bool = True
+    ) -> BatchWrite:
         """批量写译文 / 改 stage。items 每项至少含 id，可含 translation/stage/context。
 
         返回值见 `BatchWrite`：id 明细与「平台报告的改动条数」分开给，
         报表要报「实际改了多少」时用后者，别拿 `len()` 当条数。
+        依赖写前快照的调用传 idempotent=False，响应丢失后须先重读，避免覆盖期间的人工改动。
         """
         ids: list[int] = []
         reported = 0
@@ -887,7 +915,8 @@ class ParaTranzClient:
         for i in range(0, len(items), chunk):
             part = items[i : i + chunk]
             res = self.request(
-                "PUT", "/projects/{projectId}/strings", json_body={"op": "edit", "items": part}
+                "PUT", "/projects/{projectId}/strings", json_body={"op": "edit", "items": part},
+                idempotent=idempotent,
             )
             part_ids, part_reported = _edit_result(res, part)
             ids.extend(part_ids)
@@ -1027,7 +1056,7 @@ class ParaTranzClient:
     def list_terms(self, page: int = 1, page_size: int = 500) -> list[Term]:
         return self._terms_page(page=page, page_size=page_size)[0]
 
-    def iter_terms(self, page_size: int = 500, max_pages: int = 400) -> Iterator[Term]:
+    def iter_terms(self, page_size: int = 500, max_pages: int = 400, *, strict: bool = False) -> Iterator[Term]:
         """分页迭代术语。
 
         与 `iter_strings` 同一套终止条件：`pageCount` 优先 + 重复 id 检测 +
@@ -1038,7 +1067,11 @@ class ParaTranzClient:
         seen: set[int] = set()
         while page <= max_pages:
             batch, meta = self._terms_page(page=page, page_size=page_size)
+            if strict:
+                _check_query_page(batch, meta, page, seen)
             if not batch:
+                if strict:
+                    _check_query_total(meta, len(seen))
                 return
             fresh = [t for t in batch if t.id not in seen]
             if not fresh:
@@ -1048,12 +1081,13 @@ class ParaTranzClient:
                 seen.add(t.id)
             yield from fresh
             page_count = meta.get("pageCount")
-            if page_count is not None:
-                if page >= int(page_count):
-                    return
-            elif len(batch) < page_size:
+            if (page >= page_count if page_count is not None else len(batch) < page_size):
+                if strict:
+                    _check_query_total(meta, len(seen))
                 return
             page += 1
+        if strict:
+            raise ValueError("平台术语超过读取页数上限，结果不完整")
 
     def create_term(
         self,

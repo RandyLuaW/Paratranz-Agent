@@ -535,7 +535,8 @@ class RuntimeSettings(BaseModel):
         `RuntimeSettings` 自动派生）。所以这里刻意只保留一处映射，
         新增字段就在这里加一行，别处不再有自己的配置实现。
 
-        `AgentConfig.resolve()` 会叠加环境变量覆盖（CLI 沿用 yaml + env 的行为）。
+        共享设置的环境变量兜底由 SettingsStore 统一处理。此处直接转换已解析的值，
+        避免 CLI 和 WebUI 选中不同项目、目录或模型。
 
         旧单模型字段（`llm_base_url` / `llm_model` / `llm_key`）**只在一个源
         都没配的历史配置里兜底**。配了源却解析不出可用模型时不许退回它们：
@@ -587,15 +588,17 @@ class RuntimeSettings(BaseModel):
                 "state_dir": str(base_dir),
             }
         )
-        return cfg.resolve()
+        return cfg
 
 
 class SettingsStore:
     """JSON 落盘 + 凭据文件权限收紧。"""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, readonly: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.readonly = readonly
+        if not readonly:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._cache: RuntimeSettings | None = None
         # 写操作都是 read-modify-write，FastAPI 的 sync 端点跑在线程池，
         # 不加锁并发保存会互相覆盖（丢配置）
@@ -608,12 +611,18 @@ class SettingsStore:
             data: dict[str, Any] = {}
             if self.path.exists():
                 try:
-                    data = json.loads(self.path.read_text(encoding="utf-8"))
+                    data = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 except (json.JSONDecodeError, OSError) as exc:
                     # **绝不静默回默认值**：配置里是 Token 与 API Key，
                     # 以前这里 `data = {}` 会让「文件坏掉」表现为「凭据全没了」，
                     # 用户只会以为是自己填错。先试 .bak 回滚，再不行就明确报错。
+                    if self.readonly:
+                        raise ValueError("共享设置无法读取，请用 WebUI 检查或恢复") from exc
                     data = self._recover(exc)
+            elif self.readonly:
+                raise FileNotFoundError(self.path)
+            if not isinstance(data, dict):
+                raise ValueError("settings.json 必须包含一个 JSON 对象")
             if not data.get("token"):
                 data["token"] = os.getenv("PTZ_API_TOKEN") or os.getenv("PARATRANZ_TOKEN", "")
             if not data.get("llm_key"):
@@ -972,6 +981,8 @@ class SettingsStore:
 
     def _persist(self, s: RuntimeSettings) -> RuntimeSettings:
         with self._lock:
+            if self.readonly:
+                raise PermissionError("此设置文件以只读方式打开")
             data = json.dumps(s.model_dump(), ensure_ascii=False, indent=2)
             # **原子写**：先写临时文件再 os.replace。直接 write_text 时若进程在
             # 写窗口内被杀（web.bat/loop.bat 那种崩了自动重启的用法很常见），

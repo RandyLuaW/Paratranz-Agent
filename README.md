@@ -22,7 +22,13 @@
 
 本开发分支优先支持无头 CLI。Harness 根据游戏样本准备规则、选择提取器并处理例外，`ptz` 执行批处理并返回 JSON。基础安装无需 Web 服务、浏览器或 MCP。提取和校验可离线运行，真实平台操作需要 ParaTranz 凭据，模型任务另需模型配置。
 
-**[从零跑通无头流程](docs/headless.md)** · 源码安装用 `pip install -e .`，随后执行 `ptz init` 和 `ptz extractors --json`。旧版 WebUI 保留在 v0.5.7，本分支过渡期可额外安装 `.[web]`。上方下载链接指向已发布的版本。
+外部工程已有五字段镜像时，直接用 `ptz import-local`、`ptz sync-local` 和 `ptz export-local`。写入默认预览。按文件、原键和原文查证译文可用 `ptz strings`，再用 `ptz string` 和 `ptz qa` 复核。参见[镜像工程与只读查询](docs/headless.md#直接接入外部五字段工程)。
+
+由译者或外部 Harness 拟稿时，用 `ptz translate export-batch` 导出待译条目，填好译文后用 `validate-batch` 离线检查，再用 `apply-batch` 预览和提交。只写空白未译条目，提交后为阶段 1。参见[外部翻译批次与中断续跑](docs/headless.md#外部翻译批次)。
+
+要使用已配置的模型，可用 `ptz translate --config <settings.json>` 预览，再决定是否加 `--yes` 提交。预览仍可能产生模型费用。`ptz project-memory` 提供本地任务交接文件。参见 [API 商源翻译与项目接力](docs/headless.md#api-商源翻译与项目接力)。
+
+**[从零跑通无头流程](docs/headless.md)** · 下载 [v0.6.0-beta.1 Windows 免安装包](https://github.com/RandyLuaW/Paratranz-Agent/releases/tag/v0.6.0-beta.1)，在 PowerShell 中执行 `.\ptz.bat version`。包内也可用 `web.bat` 启动 WebUI。源码用户可用 `pip install -e .` 安装 CLI，或用 `pip install -e ".[web]"` 一并安装 WebUI。上方下载链接仍指向 v0.5 系列的稳定版。
 
 ---
 

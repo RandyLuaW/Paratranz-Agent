@@ -16,8 +16,14 @@ Paratranz Agent · Windows 免安装版
 
 二、怎么启动
 ------------
-双击 web.bat        —— 打开可视化控制台（浏览器自动打开 http://127.0.0.1:8787）
-双击 ptz.bat        —— 命令行（等价于 ptz 命令，参数照传）
+打开 PowerShell，进入解压后的目录，运行：
+    .\ptz.bat version
+    .\ptz.bat init
+    .\ptz.bat extractors --json
+将在线指南中的 ptz 换成 .\ptz.bat 即可：
+https://github.com/RandyLuaW/Paratranz-Agent/blob/v0.6.0-beta.1/docs/headless.md
+
+需要可视化控制台时，双击 web.bat，浏览器会打开 http://127.0.0.1:8787。
 
 想看界面但还没有 Token？
     web.bat --mock
@@ -27,15 +33,15 @@ Paratranz Agent · Windows 免安装版
       不会产出任何假译文。
 
 
-三、第一次使用要填两样东西
+三、连接平台和配置模型
 --------------------------
 1) 「项目」页：ParaTranz API Token + 项目编号，点「测试连接」
    Token 在 paratranz.cn → 头像 → 设置 → 开放接口 里生成
 2) 「模型」页：一个 OpenAI 兼容的 API（地址 / Key / 模型名）
    可点「获取模型列表」自动探测可用模型
 
-两样都填好，就能在「概览」页直接下指令，或到各页面点按钮。
-没配模型时不会假装在跑——会直接提示你去配置。
+离线提取和批次校验不需要凭据。CLI 可用 --config 指向 WebUI 保存的
+settings.json。需要模型的翻译预览仍会调用已配置的服务，可能产生费用。
 
 
 四、数据存在哪

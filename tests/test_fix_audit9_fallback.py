@@ -189,14 +189,13 @@ def test_llm_for_wraps_chain_and_logs_switch(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path)
     stubs = {"m1": _Stub("main", boom=LLMError("timed out")), "m2": _Stub("backup")}
     monkeypatch.setattr(ctx, "_build_llm", lambda p, m: stubs[m.id])
-    logs: list[tuple[str, str]] = []
-    monkeypatch.setattr(ctx.logs, "add",
-                        lambda msg, level="info", source="": logs.append((level, msg)))
 
     llm = ctx.llm_for("translate")
     assert isinstance(llm, FallbackLLM)
     assert llm.chat([]) == "backup-ok"
-    assert ("warn", "模型 a::m1 调用失败（LLMError: timed out），已切到 b::m2") in logs
+    log, = ctx.logs.query(level="warn")
+    assert log["msg"] == "模型 a::m1 调用失败（LLMError: timed out），已切到 b::m2"
+    assert log["source"] == "model" and not log["job_id"]
     ctx.close()
 
 

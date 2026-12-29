@@ -465,7 +465,7 @@ class TMHit:
     quality: float = 0.5
 
 
-def open_sqlite(path: str | Path) -> sqlite3.Connection:
+def open_sqlite(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
     """打开本地 SQLite 连接：**跨进程同时可用**是硬要求。
 
     WebUI 常驻时会一直握着连接，与此同时在命令行跑 `ptz translate` 是日常操作。
@@ -481,6 +481,11 @@ def open_sqlite(path: str | Path) -> sqlite3.Connection:
     WAL 在只读介质/网络盘上可能不生效，此时 PRAGMA 会**返回原模式而不是报错**，
     连接照样可用（等待时间仍然放宽了），所以不需要额外兜底分支。
     """
+    if readonly:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
     conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -506,13 +511,17 @@ def open_sqlite(path: str | Path) -> sqlite3.Connection:
 
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, readonly: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not readonly:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         # 由 server 层注入：返回当前正在执行的任务 id（None = CLI/无任务上下文）
         self._job_provider: "callable | None" = None
-        self.db = open_sqlite(self.path)
+        self.db = open_sqlite(self.path, readonly=readonly)
+        if readonly:
+            self._fts_ready = self._detect_fts_ready()
+            return
         with self._lock:
             self.db.executescript(SCHEMA)
             self._migrate()
@@ -1033,6 +1042,21 @@ class Store:
         with self._lock:
             rows = self.db.execute(sql, params).fetchall()
         return {r["action"]: int(r["c"]) for r in rows}
+
+    def ledger_recent(self, *, project: int, limit: int, offset: int = 0,
+                      item_id: int | None = None, pipeline: str = "") -> list[dict]:
+        sql = ("SELECT item_id, file_id, pipeline, action, detail, ts, project, job "
+               "FROM ledger WHERE project IN (0, ?)")
+        params: list[object] = [project]
+        if item_id is not None:
+            sql += " AND item_id=?"
+            params.append(str(item_id))
+        if pipeline:
+            sql += " AND pipeline=?"
+            params.append(pipeline)
+        sql += " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?"
+        with self._lock:
+            return [dict(r) for r in self.db.execute(sql, (*params, limit, offset))]
 
     def ledger_for_item(
         self, item_id: str | int, *, limit: int = 50, project: int | None = None

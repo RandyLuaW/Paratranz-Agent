@@ -67,7 +67,7 @@ class AppContext:
         # 覆盖 token / 旧 llm_key 与全部 providers[*].api_key，改配置立刻生效。
         self.redact = make_redactor(
             lambda: [self.settings.token, self.settings.llm_key]
-            + [p.api_key for p in self.settings.providers if p.api_key]
+            + [value for p in self.settings.providers for value in (p.api_key, p.proxy, *p.headers.values())]
         )
         self.logs = LogStore(
             state_dir / "logs",
@@ -263,9 +263,12 @@ class AppContext:
         return FallbackLLM(items, on_switch=self._on_llm_switch)
 
     def _on_llm_switch(self, frm: str, to: str, exc: Exception) -> None:
+        job_id, _ = current_job.get()
+        reason = self.redact(str(exc))[:120]
         self.logs.add(
-            f"模型 {frm} 调用失败（{type(exc).__name__}: {str(exc)[:120]}），已切到 {to}",
+            f"模型 {frm} 调用失败（{type(exc).__name__}: {reason}），已切到 {to}",
             level="warn",
+            job_id=job_id,
             source="model",
         )
 
@@ -393,16 +396,15 @@ def agent_needs_confirm(tool: str) -> bool:
 
 
 # --------------------------------------------------------------------- 工具实现
-def _budget_guard(ctx: AppContext, job, runner) -> None:
+def budget_guard(ctx: AppContext, job, runner=None, *, task: str = "") -> None:
     """写操作前的预算护栏。stop 直接拦，warn 只记，downgrade 提示切备用模型。
 
-    粒度说明（别当成已解决）：这是**步骤前**检查。`run`（全流程）每一步都会过
-    一次，所以第 2 步起就能看到前面步骤的花费；但单跑一次 translate 这类长任务
-    是在批循环内部花钱的，中途没有检查点，只能事后看报表。
+    这是步骤前检查。翻译与校对的批次检查由 pipeline_options 注入，
+    已在执行中的并发请求可能还会产生费用。
     """
     if job is None:
         return
-    verdict = ctx.check_budget(job_id=job.id, task=job.tool)
+    verdict = ctx.check_budget(job_id=job.id, task=task or job.tool)
     action = verdict.get("action", "ok")
     if action == "ok":
         return
@@ -416,7 +418,7 @@ def _budget_guard(ctx: AppContext, job, runner) -> None:
     if runner:
         runner.log(job, f"预算：{msg}", level="warn" if action != "stop" else "error")
     if action == "stop":
-        raise RuntimeError(f"{msg} —— 已按预算策略拦截，本次任务未执行")
+        raise BudgetExceeded(f"{msg} —— 已按预算策略拦截，本次任务未执行")
     if action == "downgrade":
         fb = verdict.get("fallback_model") or "未配置"
         if runner:
@@ -588,9 +590,21 @@ _PIPELINES: dict[str, tuple[type, bool]] = {
 
 
 def _preflight(ctx: AppContext, job, runner) -> None:
-    """写操作前的统一检查：凭据与演练模式（`_guard`）+ 预算（`_budget_guard`）。"""
+    """写操作前的统一检查：凭据与预算。"""
     _guard(ctx)
-    _budget_guard(ctx, job, runner)
+    budget_guard(ctx, job, runner)
+
+
+def pipeline_options(ctx: AppContext, task: str, *, job_id: str = "") -> dict[str, Any]:
+    opts: dict[str, Any] = {"system_prompt": ctx.settings.prompt_for(task)}
+    if job_id and task in {"translate", "review", "blocked_review"}:
+        def check() -> None:
+            verdict = ctx.check_budget(job_id=job_id, task=task)
+            if verdict.get("action") == "stop":
+                raise BudgetExceeded(verdict.get("reason") or "预算超限，已停止本任务")
+
+        opts["budget_check"] = check
+    return opts
 
 
 def _pipeline(ctx: AppContext, kind: str, *, job=None, runner=None):
@@ -614,22 +628,13 @@ def _pipeline(ctx: AppContext, kind: str, *, job=None, runner=None):
     concurrent_busy = runner is not None and hasattr(runner, "running_count") and runner.running_count() > 1
     if isinstance(notes, list) and not concurrent_busy:
         notes.clear()
-    kwargs: dict[str, Any] = {"system_prompt": ctx.settings.prompt_for(kind)}
+    kwargs = pipeline_options(ctx, kind, job_id=job.id if job and runner else "")
     if cls in (ReviewPipeline, TranslatePipeline, BlockedReviewPipeline, GlossaryPipeline, StyleGuidePipeline) and job is not None and runner is not None:
         kwargs["log"] = lambda msg: runner.log(job, msg)
     if cls in (TranslatePipeline, BlockedReviewPipeline) and job is not None and runner is not None:
         kwargs["cancel_check"] = lambda: runner.is_cancelled(job.id)
     if cls is BlockedReviewPipeline:
         kwargs["write_lock"] = ctx.write_lock
-    if job is not None and runner is not None and cls in (TranslatePipeline, ReviewPipeline, BlockedReviewPipeline):
-        # **任务内**预算检查点：翻译/校对是在批循环里花钱的，
-        # 只在任务开始时查一次，中途超支到跑完才发现（第七轮遗留）。
-        def _budget_gate() -> None:
-            verdict = ctx.check_budget(job_id=job.id, task=job.tool)
-            if verdict.get("action") == "stop":
-                raise BudgetExceeded(verdict.get("reason") or "预算超限，已停止本任务")
-
-        kwargs["budget_check"] = _budget_gate
     return cls(ctx.client, ctx.cfg_for(kind), ctx.store, llm, **kwargs)
 
 
@@ -899,7 +904,8 @@ def tool_review(ctx: AppContext, *, job=None, runner=None, **kw: Any) -> dict:
     pipe = _pipeline(ctx, "review", job=job, runner=runner)
     on_items = (lambda rows: runner.item(job, rows)) if (job and runner) else None
     stats = pipe.run(
-        limit=limit, dry_run=dry, include_disputed=as_bool(kw.get("include_disputed"), name="include_disputed"),
+        task=kw.get("task"), limit=limit, dry_run=dry,
+        include_disputed=as_bool(kw.get("include_disputed"), name="include_disputed"),
         on_items=on_items,
     )
     if job and runner:

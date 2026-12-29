@@ -8,32 +8,31 @@
 """
 from __future__ import annotations
 
-import json as _json
 import sys
 from pathlib import Path
 from typing import Optional
 
 import typer
-import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
 from .cli_extract import extract, extractors, validate_extraction
-from .client import ParaTranzClient, ParaTranzError
-from .config import DEFAULT_CONFIG, AgentConfig, load_config
-from .llm import build_llm
+from .client import ParaTranzError
+from .config import DEFAULT_CONFIG, default_state_dir
+from .cli_context import _ctx, _emit, console
+from .cli_harness import harness, translation
+from .cli_translate import translate_with_provider
+from .llm import UnavailableLLM
 from .models import STAGE_ZH
-from .server.redact import redact
+from .project_memory import counters
 from .pipelines import (
     GlossaryPipeline,
     PlanPipeline,
     ReviewPipeline,
     StyleGuidePipeline,
-    TranslatePipeline,
 )
-from .store import Store
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -46,7 +45,7 @@ app = typer.Typer(
     no_args_is_help=True,
     help="ParaTranz 汉化执行工具：提取 / 校验 / 同步 / 翻译 / 校对 / 回写",
 )
-console = Console()
+app.add_typer(harness)
 # 进度/诊断走 stderr：`--json` 的 stdout 必须保持是纯 JSON，方便上层编排解析
 err_console = Console(stderr=True)
 
@@ -119,91 +118,8 @@ styleguide:
   category: announcement
   bumped: true
 
-state_dir: .ptz-state
+state_dir: ../.ptz-state
 """
-
-
-# --------------------------------------------------------------------- 上下文
-class Ctx:
-    def __init__(self, config_path: str, force_mock: bool = False):
-        self.mock = force_mock
-        try:
-            self.cfg: AgentConfig = load_config(config_path)
-        except FileNotFoundError:
-            if not force_mock:
-                raise
-            # mock 模式允许没有配置文件，用默认值演示
-            self.cfg = AgentConfig.model_validate({}).resolve()
-        self._client: ParaTranzClient | None = None
-        self._store: Store | None = None
-        self.llm = build_llm(self.cfg.llm)
-
-    @property
-    def client(self) -> ParaTranzClient:
-        if self._client is None:
-            if self.mock:
-                from .fake import FakeParaTranz
-
-                self._client = FakeParaTranz(
-                    persist_path=str(self.cfg.state_path / "fake_platform.json")
-                ).client()
-                return self._client
-            if not self.cfg.api.token:
-                console.print(
-                    Panel(
-                        "缺少 API Token。\n\n"
-                        "1. 打开 https://paratranz.cn/users/my 的「设置」标签页生成 Token\n"
-                        "2. 设环境变量 [bold]PTZ_API_TOKEN[/bold]，或写进 .env\n\n"
-                        "离线自测可用 [bold]--mock[/bold]（不发真实请求）。",
-                        title="[red]未配置 Token",
-                        border_style="red",
-                    )
-                )
-                raise typer.Exit(2)
-            if not self.cfg.project.id:
-                console.print("[red]缺少 project.id[/red]：在 config/agent.yaml 里填项目 ID")
-                raise typer.Exit(2)
-            self._client = ParaTranzClient(
-                token=self.cfg.api.token,
-                project_id=self.cfg.project.id,
-                base_url=self.cfg.api.base_url,
-                rate_limit_per_min=self.cfg.api.rate_limit_per_min,
-                timeout=self.cfg.api.timeout,
-            )
-        return self._client
-
-    @property
-    def store(self) -> Store:
-        if self._store is None:
-            self._store = Store(self.cfg.state_path / "agent.db")
-        return self._store
-
-    def close(self) -> None:
-        if self._client:
-            self._client.close()
-        if self._store:
-            self._store.close()
-
-
-def _ctx(config: str, mock: bool, *, platform_json: bool = False) -> Ctx:
-    try:
-        ctx = Ctx(config, force_mock=mock)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        msg = "配置文件不存在，请先运行 ptz init" if isinstance(exc, FileNotFoundError) else "请检查配置文件和环境变量"
-        if platform_json:
-            _emit({"ok": False, "error": msg}, True)
-        else:
-            console.print(msg, style="red")
-        raise typer.Exit(2) from exc
-    if platform_json and not mock and (not ctx.cfg.api.token or not ctx.cfg.project.id):
-        _emit({"ok": False, "error": "缺少 API Token 或 project.id"}, True)
-        raise typer.Exit(2)
-    return ctx
-
-
-def _emit(data: dict, as_json: bool) -> None:
-    if as_json:
-        typer.echo(_json.dumps(data, ensure_ascii=False, default=str), color=False)
 
 
 # ----------------------------------------------------------------------- 命令
@@ -229,7 +145,7 @@ def serve(
         _serve(
             host=host,
             port=port,
-            state_dir=state_dir or str(ctx_default_state_dir()),
+            state_dir=state_dir or (str(default_state_dir()) if not mock else None),
             open_browser=not no_browser,
             mock=mock,
         )
@@ -237,13 +153,6 @@ def serve(
         console.print(f"[red]缺少 Web 依赖：{exc}[/red]")
         err_console.print('请在源码目录安装 Web 组件：pip install -e ".[web]"', markup=False)
         raise typer.Exit(2) from exc
-
-
-def ctx_default_state_dir() -> Path:
-    """serve 用的默认状态目录：优先环境变量，其次 cwd/.ptz-state。"""
-    import os as _os
-
-    return Path(_os.getenv("PTZ_STATE_DIR", ".ptz-state"))
 
 
 @app.command()
@@ -264,12 +173,12 @@ def init(
 
 @app.command()
 def doctor(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     mock: bool = typer.Option(False, "--mock", help="离线模式，不发真实请求"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """体检：Token、项目、权限、平台能力开关。"""
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json, platform=False)
     report: dict = {"ok": True, "checks": []}
 
     def check(name: str, ok: bool, detail: str = "") -> None:
@@ -282,7 +191,9 @@ def doctor(
         check("token", True, "mock 模式跳过")
     else:
         check("token", bool(ctx.cfg.api.token), "已配置" if ctx.cfg.api.token else "缺失")
-    check("llm", ctx.llm.available(), f"{ctx.llm.name} / {ctx.cfg.llm.model}")
+    llm = ctx.llm_for("translate")
+    check("llm", llm.available(), ctx.redact(llm.message if isinstance(llm, UnavailableLLM) else llm.name))
+    report["config_path"] = str(ctx.source)
 
     if not mock and ctx.cfg.api.token and ctx.cfg.project.id:
         try:
@@ -324,12 +235,12 @@ def doctor(
 
 @app.command()
 def status(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     mock: bool = typer.Option(False, "--mock"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """项目进度概览：文件、状态分布、任务、术语、本地 TM。"""
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
     info = ctx.client.get_project()
     files = ctx.client.list_files()
 
@@ -400,13 +311,13 @@ def status(
 
 @app.command()
 def plan(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认只预览；--yes 才真正建任务"),
     mock: bool = typer.Option(False, "--mock"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """自动编写并分派翻译任务。"""
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
     pipe = PlanPipeline(ctx.client, ctx.cfg, ctx.store)
     planned = pipe.build_plan()
 
@@ -447,46 +358,73 @@ def plan(
     ctx.close()
 
 
-@app.command()
+app.add_typer(translation, name="translate")
+
+
+@translation.callback(invoke_without_command=True)
 def translate(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
-    limit: Optional[int] = typer.Option(None, "--limit", help="本次最多处理多少条"),
+    command: typer.Context,
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
+    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="本轮上限，默认沿用共享设置"),
+    files: Optional[list[str]] = typer.Option(None, "--file", help="平台文件或目录前缀，可重复"),  # noqa: B008
     dry_run: bool = typer.Option(True, "--dry-run/--yes"),
     mock: bool = typer.Option(False, "--mock"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """内容汉化：TM 命中直出 + LLM 翻译 + QA 硬拦 + 写回 stage=1。"""
-    ctx = _ctx(config, mock)
-    pipe = TranslatePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm)
-    stats = pipe.run(limit=limit, dry_run=dry_run)
-
+    """使用配置的 API 商源翻译，在本机记录任务并返回摘要。"""
+    if command.invoked_subcommand:
+        if any(command.get_parameter_source(k).name == "COMMANDLINE" for k in command.params):
+            raise typer.BadParameter("请把所有选项放在批次子命令之后")
+        return
+    ctx = _ctx(config, mock, as_json=as_json)
+    scope = [part.strip() for value in files or [] for part in value.split(",") if part.strip()]
+    try:
+        if files and not scope:
+            raise ValueError("--file 需要非空的文件或目录")
+        data = translate_with_provider(ctx, limit=limit, dry_run=dry_run, files=scope or None)
+    except (OSError, ValueError) as exc:
+        data = {"ok": False, "error": ctx.redact(str(exc))[:240]}
+    finally:
+        ctx.close()
     if as_json:
-        _emit(stats.as_dict(), True)
+        _emit(data, True)
     else:
-        t = Table(title="翻译结果")
-        t.add_column("指标")
-        t.add_column("值", justify="right")
-        for k, v in stats.as_dict().items():
-            t.add_row(k, str(v))
-        console.print(t)
-        if stats.blocked_samples:
-            console.print(Panel(
-                "\n".join(
-                    f"#{s['id']} {s['original'][:60]!r} → {s['translation'][:60]!r}\n    原因: {s['reason']}"
-                    for s in stats.blocked_samples[:8]
-                ),
-                title=f"QA 拦截样例（共 {stats.blocked}）",
-                border_style="yellow",
-            ))
-        console.print(f"LLM 用量: {ctx.llm.usage.as_dict()}")
+        console.print("翻译结果", style="bold")
+        console.print(data, markup=False)
         if dry_run:
-            console.print("[yellow]dry-run：未写入平台[/yellow]，加 --yes 执行")
-    ctx.close()
+            console.print("dry-run 不写入平台，仍可能产生模型费用", style="yellow")
+    if not data["ok"]:
+        raise typer.Exit(1)
+
+
+@app.command("project-memory")
+def project_memory_cmd(
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
+    mock: bool = typer.Option(False, "--mock"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """准备项目接力文件并返回路径，不请求平台或模型。"""
+    ctx = _ctx(config, mock, as_json=as_json, platform=False)
+    try:
+        memory = ctx.project_memory()
+        memory.init()
+        data = {"ok": True, "project_id": memory.project_id, "memory": str(memory.path),
+                "notes": str(memory.notes)}
+    except (OSError, ValueError) as exc:
+        data = {"ok": False, "error": ctx.redact(str(exc))[:240]}
+    finally:
+        ctx.close()
+    if as_json:
+        _emit(data, True)
+    else:
+        console.print(data, markup=False)
+    if not data["ok"]:
+        raise typer.Exit(2)
 
 
 @app.command()
 def review(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     task: Optional[int] = typer.Option(None, "--task", help="只校对某个任务关联的词条"),
     limit: Optional[int] = typer.Option(None, "--limit"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes"),
@@ -497,17 +435,19 @@ def review(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """校对：确定性 QA + LLM 二审，通过→已检查，打回→有疑问。"""
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
 
     def _progress(msg: str) -> None:
         # 打到 stderr：--json 的 stdout 必须保持是纯 JSON，上层还要解析
         err_console.print(f"[dim]· {msg}[/dim]")
 
-    pipe = ReviewPipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm, log=_progress)
-    stats = pipe.run(task=task, limit=limit, dry_run=dry_run, include_disputed=include_disputed)
+    with ctx.model_step("review") as job_id:
+        pipe = ctx.pipeline("review", ReviewPipeline, job_id=job_id, log=None if as_json else _progress)
+        stats = pipe.run(task=task, limit=ctx.run_limit(limit), dry_run=dry_run,
+                         include_disputed=include_disputed)
 
     if as_json:
-        _emit(stats.as_dict(), True)
+        _emit({**counters(stats.as_dict()), "dry_run": dry_run}, True)
     else:
         t = Table(title="校对结果")
         t.add_column("指标")
@@ -533,7 +473,7 @@ def review(
 
 @app.command()
 def glossary(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes"),
     overwrite: bool = typer.Option(False, "--overwrite", help="覆盖译法不同的既有术语"),
     out: Optional[str] = typer.Option(None, "--out", help="候选表导出为 markdown"),
@@ -541,9 +481,10 @@ def glossary(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """整理并发布术语表。"""
-    ctx = _ctx(config, mock)
-    pipe = GlossaryPipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm)
-    candidates = pipe.build()
+    ctx = _ctx(config, mock, as_json=as_json)
+    with ctx.model_step("glossary"):
+        pipe = ctx.pipeline("glossary", GlossaryPipeline)
+        candidates = pipe.build()
     md = pipe.to_markdown(candidates)
 
     if out:
@@ -555,7 +496,7 @@ def glossary(
 
     result = pipe.publish(candidates, dry_run=dry_run, overwrite=overwrite)
     if as_json:
-        _emit({"candidates": [c.as_import() for c in candidates], **result}, True)
+        _emit({"candidates": len(candidates), "dry_run": dry_run, **counters(result)}, True)
     else:
         console.print(Panel(md or "（无候选）", title=f"术语候选 {len(candidates)} 条", border_style="dim"))
         console.print(
@@ -567,7 +508,7 @@ def glossary(
 
 @app.command()
 def styleguide(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes"),
     out: Optional[str] = typer.Option(None, "--out", help="规范导出为 markdown 文件"),
     no_llm: bool = typer.Option(False, "--no-llm", help="不调用模型，只用模板"),
@@ -575,9 +516,14 @@ def styleguide(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """生成汉化规范并发布为项目公告。"""
-    ctx = _ctx(config, mock)
-    pipe = StyleGuidePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm)
-    md = pipe.build(with_llm=not no_llm)
+    ctx = _ctx(config, mock, as_json=as_json)
+    if no_llm:
+        pipe = ctx.pipeline("styleguide", StyleGuidePipeline)
+        md = pipe.build(with_llm=False)
+    else:
+        with ctx.model_step("styleguide"):
+            pipe = ctx.pipeline("styleguide", StyleGuidePipeline)
+            md = pipe.build()
 
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -588,7 +534,7 @@ def styleguide(
 
     result = pipe.publish(md, dry_run=dry_run)
     if as_json:
-        _emit({**result, "markdown": md}, True)
+        _emit({"dry_run": dry_run, "action": result["action"], "characters": len(md)}, True)
     else:
         console.print(Panel(md[:2500] + ("\n…（已截断）" if len(md) > 2500 else ""),
                             title="汉化规范预览", border_style="dim"))
@@ -602,7 +548,7 @@ def styleguide(
 @app.command()
 def writeback(
     extraction_id: str = typer.Argument(..., help="提取记录 id（ptz status 或 WebUI 提取页可见）"),
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     min_stage: int = typer.Option(3, "--min-stage", help="译文门槛：1 已翻译 / 3 已检查 / 5 已审核"),
     out_dir: str = typer.Option("", "--out-dir", help="输出目录，空=游戏目录旁的 <游戏目录>_cn"),
     mode: str = typer.Option(
@@ -622,7 +568,7 @@ def writeback(
     """把平台上确认过的译文回写到游戏文件（提取的反向链路）。"""
     from paratranz_agent.writeback import WritebackError, run_writeback
 
-    ctx = _ctx(config, mock, platform_json=as_json)
+    ctx = _ctx(config, mock, as_json=as_json)
 
     def _progress(msg: str) -> None:
         err_console.print(f"[dim]· {msg}[/dim]")
@@ -647,7 +593,7 @@ def writeback(
             log=_progress,
         )
     except (WritebackError, ParaTranzError, OSError, ValueError) as exc:
-        msg = redact(str(exc), [ctx.cfg.api.token, ctx.cfg.llm.api_key])
+        msg = ctx.redact(str(exc))
         if as_json:
             _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
         else:
@@ -656,6 +602,7 @@ def writeback(
         raise typer.Exit(2) from exc
 
     data = rep.as_dict()
+    data["ok"] = not (rep.failed_files or rep.errors or rep.pulled_truncated)
     if as_json:
         _emit(data, True)
     else:
@@ -684,12 +631,16 @@ def writeback(
             ))
         if dry_run:
             console.print("[yellow]dry-run：未写入任何文件[/yellow]，加 --yes 执行")
+        for message in rep.errors:
+            err_console.print(message, style="red", markup=False)
     ctx.close()
+    if not data["ok"]:
+        raise typer.Exit(1)
 
 
 @app.command()
 def run(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes"),
     limit: Optional[int] = typer.Option(None, "--limit", help="每轮翻译条数上限"),
     skip: str = typer.Option("", "--skip", help="跳过的阶段，逗号分隔：plan,translate,review,glossary,styleguide"),
@@ -697,76 +648,79 @@ def run(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """全流程：分派 → 翻译 → 校对 → 术语 → 规范。"""
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
     skipped = {s.strip() for s in skip.split(",") if s.strip()}
     report: dict = {"dry_run": dry_run, "stages": {}}
 
-    # 先把平台术语同步到本地，后面 translate 的 prompt 和 review 的术语校验才有依据
-    if "glossary" not in skipped or "translate" not in skipped:
-        try:
-            TranslatePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm).sync_terms_from_platform()
-        except Exception:  # noqa: BLE001 - 术语表可能对非成员不可见
-            pass
-
-    if "plan" not in skipped:
-        pipe = PlanPipeline(ctx.client, ctx.cfg, ctx.store)
-        planned = pipe.build_plan()
-        try:
-            created = pipe.execute(planned, dry_run=dry_run)
-        except RuntimeError as exc:  # 任务功能未开启：不阻断后续步骤
-            created = []
-            report.setdefault("warnings", []).append(str(exc))
-            if not as_json:
-                console.print(f"[yellow]{exc}[/yellow]")
-        report["stages"]["plan"] = {"planned": len(planned), "created": len(created)}
+    def heading(title: str) -> None:
         if not as_json:
-            console.rule("[bold]1/5 分派")
-            console.print(f"计划 {len(planned)} 个任务，创建 {len(created)} 个")
+            console.rule(title, style="bold")
 
-    if "translate" not in skipped:
-        stats = TranslatePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm).run(
-            limit=limit, dry_run=dry_run, sync_terms=False
-        )
-        report["stages"]["translate"] = stats.as_dict()
-        if not as_json:
-            console.rule("[bold]2/5 翻译")
-            console.print(stats.as_dict())
+    exit_code = 0
+    try:
+        if "plan" not in skipped:
+            heading("1/5 分派")
+            pipe = PlanPipeline(ctx.client, ctx.cfg, ctx.store)
+            planned = pipe.build_plan()
+            try:
+                created = pipe.execute(planned, dry_run=dry_run)
+            except RuntimeError as exc:  # 任务功能未开启：不阻断后续步骤
+                created = []
+                report.setdefault("warnings", []).append(ctx.redact(str(exc))[:240])
+            report["stages"]["plan"] = {"planned": len(planned), "created": len(created)}
 
-    if "review" not in skipped:
-        stats = ReviewPipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm).run(dry_run=dry_run)
-        report["stages"]["review"] = stats.as_dict()
-        if not as_json:
-            console.rule("[bold]3/5 校对")
-            console.print(stats.as_dict())
+        if "translate" not in skipped:
+            heading("2/5 翻译")
+            res = translate_with_provider(ctx, limit=limit, dry_run=dry_run)
+            report["stages"]["translate"] = res
+            if not res["ok"]:
+                exit_code = 1
 
-    if "glossary" not in skipped:
-        pipe = GlossaryPipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm)
-        cands = pipe.build()
-        res = pipe.publish(cands, dry_run=dry_run)
-        report["stages"]["glossary"] = {**res, "candidates": len(cands)}
-        if not as_json:
-            console.rule("[bold]4/5 术语")
-            console.print(report["stages"]["glossary"])
+        if not exit_code and "review" not in skipped:
+            heading("3/5 校对")
+            with ctx.model_step("review") as job_id:
+                stats = ctx.pipeline("review", ReviewPipeline, job_id=job_id).run(
+                    dry_run=dry_run, limit=ctx.run_limit(limit),
+                )
+            report["stages"]["review"] = counters(stats.as_dict())
+            if stats.errors or stats.failed_batches:
+                exit_code = 1
 
-    if "styleguide" not in skipped:
-        pipe = StyleGuidePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm)
-        res = pipe.publish(dry_run=dry_run)
-        report["stages"]["styleguide"] = res
-        if not as_json:
-            console.rule("[bold]5/5 规范")
-            console.print(res)
+        if not exit_code and "glossary" not in skipped:
+            heading("4/5 术语")
+            with ctx.model_step("glossary"):
+                pipe = ctx.pipeline("glossary", GlossaryPipeline)
+                cands = pipe.build()
+                res = pipe.publish(cands, dry_run=dry_run)
+            report["stages"]["glossary"] = {**counters(res), "candidates": len(cands)}
 
-    report["llm_usage"] = ctx.llm.usage.as_dict()
+        if not exit_code and "styleguide" not in skipped:
+            heading("5/5 规范")
+            with ctx.model_step("styleguide"):
+                res = ctx.pipeline("styleguide", StyleGuidePipeline).publish(dry_run=dry_run)
+            report["stages"]["styleguide"] = {"action": res["action"]}
+    except (OSError, RuntimeError, ValueError) as exc:
+        report["error"] = ctx.redact(str(exc))[:240]
+        exit_code = 1
+    finally:
+        if ctx.settings is None:
+            report["llm_usage"] = ctx.legacy_usage()
+        ctx.close()
+
+    report["ok"] = not exit_code
     if as_json:
         _emit(report, True)
-    elif dry_run:
-        console.print("\n[yellow]全程 dry-run，未写入平台。确认无误后加 --yes[/yellow]")
-    ctx.close()
+    else:
+        console.print(report, markup=False)
+        if dry_run:
+            console.print("dry-run 不写入平台，仍可能产生模型费用", style="yellow")
+    if exit_code:
+        raise typer.Exit(exit_code)
 
 
 @app.command()
 def watch(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     interval: int = typer.Option(600, "--interval", help="每轮间隔秒数（默认 10 分钟）"),
     max_rounds: Optional[int] = typer.Option(None, "--max-rounds", help="最多跑几轮；默认无限"),
     limit: Optional[int] = typer.Option(60, "--limit", help="每轮翻译/校对条数上限，防止跑飞"),
@@ -783,7 +737,7 @@ def watch(
     """
     import time as _time
 
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
     round_no = 0
     total = {"translate": 0, "review": 0, "glossary": 0, "styleguide": 0, "plan": 0}
 
@@ -813,50 +767,53 @@ def watch(
                         emit(f"  建任务 {len(created)} 个")
 
                 if pending > 0:
-                    st = TranslatePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm).run(
-                        limit=limit, dry_run=dry_run, sync_terms=(round_no == 1)
-                    )
-                    total["translate"] += st.written
-                    round_report["actions"]["translate"] = st.as_dict()
-                    emit(f"  翻译写入 {st.written} 条（拦截 {st.blocked}）")
+                    res = translate_with_provider(ctx, limit=limit, dry_run=dry_run)
+                    total["translate"] += res.get("written", 0)
+                    round_report["actions"]["translate"] = res
+                    emit(f"  翻译写入 {res.get('written', 0)} 条")
+                    if not res["ok"]:
+                        raise RuntimeError(f"翻译未完成（{res['error_kind']}），见 {res['memory']}")
 
                 if unchecked > 0:
-                    st = ReviewPipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm).run(
-                        limit=limit, dry_run=dry_run
-                    )
+                    with ctx.model_step("review") as job_id:
+                        st = ctx.pipeline("review", ReviewPipeline, job_id=job_id).run(
+                            limit=ctx.run_limit(limit), dry_run=dry_run,
+                        )
                     total["review"] += st.written
-                    round_report["actions"]["review"] = st.as_dict()
+                    round_report["actions"]["review"] = counters(st.as_dict())
                     emit(f"  校对处理 {st.written} 条（通过 {st.passed} / 打回 {st.disputed}）")
+                    if st.errors or st.failed_batches:
+                        raise RuntimeError("校对有失败批次，请先核对结果")
 
                 # 首轮和每 6 轮做一次治理动作，避免频繁调模型
                 if round_no == 1 or round_no % 6 == 0:
-                    gpipe = GlossaryPipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm)
-                    gres = gpipe.publish(gpipe.build(), dry_run=dry_run)
+                    with ctx.model_step("glossary"):
+                        gpipe = ctx.pipeline("glossary", GlossaryPipeline)
+                        gres = gpipe.publish(gpipe.build(), dry_run=dry_run)
                     total["glossary"] += gres["submitted"]
-                    round_report["actions"]["glossary"] = gres
+                    round_report["actions"]["glossary"] = counters(gres)
                     if gres["submitted"]:
                         emit(f"  术语提交 {gres['submitted']} 条")
 
-                    sres = StyleGuidePipeline(ctx.client, ctx.cfg, ctx.store, ctx.llm).publish(
-                        dry_run=dry_run
-                    )
+                    with ctx.model_step("styleguide"):
+                        sres = ctx.pipeline("styleguide", StyleGuidePipeline).publish(dry_run=dry_run)
                     total["styleguide"] += 1
-                    round_report["actions"]["styleguide"] = sres
+                    round_report["actions"]["styleguide"] = {"action": sres["action"]}
                     emit(f"  规范 {sres['action']}")
 
                 if not round_report["actions"]:
                     emit("  无事可做，等待下一轮")
 
-            except ParaTranzError as exc:
-                emit(f"[red]  本轮失败（平台错误）：{exc}[/red]")
-                round_report["error"] = str(exc)
-            except Exception as exc:  # noqa: BLE001 - 守护进程不能因单轮异常退出
-                emit(f"[red]  本轮失败：{exc}[/red]")
-                round_report["error"] = repr(exc)
+            except Exception as exc:  # noqa: BLE001 - 单轮失败仍能输出本轮摘要
+                msg = ctx.redact(str(exc))[:240]
+                emit("  本轮失败 " + msg)
+                round_report["error"] = msg
 
             if as_json:
                 _emit({"round": round_report, "totals": total}, True)
 
+            if round_report["actions"].get("translate", {}).get("error_kind") == "KeyboardInterrupt":
+                raise KeyboardInterrupt
             if max_rounds and round_no >= max_rounds:
                 break
             _time.sleep(max(5, interval))
@@ -876,7 +833,7 @@ def watch(
 
 @app.command("project-version")
 def project_version_cmd(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     game: Optional[str] = typer.Option(None, "--game", help="兼容的目标游戏版本（extra.compatible）"),
     project: Optional[str] = typer.Option(None, "--project", help="汉化/项目当前版本号（extra.version）"),
     dry_run: bool = typer.Option(True, "--dry-run/--yes", help="默认只预览；加 --yes 才真正写入平台"),
@@ -884,7 +841,7 @@ def project_version_cmd(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """读取或更新 ParaTranz 项目设置中的游戏版本与项目版本号。"""
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
     info = ctx.client.get_project()
     before = {"game_version": info.game_version, "project_version": info.project_version}
     if game is None and project is None:
@@ -933,7 +890,7 @@ def project_version_cmd(
 @app.command("sync-extraction")
 def sync_extraction_cmd(
     extraction_id: str = typer.Argument(..., help="新版提取记录 ID"),
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     mode: str = typer.Option("incremental", "--mode", help="incremental 仅增改 / sync 全量增删对齐"),
     layout: str = typer.Option("mirror", "--layout", help="mirror 1:1 镜像 / single 单文件对齐"),
     path: str = typer.Option("", "--path", help="镜像模式的平台目标目录前缀（写入时附加）"),
@@ -955,7 +912,7 @@ def sync_extraction_cmd(
     """将新版游戏提取结果与平台增/减量同步、无损迁移译文并可选更新版本号。"""
     from .server.extraction import execute_version_sync
 
-    ctx = _ctx(config, mock, platform_json=as_json)
+    ctx = _ctx(config, mock, as_json=as_json)
     try:
         res = execute_version_sync(
             ctx.client,
@@ -981,7 +938,7 @@ def sync_extraction_cmd(
         )
     except Exception as exc:  # noqa: BLE001
         ctx.close()
-        msg = redact(str(exc), [ctx.cfg.api.token, ctx.cfg.llm.api_key])
+        msg = ctx.redact(str(exc))
         if as_json:
             _emit({"ok": False, "error": msg, "extraction_id": extraction_id}, True)
         else:
@@ -1010,7 +967,7 @@ def sync_extraction_cmd(
 
 @app.command("sync-tm")
 def sync_tm_cmd(
-    config: str = typer.Option(DEFAULT_CONFIG, "--config"),
+    config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     min_stage: int = typer.Option(3, "--min-stage", help="最低同步阶段：3 已检查（默认）/ 5 仅已审核 / 1 含已翻译"),
     files: Optional[list[str]] = typer.Option(None, "--file", help="只同步指定文件或目录前缀（可重复传入或逗号分隔）"),  # noqa: B008
     max_items: int = typer.Option(50000, "--max-items", help="单次拉取上限"),
@@ -1023,7 +980,7 @@ def sync_tm_cmd(
     from .pipelines.tm_sync import sync_tm_from_platform
 
     file_list = [p.strip() for raw in (files or []) for p in raw.split(",") if p.strip()] or None
-    ctx = _ctx(config, mock)
+    ctx = _ctx(config, mock, as_json=as_json)
     try:
         stats = sync_tm_from_platform(
             ctx.client,

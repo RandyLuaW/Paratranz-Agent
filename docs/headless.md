@@ -33,13 +33,136 @@ ptz sync-extraction $id --mock --path demo --dry-run --json
 
 ## Harness 调用约定
 
-- 配置默认从当前目录的 `config/agent.yaml` 读取。多个项目建议每次显式传同一份 `--config`。相对 `state_dir` 以配置文件所在目录为基准，环境变量 `PTZ_STATE_DIR` 优先。CLI 不自动复用 WebUI 的 settings.json。Windows 的 run.bat 会切到仓库根目录，跨目录调用时请用绝对路径。
+- 优先使用显式 `--config`。省略时先在 `PTZ_STATE_DIR` 指定的目录（默认当前目录下的 `.ptz-state`）查找 WebUI 的 `settings.json`，找不到才读取当前目录的 `config/agent.yaml`。共享设置存在但无法读取时直接报错。`settings.json` 的所在目录就是状态目录，`--mock` 使用其 `mock/` 子目录。旧 YAML 的相对 `state_dir` 以配置文件所在目录为基准，仍可用 `PTZ_STATE_DIR` 覆盖。多个项目建议使用绝对路径显式指定配置，Windows 的 run.bat 会切到仓库根目录。
 - `--opt 名称=值` 可重复。规则文件路径相对命令执行目录解析。提取参数会写入记录，请勿传入密钥。外部规则应由 Harness 在游戏样本上验证，特别注意单字符、符号和空白。不要把五字段译文表当作原始提取记录。
 - 使用退出码判断成功后再解析 stdout。新命令的 JSON 输出包含 `ok`，实际提取成功还返回 `extraction_id`、`stats`、`errors` 和 `warnings`。校验在去重前执行。提取器运行失败或校验发现重复键返回 1，缺失配置、未确认风险、空结果或不完整的记录返回 2。命令行语法错误由参数解析器写入 stderr。
 - 默认提取预览只解析参数与脚本路径。实际执行需要 `--yes --accept-risk`。这两个参数仅授权本地提取。同步和回写分别预览，分别决定是否执行。真实平台使用单独的配置、状态目录和有效凭据，核对目标项目、文件范围与变更统计后再写入。
 - 使用 `ptz writeback <ID> --mock --dry-run --json` 可以预览回写。模拟平台没有对应已检查译文时，写入数为零。默认门槛是已检查，疑问项始终排除。原包保持只读，交付时指定独立 `--out-dir`。
+- 自动化回写请同时检查退出码和 JSON 的 `ok`。文件写入失败或译文拉取不完整时可能已生成部分文件，需检查报告中的 `failed_files`、`pulled_truncated` 和 `errors`。占位符拦截与阶段跳过分别报告。
 - 旧 WebUI 和自修改补丁管理需要 `python -m pip install -e ".[web]"`。日常 CLI 不依赖这组包。
+
+## 直接接入外部五字段工程
+
+已有 `02-paratranz/convert/` 时，从这里开始。保留外部脚本的游戏目录和键格式，无需生成提取记录。每个镜像文件都是非空 UTF-8 JSON 数组，允许 BOM。每条严格包含五个字段。
+
+```json
+[
+  {"key":"/label","original":"Open","translation":"打开","context":"主菜单","stage":3},
+  {"key":"/quit","original":"Exit","translation":"退出","context":"主菜单","stage":2}
+]
+```
+
+文件从 `convert` 起的路径原样保留，例如 `a/menu.json.json` 和 `b/menu.json.json` 的 `/label` 是两条独立词条。不得跨文件合并、给 key 补前缀或再次追加扩展名。前四个字段为字符串，key 和原文不能为空，stage 为整数 -1、0、1、2、3、5 或 9。重复字段、同表重复键、大小写路径冲突或非法路径会阻止上传。请把状态目录放在镜像之外。
+
+在已运行过 `ptz init` 的工程根目录执行。示例用独立模拟目录 `demo`。生产使用时去掉 `--mock`，每次指定相同的 `--config`，并核对 `project_id` 和 `--path`。省略 `--path` 时范围是平台根目录。
+
+```powershell
+$src = "./02-paratranz/convert"
+$dst = "./02-paratranz/download"
+$scope = @("--mock", "--path", "demo", "--json")
+ptz import-local $src @scope --dry-run
+# 确认预览成功且新建清单符合预期后执行
+ptz import-local $src @scope --yes
+ptz sync-local $src @scope --dry-run
+# 以后更新游戏时，重新提取，再预览和执行 sync-local
+ptz export-local $dst @scope --min-stage 3 --dry-run
+ptz export-local $dst @scope --min-stage 3 --yes
+```
+
+| 命令 | 预览与执行语义 |
+| --- | --- |
+| `import-local` | 只创建缺少的文件，已有文件整表跳过。新增文件保留五字段并回读比对。 |
+| `sync-local` | 新建缺少的文件，在已有文件中新增 key、更新原文与非空上下文。新增 key 可带译文和阶段。已有 key 的译文以平台为准，原文变更时保留旧译并标疑问。缺失 key 只报告，不删除，也不跨文件迁移。 |
+| `export-local` | 从所选平台目录递归读取 JSON 文件，去掉目录前缀。只输出通过门槛的五字段词条，无合格译文的文件省略。新目录或空目录才可写入，避免混入上次交付内容。 |
+
+三个命令都默认预览。预览会读取平台。每步检查退出码和 `ok`，预览核对 `totals`、`warnings`，实际同步核对 `applied`、`failed_count` 和 `failed_files`。平台不提供跨文件事务，上传成功后回读失败也会报错。失败时先查询平台现状再决定如何续跑。重复同步不会用本地草稿覆盖已有 key。需要提交译文修订时请使用专门的翻译或复核流程。
+
+`sync-local` 的 `totals.strings_removed` 统计新版源表中缺失的键，`applied.strings_removed` 统计平台实际删除的词条。缺失的键留在平台，因此前者可以大于零，后者仍为零。
+
+**交付边界**　`--min-stage` 可选 1、3（默认）、5、9。锁定项可交付，疑问项即使指定 1 也排除，未译、隐藏及空译文排除。该目录仅供还原，不能拿来替换完整的源表或备份。导出范围以平台目录为准，可能含上版保留的旧键。外部还原脚本仍要校验原文、控制键和占位符。JSON 工程请在提取和还原时使用同一份规则，例如为 `{name}` 配置 `"placeholder_regex": "\\{[^}]+\\}"`。已检查阶段本身不能保证变量齐全。把结果写入独立的 `03-result/`，保留 `01-original/` 原件。
+
+## API 商源翻译与项目接力
+
+如果由 `ptz` 调用已配置的模型，直接运行 `ptz translate`。它读取 TM、平台术语和待翻译词条，执行 QA，并在加 `--yes` 时提交合格译文。用 WebUI 保存的 `settings.json` 可复用翻译路由、备用模型、提示词、批量大小和预算，无需在执行时启动 WebUI。旧版 YAML 仍可用，按旧单模型配置运行。
+
+```powershell
+$cfg = 'C:/path/to/settings.json'
+ptz project-memory --config $cfg --json
+ptz translate --config $cfg --file 'chapter-01/' --limit 20 --json
+```
+
+- `project-memory` 无需请求平台或模型。它在状态目录的 `projects/<项目ID>/` 初始化 `PROJECT_MEMORY.md` 和 `NOTES.md`，并返回两份文件的路径。人工目标、规则和决策写入 `NOTES.md`，后续命令会保留。自动摘要只保留最近一次商源翻译，明细从平台、本机账本和日志查询。
+- `--file` 可重复，填写平台文件全名或目录前缀。未匹配会报错。`--limit` 省略时沿用共享设置的 `per_run_limit`。默认预览仍会调用模型、产生费用并写本机记录。确认项目、范围和 `would_write` 后，再将相同命令加 `--yes`。`--mock` 只模拟 ParaTranz，模型仍走所配端点。
+- `--json` 返回任务编号、计数、`terms_status`、用量和交接路径。共享设置按 `job_id` 和实际调用模型记账，可用 `ptz usage --config $cfg --json` 查明细。预算在任务开始前和翻译批次前检查，已发出的并发请求仍可能产生费用。
+- 出错或中断时先看 `ok`、`error_kind`、`written` 和任务编号，再用 `ptz history --pipeline translate --config $cfg --json` 及平台词条复核。若报告 `handoff_updated=false`，或交接文件停在“运行中或已中断”，先查实际平台状态再继续。成功提交的词条仍为阶段 1，交付前需要复核。
+
+## 外部翻译批次
+
+如果由译者或外部 Harness 填写译文，使用 `ptz translate` 的三个子命令。它们都不调用模型。直接运行 `ptz translate` 仍走原有 TM 和模型翻译流程。把所有选项放在子命令之后。
+
+下面的 PowerShell 示例在**全新模拟工程**里运行。先按本文开头的方式隔离状态目录并执行 `ptz init`。示例中的两个 ID 和译文只适用于模拟数据。
+
+```powershell
+$batch = "./草稿 01.json"
+ptz translate export-batch --mock --file-id 101 --limit 2 --out $batch --yes --json
+if ($LASTEXITCODE) { throw "导出失败" }
+$draft = Get-Content -Raw -Encoding utf8 $batch | ConvertFrom-Json
+if (($draft.items.id -join ',') -ne '1003,1004') { throw "请使用全新的模拟工程" }
+$draft.items[0].translation = "早上好，农夫。"
+$draft.items[1].translation = "这里的河水很深。"
+$draft | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $batch
+ptz translate validate-batch $batch --mock --json
+if ($LASTEXITCODE) { throw "请先修正草稿" }
+ptz translate apply-batch $batch --mock --dry-run --json
+if ($LASTEXITCODE) { throw "请核对平台变化" }
+```
+
+预览时应看到 `ready=[1003,1004]`、`written=[]`。确认后再执行以下命令。
+
+```powershell
+ptz translate apply-batch $batch --mock --yes --json
+if ($LASTEXITCODE) { throw "保留原批次并检查写入结果" }
+ptz translate apply-batch $batch --mock --dry-run --json
+ptz history --pipeline translate --mock --json
+```
+
+首次提交应返回 `written=[1003,1004]`，再次预览时这两条进入 `matched`。检查账本后可继续导出下一批。
+
+### 换成自己的工程
+
+- 每步指定同一份 `--config`，真实平台去掉 `--mock`。导出和提交预览需要读取平台词条及术语。先核对项目、文件范围、源语言与目标语言。模拟批次无法转交真实项目。
+- `export-batch` 选择 stage 0 且译文为空的词条，遵守 `translate.files` 和 `min_length`，跳过本机待复核项。默认取 100 条，最多 500 条。`truncated=true` 表示还有后续词条。空列表表示当前范围没有候选。仅用 `--json` 即返回完整快照。使用 `--out <新路径> --yes` 时，完整快照写入新文件且 stdout 只返回 `output`、`batch_id`、`count` 等摘要。已有文件不会被覆盖。
+- 保留完整的 `ptz.translation.v1` 对象、顺序和术语，**只填每条的 `items[].translation`**，保存为 UTF-8。批次 ID 用于发现误改，不能用来验证文件来源。`validate-batch` 用快照术语和本地 QA 配置离线检查，无需 Token。检查 `blocked` 和 `findings`，有拦截时整批退回。
+- `apply-batch` 默认预览。它按最新术语重新检查，返回 `terms_changed`，并核对文件、原键、原文、上下文、译文、阶段与复核队列。预检遇到 `conflicts` 时整批不写。即使配置了 `force_overwrite`，也只给空白未译条目写入 **stage 1**。交付前仍需复核。
+
+### 中断后如何续跑
+
+平台写入分块执行，每块写前复核、写后回读。读写之间仍可能发生并发修改，避免多人同时提交同一组词条。遇到冲突或回读失败，已完成的块不会回滚。即使退出码非零，也要检查 JSON 中的 `written`、`unconfirmed`、`conflicts` 和 `error`。
+
+保留原批次文件和状态目录，先用原命令去掉 `--yes` 重新预览。若平台已有相同的阶段 1 译文且本机保留了未确认记录，预览会列入 `recoverable`。确认执行后只补记 TM 和账本，结果列入 `recovered`。仍在 `ready` 的词条才会提交。遇到冲突先用 `ptz string <ID>` 核对现译，勿修改快照字段强行通过。文件进度刷新失败时检查 `warnings`，以词条本身为准。
+
+## 只读复核
+
+以下命令均不调用模型、不改平台阶段。只读查询使用与写入命令相同的配置和状态目录。真实平台查询需 Token。本机账本、TM、复核队列和用量可离线读取，无须 Token。
+
+```powershell
+ptz files -q Map --mock --json
+ptz strings --file-id 101 --stage 1 -q coins --mock --json
+ptz strings --key m2 --original 'You got \V[2] coins.' --mock --json
+ptz string 1001 --mock --json
+ptz terms -q farm --mock --json
+ptz tm lookup "Open" --mock --json
+ptz blocked list --status pending --mock --json
+ptz qa 1001 --translation '你获得了\V[2]金币。' --mock --json
+ptz history --string-id 1001 --mock --json
+ptz usage --days 7 --mock --json
+```
+
+- 列表用 `--limit`、`--offset` 分页。若 `truncated=true`，还有匹配项。查询失败、未查完或匹配多条时，先通过文件 ID、原 key 与原文核对身份。单条详情分别返回平台 `history` 和本机 `local_history`，平台历史可能缺少批量写入。
+- `strings` 和 `terms` 会校验已读页的页码和重复 ID。读到末页时，若平台给出总数，也会核对已读取的条数。预览通过仅表示写入前检查通过。平台明确以 HTTP 401 或 403 拒绝批次写入时，`apply-batch` 返回 `http_status`，请检查账号权限与项目的 API 写入设置。
+- `qa` 不传候选译文时检查当前译文。`ok` 表示查询是否完成，`passed` 才是检查结论。术语来自当前项目本机缓存，检查 `cached_terms`，需要最新术语时先核对平台。查询 `terms` 不写缓存。
+- 缺少数据库时返回 `database_exists=false`，不初始化数据库。`usage` 汇总当前状态目录中已记录的调用，跨项目统计，`days` 控制每日序列，`total` 为累计值。历史共享记录的项目编号可能是 0。模拟平台项目编号为 6896，请隔离模拟和真实状态。
 
 ## 回归测试
 
-`python -m pip install . pytest` 后运行 `python -m pytest tests/test_headless_cli.py`。测试在临时目录中运行内置提取器，写入模拟平台，构造疑问与已检查译文，再回写到独立副本。完整开发测试使用 `.[dev]`。
+`python -m pip install . pytest` 后运行 `python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py`。测试在临时目录中运行内置提取器，写入模拟平台，构造疑问与已检查译文，再回写到独立副本。商源测试模拟 HTTP 响应和用量，不请求真实模型。完整开发测试使用 `.[dev]`。
