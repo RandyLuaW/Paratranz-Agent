@@ -1689,12 +1689,12 @@ def tool_writeback(
         raise RuntimeError(str(exc)) from exc
     report = rep.as_dict()
     # 落一份报告与完整问题明细：job 日志在内存里，进程重启就没了，界面与诊断 Agent 要能事后回看
-    from .writeback_store import save_issues, save_last
+    from .extraction import ExtractionError
+    from .writeback_store import save_run
 
     try:
-        save_last(ctx.state_dir, extraction_id, report)
-        save_issues(ctx.state_dir, extraction_id, rep.issues_full)
-    except OSError as exc:  # 报告存不下来不该让任务失败
+        save_run(ctx.state_dir, extraction_id, report, rep.issues_full)
+    except (OSError, ValueError, ExtractionError) as exc:  # 报告存不下来不该让任务失败
         log(f"报告落盘失败：{exc}", level="warn")
     return report
 

@@ -28,7 +28,7 @@ from ..writeback.base import split_key
 from ..writeback.pipeline import normalize_placeholder_mode
 from .extraction import ExtractionError, get_job, load_entries
 from .extraction.analyze import _is_sensitive, _scrub
-from .writeback_store import load_issues, load_last, save_analysis, save_issues
+from .writeback_store import load_issues, load_last, load_run, save_analysis, save_issues
 
 _SOURCE_EXTS = frozenset({
     ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".py", ".lua", ".rpy", ".cs", ".gd", ".html", ".htm",
@@ -185,9 +185,10 @@ def _enrich_issues(
     client: Any = None,
     project_id: int = 0,
     log: Callable[[str], None] | None = None,
+    initial_issues: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """优先读 `issues.json`，若旧报告缺 `issues.json` 则从 `details` + `entries.jsonl` + 平台补全。"""
-    issues = load_issues(state_dir, extraction_id)
+    """优先使用同快照已读出的 issues；旧报告缺失时从 `details` + `entries.jsonl` + 平台补全。"""
+    issues = list(initial_issues) if initial_issues is not None else load_issues(state_dir, extraction_id)
     if not issues:
         details = report.get("details") or []
         issues = [
@@ -500,15 +501,16 @@ def analyze_writeback(
 ) -> dict[str, Any]:
     """用回写分析 Agent 结合游戏源码与词条文件深度诊断回写报告并产出可执行方案（纯只读）。"""
     say = log or (lambda _m: None)
-    wrap = load_last(state_dir, extraction_id)
+    wrap, saved_issues = load_run(state_dir, extraction_id)
     if wrap is None:
         raise ValueError(f"提取记录 {extraction_id} 尚无回写报告，请先执行一次回写或预览")
+    snapshot_run_id = wrap.get("run_id") if isinstance(wrap.get("run_id"), str) else None
     report = wrap.get("report") or {}
     meta = get_job(state_dir, extraction_id)
     game_dir = Path(report.get("game_dir") or meta.get("game_dir") or "")
 
     say("正在读取回写问题明细与对应词条上下文…")
-    had_saved_issues = bool(load_issues(state_dir, extraction_id))
+    had_saved_issues = bool(saved_issues)
     issues = _enrich_issues(
         state_dir=state_dir,
         extraction_id=extraction_id,
@@ -517,11 +519,12 @@ def analyze_writeback(
         client=client,
         project_id=project_id,
         log=say,
+        initial_issues=saved_issues,
     )
-    if issues and not had_saved_issues:
+    if issues and not had_saved_issues and not wrap.get("run_id"):
         try:
             save_issues(state_dir, extraction_id, issues)
-        except OSError:
+        except (OSError, ValueError):
             pass
     not_written = (
         int(report.get("skipped_placeholder") or 0)
@@ -549,7 +552,9 @@ def analyze_writeback(
             "files_inspected": [],
             "actions": [],
         }
-        save_analysis(state_dir, extraction_id, clean_res)
+        if snapshot_run_id:
+            clean_res["run_id"] = snapshot_run_id
+        save_analysis(state_dir, extraction_id, clean_res, run_id=snapshot_run_id)
         return clean_res
 
     # 聚合统计（让模型看清全局分布，不被单条样本误导）
@@ -653,6 +658,8 @@ def analyze_writeback(
         })
 
     actions = _sanitize_actions(parsed.get("actions"), report=report, issues=issues)
+    if snapshot_run_id:
+        actions = [{**act, "run_id": snapshot_run_id} for act in actions]
     analysis = {
         "extraction_id": extraction_id,
         "analyzed_at": time.time(),
@@ -672,7 +679,9 @@ def analyze_writeback(
         "files_inspected": inspected_files[:30],
         "actions": actions,
     }
-    save_analysis(state_dir, extraction_id, analysis)
+    if snapshot_run_id:
+        analysis["run_id"] = snapshot_run_id
+    save_analysis(state_dir, extraction_id, analysis, run_id=snapshot_run_id)
     say(f"分析完成：定位 {len(analysis['root_causes'])} 类根因，生成 {len(actions)} 个可审批修复方案")
     return analysis
 
@@ -689,13 +698,19 @@ def apply_writeback_action(
 ) -> dict[str, Any]:
     """在用户弹窗显式确认（confirm=True）后执行回写 Agent 给出的修复方案。"""
     from ..writeback import run_writeback
-    from .writeback_store import save_issues, save_last
+    from .extraction import ExtractionError
+    from .writeback_store import save_run
 
     say = log or (lambda _m: None)
     if not confirm:
         raise PermissionError("执行回写 Agent 修复方案前必须先由用户在弹窗中明确确认（confirm=true）")
     if not isinstance(action, dict):
         raise ValueError("action 必须是对象")
+    action_run_id = action.get("run_id")
+    if isinstance(action_run_id, str) and action_run_id:
+        current_last = load_last(ctx.state_dir, extraction_id)
+        if current_last is None or current_last.get("run_id") != action_run_id:
+            raise ValueError("该修复方案对应旧版回写快照，请基于最新回写报告重新分析")
     atype = str(action.get("type") or "").strip().lower()
     params = action.get("params") if isinstance(action.get("params"), dict) else {}
     eff_dry = ctx.settings.dry_run if dry_run is None else bool(dry_run)
@@ -722,9 +737,8 @@ def apply_writeback_action(
         )
         rep_dict = rep.as_dict()
         try:
-            save_last(ctx.state_dir, extraction_id, rep_dict)
-            save_issues(ctx.state_dir, extraction_id, rep.issues_full)
-        except OSError:
+            save_run(ctx.state_dir, extraction_id, rep_dict, rep.issues_full)
+        except (OSError, ValueError, ExtractionError):
             pass
         return {"ok": True, "action_type": atype, "dry_run": wb_dry, "report": rep_dict}
 

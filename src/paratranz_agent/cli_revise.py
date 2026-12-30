@@ -1,7 +1,7 @@
 """Headless export, validation, application and audit of translated string revisions."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated
 
@@ -18,8 +18,11 @@ from .pipelines.revision_batch import (
     read_queries,
     validate_batch,
 )
+from .pipelines.term_audit import scan_terms
+from .server.extraction.paths import is_reparse_or_link
 from .server.redact import redact_diagnostic
 from .store import Store
+from .string_query import DEFAULT_LOOKUP_WORKERS, MAX_LOOKUP_WORKERS
 
 revise_app = typer.Typer(help="导出、校验和受控修订已译词条")
 
@@ -44,7 +47,7 @@ def _command(config, mock, as_json, *, platform=False, readonly=True):
     except CLI_EXIT_EXCEPTIONS:
         raise
     except FAILURES as exc:
-        result = {"ok": False, "error": str(exc)}
+        result.update(ok=False, error=str(exc))
         code = 2 if isinstance(exc, ValueError) else 1
     finally:
         ctx.close()
@@ -70,6 +73,61 @@ def _local(ctx):
             yield store
     else:
         yield None
+
+
+def _check_draft_path(path: Path) -> None:
+    target = path.absolute()
+    for part in (*reversed(target.parents), target):
+        if is_reparse_or_link(part):
+            raise ValueError("批次路径不允许符号链接或目录联接")
+    if target.exists():
+        raise ValueError("目标已存在，不覆盖修订批次")
+    if not target.parent.is_dir():
+        raise ValueError("批次输出目录不存在")
+
+
+@revise_app.command("scan-terms")
+def scan_terms_cmd(
+    file_id: Annotated[int | None, typer.Option("--file-id", min=1)] = None,
+    stages: Annotated[list[int] | None, typer.Option("--stage", help="阶段，可重复，默认 1/2/3")] = None,
+    allow_reviewed: Annotated[bool, typer.Option("--allow-reviewed", help="允许纳入阶段 5")] = False,
+    terms: Annotated[list[str] | None, typer.Option("--term", help="本地按词面或变体筛选，可重复")] = None,
+    names_only: Annotated[bool, typer.Option("--names-only", help="仅检查明确的人名")] = False,
+    term_source: Annotated[str, typer.Option("--term-source", help="platform 或 cache")] = "platform",
+    workers: Annotated[int, typer.Option("--workers", min=1, max=MAX_LOOKUP_WORKERS)] = DEFAULT_LOOKUP_WORKERS,
+    limit: Limit = 100,
+    out_batch: Annotated[Path | None, typer.Option("--out-batch", help="配合 --yes 新建修订草稿")] = None,
+    dry_run: Dry = True,
+    config: Config = None,
+    mock: Mock = False,
+    as_json: Json = False,
+):
+    """只读扫描术语与人名问题，--limit 仅限制报告与草稿条数。QA 未使用 caseSensitive。
+
+    --yes 仅保存本地草稿，译文和阶段保持基线，须结合术语备注人工修订。
+    """
+    with _command(config, mock, as_json, platform=True) as (ctx, result):
+        result.update(scan_complete=False, dry_run=dry_run, exported=False)
+        if not dry_run and out_batch is None:
+            raise ValueError("--yes 仅用于配合 --out-batch 写入新文件")
+        if out_batch is not None:
+            _check_draft_path(out_batch)
+        with (_local(ctx) if term_source == "cache" else nullcontext()) as store:
+            report, batch = scan_terms(
+                ctx.client, ctx.cfg, store, mock=mock, term_source=term_source,
+                terms=terms or (), names_only=names_only, file_id=file_id, stages=stages or (),
+                allow_reviewed=allow_reviewed, workers=workers, limit=limit, redact_note=ctx.redact,
+            )
+        result.update(report)
+        if out_batch is not None and not dry_run:
+            content = batch.model_dump_json(indent=2) + "\n"
+            _check_draft_path(out_batch)
+            try:
+                with out_batch.open("x", encoding="utf-8") as stream:
+                    stream.write(content)
+            except FileExistsError as exc:
+                raise ValueError("目标已存在，不覆盖修订批次") from exc
+            result.update(exported=True, output=ctx.redact(str(out_batch)))
 
 
 @revise_app.command("export-batch")

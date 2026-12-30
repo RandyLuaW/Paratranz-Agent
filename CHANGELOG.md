@@ -2,6 +2,18 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.6.3
+
+> 2026-12-30。新增术语/修订协同扫描工作流、跨 Harness 便携外部 Agent 编排包，并基于真实在线项目演练打磨 `doctor`、`review --file` 与单文件原子回写快照。
+
+- **术语 / 修订协同工作流（`ptz revise scan-terms`）**：新增 `pipelines/term_audit.py` 与 `ptz revise scan-terms`，只读并发严格扫描存量已译词条（默认阶段 `1/2/3` 非空译文，阶段 `5` 需 `--allow-reviewed`，排除 `0/-1/9`）。支持 `platform`（默认严格拉取，不改写本地缓存）与 `cache` 两种术语源，先以完整术语表构 `name_terms` 消解人名别名冲突，再本地按词索引与 `--term`/`--names-only` 筛选并透出脱敏术语 `note`。完整扫描完成后可配合 `--out-batch <新路径> --yes` 导出标准 `ptz.revision.v1` 草稿（保留基线译文与阶段、仅预填 `reason`，绝不自动改译文，独立区分 `scan_complete` 与导出 `truncated`，拒绝覆盖已有文件与符号链接/目录联接）。
+- **外部 Agent 便携编排包（`docs/agent-skill/`）**：新增跨 Harness 标准编排包（`SKILL.md`、`references/workflows.md` 六套 JSON 场景配方、`references/contracts-and-recovery.md` 退出码与断点续跑决策树），配套 `tests/test_agent_skill_docs.py` 自动核对所有配方命令与 Typer 注册树逐参一致且不含本机路径、项目号或凭据。
+- **真实项目演练暴露的三项无头打磨与快照一致性加固**：
+  - `ptz doctor`：`checks[]` 新增 `blocking` 字段，个人项目默认关闭的 `task_feature`（`extra.task=false`）降为非阻断 `WARN`，不再导致无头预检返回 `ok: false` / 退出 1；
+  - `ptz review --file`：支持可重复/逗号分隔的文件与目录前缀范围过滤（复用 `filematch.matches_any`，可与 `--task` 取交集），在计入 `--limit` 与写回前二次校验 `file_id` 归属防服务端忽略过滤越界改写，无匹配时置 `files_unmatched=1` 并显式报错退出 1；
+  - 单文件原子回写快照：`writeback_store` 新增 `save_run`/`load_run`，将 `report` 与 `issues` 同快照内嵌经单次同目录临时文件 + `os.replace`（含 Windows 并发重试与符号链接/目录联接防御）发布至 `last.json`，CLI 仅 `--yes` 落盘脱敏快照（失败返 `report_saved=False` 与 `report_save_error`，`--json` 保持 `stderr` 干净），分析报告 `analysis.json` 与修复方案绑定快照 `run_id` 拒绝过期执行，`writeback-clean` 按物理 `report_file_count` 精确对齐预览与实删计数。
+- **无头 CI 与文档同步**：GitHub Actions 无 Web 矩阵扩展至 13 套无 Web/Click 回归套件（新增 `test_term_audit.py`、`test_agent_skill_docs.py`），同步更新 `docs/headless.md` 与中英文 README。
+
 ## v0.6.2
 
 > 2026-12-30。新增独立于空白翻译批次的已译词条受控修订与回放审计、超大项目无 `file_id` 并发严格查证，并加固跨页分页完整性检查。

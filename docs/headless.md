@@ -1,6 +1,6 @@
 # ParaTranz Agent 无头 CLI 指南
 
-本指南适用于 v0.6 系列。外部 Harness 负责分析样本和维护项目规则。`ptz` 可完成提取、校验、平台同步、翻译和回写，基础安装无需启动后台服务。Windows 免安装包使用 PowerShell 中的 `.\ptz.bat`，源码安装使用 `ptz`。
+本指南适用于 v0.6 系列。外部 Harness 负责分析样本和维护项目规则。`ptz` 可完成提取、校验、平台同步、翻译和回写，基础安装无需启动后台服务。Windows 免安装包使用 PowerShell 中的 `.\ptz.bat`，源码安装使用 `ptz`。需要把无头 CLI 直接接入任意外部 Agent Harness 时，也可参考便携编排包 [docs/agent-skill/SKILL.md](agent-skill/SKILL.md)。
 
 ## 离线最小示例
 
@@ -42,7 +42,7 @@ ptz sync-extraction $id --mock --path demo --dry-run --json
 - 自动化需同时检查进程退出码和 JSON 的 `ok`，失败时也可读取结构化诊断。常见退出码为 0（成功）、1（执行或校验失败）、2（参数或前置条件错误）。参数解析器可能只向 stderr 写用法提示。持续运行的 `watch --json` 按轮输出，与单次命令分开处理。实际提取成功还返回 `extraction_id`、`stats`、`errors` 和 `warnings`。校验在去重前执行。提取器运行失败或发现重复键返回 1，缺失配置、未确认风险、空结果或不完整的记录返回 2。
 - 默认提取预览只解析参数与脚本路径。实际执行需要 `--yes --accept-risk`。这两个参数仅授权本地提取。同步和回写分别预览，分别决定是否执行。真实平台使用单独的配置、状态目录和有效凭据，核对目标项目、文件范围与变更统计后再写入。
 - 使用 `ptz writeback <ID> --mock --dry-run --json` 可以预览回写。模拟平台没有对应已检查译文时，写入数为零。默认门槛是已检查，疑问项始终排除。原包保持只读，交付时指定独立 `--out-dir`。
-- 自动化回写请同时检查退出码和 JSON 的 `ok`。文件写入失败或译文拉取不完整时可能已生成部分文件，需检查报告中的 `failed_files`、`pulled_truncated` 和 `errors`。占位符拦截与阶段跳过分别报告。
+- 自动化回写请同时检查退出码和 JSON 的 `ok`。文件写入失败或译文拉取不完整时可能已生成部分文件，需检查报告中的 `failed_files`、`pulled_truncated` 和 `errors`。占位符拦截与阶段跳过分别报告。`ptz writeback --yes` 执行后会以原子替换落盘脱敏的 `last_report`（涵盖部分失败），并在 JSON 中返回 `report_saved`（落盘失败时另附 `report_save_error`，不推翻已完成的文件写入）；`--dry-run` 预览不写也不覆盖已有报告。
 - 旧 WebUI 和自修改补丁管理需要 `python -m pip install -e ".[web]"`。日常 CLI 不依赖这组包。
 
 ## 直接接入外部五字段工程
@@ -99,6 +99,7 @@ ptz translate --config $cfg --file 'chapter-01/' --limit 20 --json
 - `--file` 可重复，填写平台文件全名或目录前缀。未匹配会报错。`--limit` 省略时沿用共享设置的 `per_run_limit`。默认预览仍会调用模型、产生费用并写本机记录。确认项目、范围和 `would_write` 后，再将相同命令加 `--yes`。`--mock` 只模拟 ParaTranz，模型仍走所配端点。
 - `--json` 返回任务编号、计数、`terms_status`、用量和交接路径。共享设置按 `job_id` 和实际调用模型记账，可用 `ptz usage --config $cfg --json` 查明细。预算在任务开始前和翻译批次前检查，已发出的并发请求仍可能产生费用。
 - 出错或中断时先看 `ok`、`error_kind`、`written` 和任务编号，再用 `ptz history --pipeline translate --config $cfg --json` 及平台词条复核。若报告 `handoff_updated=false`，或交接文件停在“运行中或已中断”，先查实际平台状态再继续。成功提交的词条仍为阶段 1，交付前需要复核。
+- `ptz review` 支持与 `translate` 相同语义的 `--file` 范围过滤（可重复或逗号分隔，按文件全名或目录前缀匹配），可配合 `--task` 取交集；未匹配任何平台文件时置 `files_unmatched=1` 并以非零退出，避免退化成全项目校对。
 
 ## 外部翻译批次
 
@@ -151,13 +152,17 @@ ptz history --pipeline translate --mock --json
 
 ```powershell
 $rev = "./修订 01.json"
-ptz revise export-batch --id 1002 --out $rev --yes --mock --json
+ptz revise scan-terms --term "farm" --term-source platform --out-batch $rev --dry-run --mock --json
+ptz revise scan-terms --term "farm" --term-source platform --out-batch $rev --yes --mock --json
+ptz revise export-batch --id 1002 --out "./修订 02.json" --yes --mock --json
 # 仅编辑每条的 new_translation、target_stage（可选）和 reason（可选），保留基线与 batch_id
 ptz revise validate-batch $rev --mock --json
 ptz revise apply-batch $rev --mock --dry-run --json
 ptz revise apply-batch $rev --mock --yes --json
 ptz revise audit --limit 20 --mock --json
 ```
+
+- `scan-terms` 用于术语/修订协同：只读扫描存量已译词条（默认阶段 `1/2/3` 非空译文，`5` 需 `--allow-reviewed`，排除 `0/-1/9`），复用完整术语表消解人名冲突与 QA 检查规则（当前 QA 不使用平台 `caseSensitive` 开关），本地按 `--term`（词面或变体）与 `--names-only` 筛选并透出脱敏术语 `note`。`--term-source` 支持 `platform`（默认严格拉取，不改写本地缓存）或 `cache`；完整并发扫描完成后，配合 `--out-batch <新路径> --yes` 导出标准 `ptz.revision.v1` 草稿（`new_translation` 与 `target_stage` 保持基线值，仅预填 `reason`，严禁自动替换写平台；`scan_complete` 与导出 `truncated` 独立报告，分页失败不导出，拒绝覆盖已有文件与符号链接/目录联接）。
 
 - `export-batch` 支持 `--id`（可重复）、`--input <queries.json>` 或 `--file-id`/`--stage`/`-q` 精确选条，仅导出已有非空译文且阶段为 `1/2/3/5` 的词条（排除未译 `0`、隐藏 `-1` 与锁定 `9`；已审核 `5` 默认排除，需显式 `--allow-reviewed`）。每条锁定基线（`id`/`file_id`/`file_name`/`key`/`original`/`context`/`base_translation`/`base_stage`）与防误改 `batch_id`。
 - `validate-batch` 离线检查格式、`batch_id`、目标阶段（默认不高于 `base_stage`，升阶需 `--allow-stage-upgrade`）、空译文与无改动项，并以导出术语快照执行完整 QA。
@@ -217,6 +222,7 @@ ptz writeback-clean --orphans --scope all --dry-run --json
 ```
 
 - `settings init` 生成不含明文凭据的共享 `settings.json`（已有文件需 `--force` 才替换并备份）；`settings show` 全字段脱敏输出；`settings validate` 严格校验未知键、字段类型、HTTP(S) `base_url` 与运行配置转换，并列出五个核心槽位的路由状态。
+- `ptz doctor` 的 `checks[]` 为每项标注 `blocking` 布尔值：可选的平台任务分派开关 `task_feature` 标记为 `blocking=false`（普通表格显示 `WARN`），未开启时不影响顶层 `ok` 与无头主流程预检；阻断项或任一路由槽位不可用时仍退出 1。
 - `extractions-clean` 与 `writeback-clean` 默认只预览待删列表与预计释放字节数，加 `--yes` 才删除磁盘记录；两条命令均按实际目录名核对记录并拒绝跟随符号链接或 Windows 目录联接。
 
 ## 刷新本地术语缓存
@@ -235,7 +241,7 @@ ptz sync-terms --config $configPath --json
 
 ```powershell
 python -c "import importlib.util as u; assert not any(u.find_spec(k) for k in ('fastapi', 'starlette', 'uvicorn'))"
-python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py tests/test_revision_batch.py tests/test_v062_cli_contracts.py
+python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py tests/test_revision_batch.py tests/test_v062_cli_contracts.py tests/test_term_audit.py tests/test_agent_skill_docs.py
 ```
 
 测试在临时目录中运行内置提取器，使用模拟平台准备疑问与已检查译文，再回写到独立副本。商源测试模拟 HTTP 响应和用量，不请求真实模型。完整开发测试使用 `.[dev]`。

@@ -21,7 +21,7 @@ from ..jobs import JobRunner
 from ..params import as_bool, as_int
 from ..settings import SettingsStore
 from ..tools import DANGEROUS_TOOLS, TOOL_SPECS, AppContext
-from ..writeback_store import load_issues, load_last
+from ..writeback_store import load_run
 from .memory import ProjectMemory
 from .permissions import classify_software_tool
 
@@ -608,8 +608,7 @@ class HubToolRegistry:
             rec = get_extraction_job(self.ctx.state_dir, eid)
         except Exception:  # noqa: BLE001
             rec = None
-        last = load_last(self.ctx.state_dir, eid)
-        issues = load_issues(self.ctx.state_dir, eid)
+        last, issues = load_run(self.ctx.state_dir, eid)
         ext_log = ""
         try:
             ext_log = extraction_job_log(self.ctx.state_dir, eid)[-2000:]

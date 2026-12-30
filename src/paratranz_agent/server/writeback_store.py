@@ -13,7 +13,9 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -50,18 +52,105 @@ def _check_id(extraction_id: str) -> str:
 
 
 def _run_root(state_dir: Path, extraction_id: str) -> Path:
-    p = Path(state_dir) / "writeback" / _safe(extraction_id)
-    p.mkdir(parents=True, exist_ok=True)
+    """定位并创建回写目录；拒绝路径上的符号链接、目录联接与越界重定向。"""
+    safe = _safe(extraction_id)
+    try:
+        p = resolve_state_child(state_dir, "writeback", safe, what="回写目录")
+        p.mkdir(parents=True, exist_ok=True)
+        p = resolve_state_child(state_dir, "writeback", safe, what="回写目录")
+    except ExtractionError as exc:
+        raise ValueError(str(exc)) from exc
     return p
 
 
-def save_last(state_dir: Path, extraction_id: str, report: dict[str, Any]) -> Path:
-    """保存最近一次回写报告（附带落盘时间，便于界面显示"多久之前"）。"""
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """同目录临时文件 + os.replace 原子落盘；拒绝覆盖链接类目标。"""
+    if is_reparse_or_link(path):
+        raise ValueError(f"拒绝写入符号链接或目录联接报告：{path.name}")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            tmp_path = Path(stream.name)
+            stream.write(json.dumps(payload, ensure_ascii=False, indent=1))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if is_reparse_or_link(path):
+            raise ValueError(f"拒绝写入符号链接或目录联接报告：{path.name}")
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_json_report(state_dir: Path, extraction_id: str, filename: str) -> Any | None:
+    """只读加载报告文件；非法 id、链接逃逸、缺失或坏 JSON 统一返回 None。"""
+    try:
+        path = resolve_state_child(
+            state_dir, "writeback", _safe(extraction_id), filename, what="回写报告"
+        )
+    except ExtractionError:
+        return None
+    for attempt in range(6):
+        try:
+            if not path.is_file():
+                return None
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == 5:
+                return None
+            time.sleep(0.005 * (attempt + 1))
+        except (OSError, json.JSONDecodeError):
+            return None
+    return None
+
+
+def save_last(
+    state_dir: Path,
+    extraction_id: str,
+    report: dict[str, Any],
+    *,
+    issues: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    saved_at: float | None = None,
+) -> Path:
+    """保存最近一次回写报告（可选同快照内嵌 issues，单次原子落盘）。"""
     _check_id(extraction_id)
-    payload = {"saved_at": time.time(), "report": report}
+    payload: dict[str, Any] = {
+        "saved_at": time.time() if saved_at is None else float(saved_at),
+        "report": report,
+    }
+    if run_id:
+        payload["run_id"] = str(run_id)
+    if issues is not None:
+        payload["issues"] = list(issues)
     path = _run_root(state_dir, extraction_id) / "last.json"
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_json_atomic(path, payload)
     return path
+
+
+def _strip_last_wrap(data: dict[str, Any]) -> dict[str, Any]:
+    wrap: dict[str, Any] = {"saved_at": data.get("saved_at"), "report": data["report"]}
+    if data.get("run_id"):
+        wrap["run_id"] = data["run_id"]
+    return wrap
 
 
 def load_last(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
@@ -74,25 +163,82 @@ def load_last(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
         _check_id(extraction_id)
     except Exception:  # noqa: BLE001 - 非法 id 等价于"没有这条记录"
         return None
-    path = Path(state_dir) / "writeback" / _safe(extraction_id) / "last.json"
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    data = _read_json_report(state_dir, extraction_id, "last.json")
     if not isinstance(data, dict) or "report" not in data:
         return None
-    return data
+    return _strip_last_wrap(data)
 
 
-def save_issues(state_dir: Path, extraction_id: str, issues: list[dict[str, Any]]) -> Path:
+def save_issues(
+    state_dir: Path,
+    extraction_id: str,
+    issues: list[dict[str, Any]],
+    *,
+    run_id: str | None = None,
+    saved_at: float | None = None,
+) -> Path:
     """保存最近一次回写的完整结构化未写入明细（含原文/译文/string_id），供诊断 Agent 查阅。"""
     _check_id(extraction_id)
-    payload = {"saved_at": time.time(), "total": len(issues), "issues": issues}
+    payload: dict[str, Any] = {
+        "saved_at": time.time() if saved_at is None else float(saved_at),
+        "total": len(issues),
+        "issues": issues,
+    }
+    if run_id:
+        payload["run_id"] = str(run_id)
     path = _run_root(state_dir, extraction_id) / "issues.json"
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_json_atomic(path, payload)
     return path
+
+
+def save_run(
+    state_dir: Path,
+    extraction_id: str,
+    report: dict[str, Any],
+    issues: list[dict[str, Any]],
+) -> Path:
+    """将回写报告与完整问题清单合为单次原子快照写入 `last.json`。
+
+    单次同目录临时文件 + `os.replace` 发布，彻底消除双文件并发交错、
+    半写入错配与清理误删；读取端 `load_run` / `load_issues` 均优先从同一份
+    `last.json` 快照读取。
+    """
+    return save_last(
+        state_dir,
+        extraction_id,
+        report,
+        issues=list(issues),
+        run_id=uuid.uuid4().hex,
+    )
+
+
+def load_run(
+    state_dir: Path, extraction_id: str
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """单次读取同一次回写快照的 `(last_wrap, issues)`，避免分析阶段跨轮次 TOCTOU。"""
+    try:
+        _check_id(extraction_id)
+    except Exception:  # noqa: BLE001
+        return None, []
+    data = _read_json_report(state_dir, extraction_id, "last.json")
+    if not isinstance(data, dict) or "report" not in data:
+        return None, []
+    wrap = _strip_last_wrap(data)
+    if isinstance(data.get("issues"), list):
+        return wrap, list(data["issues"])
+    legacy = _read_json_report(state_dir, extraction_id, "issues.json")
+    if not isinstance(legacy, dict) or not isinstance(legacy.get("issues"), list):
+        return wrap, []
+    last_rid = wrap.get("run_id")
+    issues_rid = legacy.get("run_id")
+    if last_rid or issues_rid:
+        if not (
+            isinstance(last_rid, str)
+            and isinstance(issues_rid, str)
+            and last_rid == issues_rid
+        ):
+            return wrap, []
+    return wrap, list(legacy["issues"])
 
 
 def load_issues(state_dir: Path, extraction_id: str) -> list[dict[str, Any]]:
@@ -100,23 +246,41 @@ def load_issues(state_dir: Path, extraction_id: str) -> list[dict[str, Any]]:
         _check_id(extraction_id)
     except Exception:  # noqa: BLE001
         return []
-    path = Path(state_dir) / "writeback" / _safe(extraction_id) / "issues.json"
-    if not path.is_file():
+    last_raw = _read_json_report(state_dir, extraction_id, "last.json")
+    if isinstance(last_raw, dict) and "report" in last_raw:
+        if isinstance(last_raw.get("issues"), list):
+            return list(last_raw["issues"])
+        last_rid = last_raw.get("run_id")
+    else:
+        last_rid = None
+    data = _read_json_report(state_dir, extraction_id, "issues.json")
+    if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
         return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    rows = data.get("issues") if isinstance(data, dict) else None
-    return rows if isinstance(rows, list) else []
+    issues_rid = data.get("run_id")
+    if issues_rid or last_rid:
+        if not (
+            isinstance(issues_rid, str)
+            and isinstance(last_rid, str)
+            and issues_rid == last_rid
+        ):
+            return []
+    return list(data["issues"])
 
 
-def save_analysis(state_dir: Path, extraction_id: str, analysis: dict[str, Any]) -> Path:
+def save_analysis(
+    state_dir: Path,
+    extraction_id: str,
+    analysis: dict[str, Any],
+    *,
+    run_id: str | None = None,
+) -> Path:
     """持久化最近一次回写 Agent 分析报告（含建议动作），刷新页面不丢失。"""
     _check_id(extraction_id)
-    payload = {"saved_at": time.time(), "analysis": analysis}
+    payload: dict[str, Any] = {"saved_at": time.time(), "analysis": analysis}
+    if run_id:
+        payload["run_id"] = str(run_id)
     path = _run_root(state_dir, extraction_id) / "analysis.json"
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_json_atomic(path, payload)
     return path
 
 
@@ -125,15 +289,19 @@ def load_analysis(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
         _check_id(extraction_id)
     except Exception:  # noqa: BLE001
         return None
-    path = Path(state_dir) / "writeback" / _safe(extraction_id) / "analysis.json"
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    data = _read_json_report(state_dir, extraction_id, "analysis.json")
     if not isinstance(data, dict) or not isinstance(data.get("analysis"), dict):
         return None
+    analysis_rid = data.get("run_id")
+    last = load_last(state_dir, extraction_id)
+    last_rid = last.get("run_id") if isinstance(last, dict) else None
+    if analysis_rid or last_rid:
+        if not (
+            isinstance(analysis_rid, str)
+            and isinstance(last_rid, str)
+            and analysis_rid == last_rid
+        ):
+            return None
     return data
 
 
@@ -210,6 +378,7 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
                 and (ext_root / eid / "meta.json").is_file()
             )
             report_bytes = 0
+            report_file_count = 0
             has_report = False
             has_issues = False
             has_analysis = False
@@ -218,6 +387,7 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
             for fname in _REPORT_FILES:
                 fp = entry / fname
                 if fp.is_file() and not is_reparse_or_link(fp):
+                    report_file_count += 1
                     try:
                         report_bytes += int(fp.stat().st_size)
                     except OSError:
@@ -226,8 +396,11 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
                         has_report = True
                         try:
                             d = json.loads(fp.read_text(encoding="utf-8"))
-                            if isinstance(d, dict) and isinstance(d.get("saved_at"), (int, float)):
-                                report_saved_at = float(d["saved_at"])
+                            if isinstance(d, dict):
+                                if isinstance(d.get("saved_at"), (int, float)):
+                                    report_saved_at = float(d["saved_at"])
+                                if isinstance(d.get("issues"), list):
+                                    has_issues = True
                         except (OSError, json.JSONDecodeError):
                             pass
                     elif fname == "issues.json":
@@ -272,6 +445,7 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
                 "has_analysis": has_analysis,
                 "report_saved_at": report_saved_at,
                 "report_bytes": report_bytes,
+                "report_file_count": report_file_count,
                 "backups": backups,
                 "backup_count": len(backups),
                 "backup_bytes": backup_bytes,

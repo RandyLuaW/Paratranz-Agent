@@ -44,7 +44,7 @@ from .pipelines import (
     StyleGuidePipeline,
 )
 from .project_memory import counters
-from .server.redact import redact
+from .server.redact import redact, redact_diagnostic
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -219,9 +219,11 @@ def doctor(
         with _guard(ctx, as_json):
             report: dict = {"ok": True, "checks": []}
 
-            def check(name: str, ok: bool, detail: str = "") -> None:
-                report["checks"].append({"name": name, "ok": ok, "detail": detail})
-                if not ok:
+            def check(name: str, ok: bool, detail: str = "", *, blocking: bool = True) -> None:
+                report["checks"].append({
+                    "name": name, "ok": ok, "detail": detail, "blocking": blocking,
+                })
+                if not ok and blocking:
                     report["ok"] = False
 
             check("config", True, f"project.id={ctx.cfg.project.id}")
@@ -259,7 +261,9 @@ def doctor(
                     report["project"] = info.model_dump()
                     check("api", True, f"{info.name}（{info.source}→{info.dest}）")
                     check("task_feature", bool(info.extra.get("task")),
-                          "已开启，可自动分派任务" if info.extra.get("task") else "未开启（extra.task=false），plan 会失败")
+                          "已开启，可自动分派任务" if info.extra.get("task") else
+                          "未开启（extra.task=false）；任务分派不可用，不影响无头主流程",
+                          blocking=False)
                     check("api_edit", not bool(info.extra.get("disableApiEdit")),
                           "允许 API 写入" if not info.extra.get("disableApiEdit") else "项目禁止非管理员 API 写入")
                     check("review_mode", True, f"校对等级 {info.review_mode}")
@@ -286,7 +290,11 @@ def doctor(
                 t.add_column("结果")
                 t.add_column("说明")
                 for c in report["checks"]:
-                    t.add_row(c["name"], "[green]OK[/green]" if c["ok"] else "[red]FAIL[/red]", c["detail"])
+                    status = (
+                        "[green]OK[/green]" if c["ok"]
+                        else ("[red]FAIL[/red]" if c.get("blocking", True) else "[yellow]WARN[/yellow]")
+                    )
+                    t.add_row(c["name"], status, c["detail"])
                 console.print(t)
                 if report.get("routes"):
                     rt = Table(title="模型路由")
@@ -502,6 +510,7 @@ def review(
     config: Optional[str] = typer.Option(None, "--config", help="共享 settings.json 或旧版 YAML"),
     task: Optional[int] = typer.Option(None, "--task", help="只校对某个任务关联的词条"),
     limit: Optional[int] = typer.Option(None, "--limit"),
+    files: Optional[list[str]] = typer.Option(None, "--file", help="平台文件或目录前缀，可重复"),  # noqa: B008
     dry_run: bool = typer.Option(True, "--dry-run/--yes"),
     include_disputed: bool = typer.Option(
         False, "--include-disputed", help="同时复核「有疑问」的条目（默认跳过，避免死循环）"
@@ -513,6 +522,9 @@ def review(
     ctx = _ctx(config, mock, as_json=as_json)
     try:
         with _guard(ctx, as_json):
+            scope = [part.strip() for value in files or [] for part in value.split(",") if part.strip()]
+            if files and not scope:
+                raise ValueError("--file 需要非空的文件或目录")
 
             def _progress(msg: str) -> None:
                 # 打到 stderr：--json 的 stdout 必须保持是纯 JSON，上层还要解析
@@ -521,11 +533,14 @@ def review(
             with ctx.model_step("review") as job_id:
                 pipe = ctx.pipeline("review", ReviewPipeline, job_id=job_id, log=None if as_json else _progress)
                 stats = pipe.run(task=task, limit=ctx.run_limit(limit), dry_run=dry_run,
-                                 include_disputed=include_disputed)
+                                 include_disputed=include_disputed, files=scope or None)
 
-            ok = not (stats.errors or stats.failed_batches)
+            ok = not (stats.errors or stats.failed_batches or stats.files_unmatched)
             if as_json:
-                _emit({**counters(stats.as_dict()), "dry_run": dry_run, "ok": ok}, True)
+                payload = {**counters(stats.as_dict()), "dry_run": dry_run, "ok": ok}
+                if stats.files_unmatched:
+                    payload.setdefault("error", "没有匹配 --file 范围的平台文件")
+                _emit(payload, True)
             else:
                 t = Table(title="校对结果")
                 t.add_column("指标")
@@ -689,8 +704,25 @@ def writeback(
                 err_console.print(msg, style="red", markup=False)
             raise typer.Exit(2) from exc
 
-        data = rep.as_dict()
+        report = redact_diagnostic(rep.as_dict(), ctx.redact)
+        data = dict(report)
         data["ok"] = not (rep.failed_files or rep.errors or rep.pulled_truncated)
+        if not dry_run:
+            from paratranz_agent.server import writeback_store
+            from paratranz_agent.server.extraction import ExtractionError
+
+            saved = False
+            try:
+                issues = redact_diagnostic(rep.issues_full, ctx.redact)
+                writeback_store.save_run(ctx.cfg.state_path, extraction_id, report, issues)
+                saved = True
+            except (OSError, ValueError, ExtractionError) as exc:
+                data["report_save_error"] = (
+                    f"回写报告落盘失败：{ctx.redact(str(exc))}"
+                )[:500]
+                if not as_json:
+                    err_console.print(data["report_save_error"], style="yellow", markup=False)
+            data["report_saved"] = saved
         if as_json:
             _emit(data, True)
         else:
@@ -719,7 +751,7 @@ def writeback(
                 ))
             if dry_run:
                 console.print("[yellow]dry-run：未写入任何文件[/yellow]，加 --yes 执行")
-            for message in rep.errors:
+            for message in data.get("errors") or []:
                 err_console.print(message, style="red", markup=False)
         if not data["ok"]:
             raise typer.Exit(1)

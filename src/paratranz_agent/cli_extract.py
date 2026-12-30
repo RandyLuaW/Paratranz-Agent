@@ -329,11 +329,14 @@ def _check_wb_scope(scope: str) -> str:
 
 
 def _wb_clean_entry(extraction_id: str, item: dict, scope: str) -> dict:
+    report_count = (
+        int(item["report_file_count"])
+        if "report_file_count" in item
+        else sum(1 for key in ("has_report", "has_issues", "has_analysis") if item.get(key))
+    )
     if scope == "reports":
         freed = int(item.get("report_bytes") or 0)
-        removed_reports = sum(
-            1 for key in ("has_report", "has_issues", "has_analysis") if item.get(key)
-        )
+        removed_reports = report_count
         removed_backups = 0
     elif scope == "backups":
         freed = int(item.get("backup_bytes") or 0)
@@ -341,9 +344,7 @@ def _wb_clean_entry(extraction_id: str, item: dict, scope: str) -> dict:
         removed_backups = int(item.get("backup_count") or 0)
     else:
         freed = int(item.get("total_bytes") or 0)
-        removed_reports = sum(
-            1 for key in ("has_report", "has_issues", "has_analysis") if item.get(key)
-        )
+        removed_reports = report_count
         removed_backups = int(item.get("backup_count") or 0)
     return {
         "extraction_id": extraction_id,

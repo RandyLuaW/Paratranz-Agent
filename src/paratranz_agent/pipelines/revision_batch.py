@@ -252,24 +252,37 @@ def export_batch(client: ParaTranzClient, cfg: AgentConfig, store: Store | None,
         if len(rows) == limit:
             truncated = True
             break
-        rows.append(Revision(
-            id=s.id, file_id=fid, file_name=files[fid], key=s.key, original=s.original,
-            context=s.context or "", base_translation=s.translation, base_stage=s.stage,
-            new_translation=s.translation, target_stage=s.stage, reason="",
-        ))
+        rows.append(revision_row(s, fid, files[fid]))
     terms = _terms(client, store, [r.original for r in rows], cfg) if rows else []
+    return build_batch(cfg, client.project_id, mock=mock, rows=rows, terms=terms,
+                       allow_reviewed=allow_reviewed, truncated=truncated, redact_note=redact_note)
+
+
+def revision_row(s: StringItem, fid: int, file_name: str, *, reason: str = "") -> Revision:
+    """新草稿只记录基线和说明，不自动改动译文或阶段。"""
+    return Revision(
+        id=s.id, file_id=fid, file_name=file_name, key=s.key, original=s.original,
+        context=s.context or "", base_translation=s.translation, base_stage=s.stage,
+        new_translation=s.translation, target_stage=s.stage, reason=reason,
+    )
+
+
+def build_batch(cfg: AgentConfig, project: int, *, mock: bool, rows: list[Revision],
+                terms: list[GlossaryEntry], allow_reviewed: bool, truncated: bool,
+                redact_note: Callable[[str], str] | None = None) -> RevisionBatch:
+    """用同一套快照、身份与结构校验封装所有修订草稿。"""
     if redact_note:
         for term in terms:
             if term.note:
                 term.note = redact_note(term.note)
     batch = RevisionBatch(
-        format="ptz.revision.v1", ok=True, mock=mock, project_id=client.project_id,
+        format="ptz.revision.v1", ok=True, mock=mock, project_id=project,
         source_lang=cfg.project.source_lang, target_lang=cfg.project.target_lang,
         allow_reviewed=allow_reviewed, items=rows, truncated=truncated, batch_id="0" * 64,
         terms=terms,
     )
     batch.batch_id = batch.identity(cfg)
-    _check_batch(batch, cfg, client.project_id, mock)
+    _check_batch(batch, cfg, project, mock)
     return batch
 
 

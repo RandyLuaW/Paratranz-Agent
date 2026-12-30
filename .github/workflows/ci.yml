@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/headless-cli, feat/v0.6.1, feat/v0.6.2]
+    branches: [main, feat/headless-cli, feat/v0.6.1, feat/v0.6.2, feat/v0.6.3]
   pull_request:
   workflow_dispatch:
 
@@ -35,7 +35,7 @@ jobs:
       - name: Verify installed CLI entry point
         run: ptz extract --help
       - name: Run headless tests
-        run: python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py tests/test_revision_batch.py tests/test_v062_cli_contracts.py
+        run: python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py tests/test_revision_batch.py tests/test_v062_cli_contracts.py tests/test_term_audit.py tests/test_agent_skill_docs.py
 
   check:
     name: ${{ matrix.os }} / py${{ matrix.python }}

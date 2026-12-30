@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from ..config import AgentConfig
 from ..errors import BudgetExceeded
+from ..filematch import matches_any
 from ..llm import BaseLLM, LLMError, LLMNotConfigured, build_messages, extract_json
 from ..models import Stage, StringItem
 from ..qa import Issue, QAReport, Severity, run_qa
@@ -162,6 +163,9 @@ class ReviewStats:
     # 模型没回 verdict / 整批失败：保持原状，不算通过
     skipped_no_verdict: int = 0
     failed_batches: int = 0
+    # --file 范围没有匹配到任何平台文件：不能把空 file_ids 传给 iter_strings，
+    # 否则客户端会忽略过滤退化成全项目扫描。
+    files_unmatched: int = 0
     # 撞到单任务预算而停下：与"模型失败"分开记，别让人以为是网关坏了
     budget_stopped: bool = False
     # stage=1 但译文为空的脏数据条数（打回或重置，见 run()）
@@ -193,6 +197,7 @@ class ReviewStats:
             "would_write": self.would_write,
             "skipped_no_verdict": self.skipped_no_verdict,
             "failed_batches": self.failed_batches,
+            "files_unmatched": self.files_unmatched,
             "budget_stopped": self.budget_stopped,
             "empty_translation": self.empty_translation,
             "issue_action": self.issue_action,
@@ -258,6 +263,7 @@ class ReviewPipeline:
         task: int | None = None,
         limit: int | None = None,
         include_disputed: bool = False,
+        files: Sequence[str] | None = None,
         max_items: int = DEFAULT_MAX_ITEMS,
         stats: "ReviewStats | None" = None,
     ) -> list[StringItem]:
@@ -275,11 +281,27 @@ class ReviewPipeline:
         到上限只是安静地 `return`，不记这一笔的话报表会声称「全审完了」。
         """
         stages = (Stage.TRANSLATED, Stage.DISPUTED) if include_disputed else (Stage.TRANSLATED,)
+        wanted = [part for part in (files or []) if str(part).strip()]
+        file_ids: list[int] | None = None
+        allowed_files: set[int] | None = None
+        if wanted:
+            file_ids = [
+                f.id for f in self.client.list_files() if matches_any(f.name, wanted)
+            ]
+            if not file_ids:
+                if stats is not None:
+                    stats.files_unmatched = 1
+                return []
+            allowed_files = set(file_ids)
         out: list[StringItem] = []
         for st in stages:
             taken = 0
-            for s in self.client.iter_strings(task=task, stage=st, max_items=max_items):
+            for s in self.client.iter_strings(
+                task=task, file=file_ids, stage=st, max_items=max_items
+            ):
                 taken += 1
+                if allowed_files is not None and s.file_id not in allowed_files:
+                    continue
                 out.append(s)
                 if limit and len(out) >= limit:
                     return out
@@ -380,6 +402,7 @@ class ReviewPipeline:
         limit: int | None = None,
         dry_run: bool = False,
         include_disputed: bool = False,
+        files: Sequence[str] | None = None,
         max_items: int = DEFAULT_MAX_ITEMS,
         on_items: "Callable[[list[dict]], None] | None" = None,
         budget_check: "Callable[[], None] | None" = None,
@@ -402,6 +425,7 @@ class ReviewPipeline:
             task=task,
             limit=limit,
             include_disputed=include_disputed,
+            files=files,
             max_items=max_items,
             stats=stats,
         )
