@@ -376,10 +376,10 @@ def audit(state: Path, *, batch_id: str | None = None, limit: int = 50) -> list[
         for path in paths:
             if path.is_file():
                 with path.open("rb") as stream:
-                    yield from _audit_events(stream, path.stem)
+                    yield from enumerate(_audit_events(stream, path.stem))
 
-    return [event.model_dump() for event in heapq.nlargest(
-        limit, events(), key=lambda e: e.timestamp_ns,
+    return [event.model_dump() for _, event in heapq.nlargest(
+        limit, events(), key=lambda pair: (pair[1].timestamp_ns, pair[0]),
     )]
 
 

@@ -521,3 +521,15 @@ def test_export_batch_scope_reads_all_pages_when_middle_page_drops_pagecount(env
         rev.export_batch(client, cfg, None, mock=True, limit=10, stage=1)
 
 
+def test_audit_orders_later_event_first_on_tied_timestamp_ns(env, monkeypatch):
+    """Windows py3.11 粗粒度时钟下同毫秒连续写入的两条审计事件，audit 仍按最新追加优先。"""
+    _, client, cfg = env
+    batch = edit(export(env))
+    monkeypatch.setattr(rev.time, "time_ns", lambda: 1_700_000_000_000_000_000)
+    with Store(cfg.state_location / "agent.db") as store:
+        result = rev.apply_batch(batch, client, cfg, store, dry_run=False)
+    assert result["ok"] and result["written"] == [1000, 1002]
+    events = rev.audit(cfg.state_location, batch_id=batch.batch_id, limit=2)
+    assert [event["id"] for event in events] == [1002, 1000]
+
+
