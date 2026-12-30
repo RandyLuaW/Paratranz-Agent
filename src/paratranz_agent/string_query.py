@@ -8,16 +8,48 @@
 from __future__ import annotations
 
 import time as _time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Iterator, Sequence
 
-from .client import ParaTranzClient, ParaTranzError
-from .models import STAGE_ZH, string_view
+from .client import (
+    FILE_FILTER_CHUNK,
+    ParaTranzClient,
+    ParaTranzError,
+    _check_query_page,
+    _check_query_total,
+    _merge_query_total,
+)
+from .models import STAGE_ZH, StringItem, string_view
 from .store import Store
 
 MAX_LOCAL_HOURS = 24 * 365
 MAX_LOOKUP_QUERIES = 500
+DEFAULT_LOOKUP_WORKERS = 6
+MAX_LOOKUP_WORKERS = 8
+MAX_SERVER_FILTER_QUERIES = 50
+HARD_MAX_SCAN_PAGES = 2000
+VALID_SCAN_MODES = ("auto", "full")
 _ALLOWED_QUERY_KEYS = frozenset({"id", "file_id", "key", "original", "original_contains", "stage", "label"})
+
+
+def _is_safe_server_filter(val: str) -> bool:
+    return (
+        isinstance(val, str)
+        and 1 <= len(val) <= 120
+        and bool(val.strip())
+        and "\\" not in val
+        and not any(ord(c) < 32 for c in val)
+    )
+
+
+def _server_filter_for_query(q: dict[str, Any]) -> tuple[str, str] | None:
+    # 仅对精确 key 或精确 original 启用服务端窄化：纯片段 original_contains 若遇到精确匹配型服务端
+    # 会漏掉包含该片段的更长原文并把 ambiguous 误判为唯一 matched，故纯片段查询必须走全量扫描。
+    if "key" in q and _is_safe_server_filter(q["key"]):
+        return ("key", q["key"])
+    if "original" in q and _is_safe_server_filter(q["original"]):
+        return ("original", q["original"])
+    return None
 
 
 def fetch_rows_for_ids(
@@ -65,8 +97,13 @@ def fetch_rows_for_ids(
                         row["file_name"] = fname
                     found[s.id] = row
 
-        with ThreadPoolExecutor(max_workers=min(workers, max(1, len(hint_fids)))) as pool:
-            list(pool.map(_fetch_file, hint_fids))
+        eff_workers = max(1, int(workers or 1))
+        if eff_workers == 1 or len(hint_fids) == 1:
+            for fid in hint_fids:
+                _fetch_file(fid)
+        else:
+            with ThreadPoolExecutor(max_workers=min(eff_workers, len(hint_fids))) as pool:
+                list(pool.map(_fetch_file, hint_fids))
 
     # 2) 无 file_id 提示且目标较多、项目总文件数较少时，扫文件更省请求额度
     missing = [sid for sid in ordered if sid not in found]
@@ -107,10 +144,17 @@ def fetch_rows_for_ids(
                     raise
                 return sid, None
 
-        with ThreadPoolExecutor(max_workers=min(workers, len(still_missing))) as pool:
-            for sid, row in pool.map(_fetch_one, still_missing):
+        eff_workers = max(1, int(workers or 1))
+        if eff_workers == 1 or len(still_missing) == 1:
+            for sid in still_missing:
+                _, row = _fetch_one(sid)
                 if row is not None:
                     found[sid] = row
+        else:
+            with ThreadPoolExecutor(max_workers=min(eff_workers, len(still_missing))) as pool:
+                for sid, row in pool.map(_fetch_one, still_missing):
+                    if row is not None:
+                        found[sid] = row
 
     return [found[sid] for sid in ordered if sid in found]
 
@@ -359,6 +403,236 @@ def _row_matches_query(row: dict[str, Any], q: dict[str, Any]) -> bool:
     return True
 
 
+def iter_strings_parallel(
+    client: ParaTranzClient,
+    *,
+    file: Sequence[int] | None = None,
+    stage: int | None = None,
+    key: str | None = None,
+    original: str | None = None,
+    page_size: int = 500,
+    workers: int = DEFAULT_LOOKUP_WORKERS,
+    max_pages: int = HARD_MAX_SCAN_PAGES,
+    stats: dict[str, Any] | None = None,
+    prefetched_first: tuple[list[StringItem], dict[str, Any]] | None = None,
+) -> Iterator[StringItem]:
+    """严格并发分页迭代词条：按页序确定性产出，逐页校验页码、重复 ID 与跨页总数。
+
+    - `workers == 1` 或平台响应为裸数组（无 `pageCount`）时无损回退严格顺序分页；
+    - `workers > 1` 且响应含 `pageCount` 时，先探测第 1 页获取 `pageCount`/`rowCount`，再用有界滑动窗口
+      （最多预取 `2 * workers` 页）通过线程池并发拉取 `2..pageCount` 页，自动受 `client.limiter` 限流保护；
+    - 任一页发生网络/HTTP 错、页码错位、重复 ID、`pageCount`/`rowCount` 前后漂移或超页数上限时，
+      立即取消未开始任务并抛错，绝不把截断或异常伪装成完整结果。
+    """
+    if type(workers) is not int or not 1 <= workers <= MAX_LOOKUP_WORKERS:
+        raise ValueError(f"workers 必须是 1 到 {MAX_LOOKUP_WORKERS} 之间的整数")
+    hard_cap = max(1, int(max_pages or HARD_MAX_SCAN_PAGES))
+    if stats is not None:
+        stats.setdefault("pages", 0)
+        stats.setdefault("scanned", 0)
+        stats["workers"] = workers
+        stats["strategy"] = "sequential"
+
+    filter_kw: dict[str, Any] = {}
+    if key is not None:
+        filter_kw["key"] = key
+    if original is not None:
+        filter_kw["original"] = original
+
+    has_page_strings = callable(getattr(client, "page_strings", None))
+    if not has_page_strings:
+        for item in client.iter_strings(
+            page_size=page_size, file=file, stage=stage, max_pages=hard_cap, strict=True
+        ):
+            if stats is not None:
+                stats["scanned"] += 1
+            yield item
+        return
+
+    if file:
+        uniq_files = list(dict.fromkeys(int(fid) for fid in file))
+        file_chunks: list[list[int] | None] = [
+            uniq_files[i : i + FILE_FILTER_CHUNK]
+            for i in range(0, len(uniq_files), FILE_FILTER_CHUNK)
+        ]
+    else:
+        file_chunks = [None]
+
+    queue_chunks: list[list[int] | None] = list(file_chunks)
+    seen: set[int] = set()
+    pages_used = 0
+    used_concurrent = False
+    pending_first = prefetched_first if len(queue_chunks) == 1 else None
+
+    while queue_chunks:
+        if pages_used >= hard_cap:
+            raise ValueError("平台词条超过读取页数上限，结果不完整")
+        chunk_files = queue_chunks.pop(0)
+        if pending_first is not None:
+            first_batch, meta = pending_first
+            pending_first = None
+        else:
+            try:
+                first_batch, meta = client.page_strings(
+                    page=1, page_size=page_size, file=chunk_files, stage=stage, **filter_kw
+                )
+            except ParaTranzError as exc:
+                if exc.status == 414 and chunk_files and len(chunk_files) > 1:
+                    mid = len(chunk_files) // 2
+                    queue_chunks.insert(0, chunk_files[mid:])
+                    queue_chunks.insert(0, chunk_files[:mid])
+                    continue
+                raise
+
+        pages_used += 1
+        if stats is not None:
+            stats["pages"] += 1
+
+        page_count_raw = meta.get("pageCount") if isinstance(meta, dict) else None
+        if page_count_raw is None:
+            # 裸数组/无分页元信息：无损回退严格顺序分页（直接消费第 1 页已校验内容）
+            _check_query_page(first_batch, meta, 1, seen)
+            expected_total = _merge_query_total(None, meta)
+            chunk_count = 0
+            for item in first_batch:
+                seen.add(item.id)
+                chunk_count += 1
+                if stats is not None:
+                    stats["scanned"] += 1
+                yield item
+            if not first_batch or len(first_batch) < page_size:
+                _check_query_total(meta, chunk_count, expected_total)
+                continue
+            # 裸数组且满页：按顺序翻后续页
+            page = 2
+            while True:
+                if pages_used >= hard_cap:
+                    raise ValueError("平台词条超过读取页数上限，结果不完整")
+                batch, pmeta = client.page_strings(
+                    page=page, page_size=page_size, file=chunk_files, stage=stage, **filter_kw
+                )
+                pages_used += 1
+                if stats is not None:
+                    stats["pages"] += 1
+                _check_query_page(batch, pmeta, page, seen)
+                expected_total = _merge_query_total(expected_total, pmeta)
+                if not batch:
+                    _check_query_total(pmeta, chunk_count, expected_total)
+                    break
+                for item in batch:
+                    seen.add(item.id)
+                    chunk_count += 1
+                    if stats is not None:
+                        stats["scanned"] += 1
+                    yield item
+                if len(batch) < page_size:
+                    _check_query_total(pmeta, chunk_count, expected_total)
+                    break
+                page += 1
+            continue
+
+        if type(page_count_raw) is not int or page_count_raw < 0:
+            raise ValueError("平台分页元信息非法，结果不完整")
+        page_count = page_count_raw
+
+        _check_query_page(first_batch, meta, 1, seen)
+        expected_total = _merge_query_total(None, meta)
+        chunk_count = 0
+        for item in first_batch:
+            seen.add(item.id)
+            chunk_count += 1
+            if stats is not None:
+                stats["scanned"] += 1
+            yield item
+
+        if not first_batch or page_count <= 1:
+            _check_query_total(meta, chunk_count, expected_total)
+            continue
+
+        remaining = page_count - 1
+        if pages_used + remaining > hard_cap:
+            raise ValueError("平台词条超过读取页数上限，结果不完整")
+
+        last_meta = meta
+        if workers == 1:
+            for p in range(2, page_count + 1):
+                batch, pmeta = client.page_strings(
+                    page=p, page_size=page_size, file=chunk_files, stage=stage, **filter_kw
+                )
+                pages_used += 1
+                if stats is not None:
+                    stats["pages"] += 1
+                if "pageCount" in pmeta and pmeta["pageCount"] != page_count:
+                    raise ValueError("平台分页总页数前后不一致，结果不完整")
+                if not batch:
+                    _check_query_total(pmeta, chunk_count, expected_total)
+                    raise ValueError("平台分页提前结束，结果不完整")
+                _check_query_page(batch, pmeta, p, seen)
+                expected_total = _merge_query_total(expected_total, pmeta)
+                last_meta = pmeta
+                for item in batch:
+                    seen.add(item.id)
+                    chunk_count += 1
+                    if stats is not None:
+                        stats["scanned"] += 1
+                    yield item
+            _check_query_total(last_meta, chunk_count, expected_total)
+            continue
+
+        used_concurrent = True
+        pool_n = min(workers, remaining)
+        prefetch_cap = min(remaining, max(pool_n, pool_n * 2))
+
+        def _fetch_page(
+            p: int,
+            files_arg: list[int] | None = chunk_files,
+        ) -> tuple[list[StringItem], dict[str, Any]]:
+            return client.page_strings(
+                page=p, page_size=page_size, file=files_arg, stage=stage, **filter_kw
+            )
+
+        with ThreadPoolExecutor(max_workers=pool_n) as pool:
+            inflight: dict[int, Future] = {}
+            next_submit = 2
+            try:
+                while next_submit <= page_count and len(inflight) < prefetch_cap:
+                    inflight[next_submit] = pool.submit(_fetch_page, next_submit)
+                    next_submit += 1
+
+                for p in range(2, page_count + 1):
+                    fut = inflight.pop(p)
+                    batch, pmeta = fut.result()
+                    pages_used += 1
+                    if stats is not None:
+                        stats["pages"] += 1
+                    if "pageCount" in pmeta and pmeta["pageCount"] != page_count:
+                        raise ValueError("平台分页总页数前后不一致，结果不完整")
+                    if not batch:
+                        _check_query_total(pmeta, chunk_count, expected_total)
+                        raise ValueError("平台分页提前结束，结果不完整")
+                    _check_query_page(batch, pmeta, p, seen)
+                    expected_total = _merge_query_total(expected_total, pmeta)
+                    last_meta = pmeta
+                    while next_submit <= page_count and len(inflight) < prefetch_cap:
+                        inflight[next_submit] = pool.submit(_fetch_page, next_submit)
+                        next_submit += 1
+                    for item in batch:
+                        seen.add(item.id)
+                        chunk_count += 1
+                        if stats is not None:
+                            stats["scanned"] += 1
+                        yield item
+            except BaseException:
+                for rem_fut in inflight.values():
+                    rem_fut.cancel()
+                raise
+
+        _check_query_total(last_meta, chunk_count, expected_total)
+
+    if stats is not None and used_concurrent:
+        stats["strategy"] = "concurrent_pages"
+
+
 def lookup_strings_batch(
     client: ParaTranzClient,
     queries: Sequence[dict[str, Any]],
@@ -366,16 +640,25 @@ def lookup_strings_batch(
     default_file_id: int | None = None,
     default_stage: int | None = None,
     max_queries: int = MAX_LOOKUP_QUERIES,
+    workers: int = DEFAULT_LOOKUP_WORKERS,
+    scan_mode: str = "auto",
 ) -> dict[str, Any]:
     """批量只读精确查证词条。
 
     - 含 `id` 的查询先批量通过 `fetch_rows_for_ids(..., strict=True)` 精确拉取；
-    - 其余按 `key` / `original` / `original_contains` 的查询合并为单次严格分页扫描
-      （`iter_strings(strict=True)`），杜绝把分页异常或截断误判为 `not_found`；
+    - 其余查询在 `scan_mode="auto"` 且无 `file_id`、项目页数显著多于查询条数且每条均可安全服务端过滤时，
+      自动启用并发服务端窄化分页（`server_filtered`），同时对返回集合逐页做严格分页校验与本地精确复核；
+    - 其余情况（小项目、指定 `file_id` 或 `scan_mode="full"`）执行单次严格并发分页全扫（`iter_strings_parallel`）；
     - 每条查询独立给出 `matched`（唯一命中）、`ambiguous`（多条命中）或 `not_found`。
     """
+    t0 = _time.monotonic()
+    mode = (scan_mode or "auto").strip().lower()
+    if mode not in VALID_SCAN_MODES:
+        raise ValueError(f"scan_mode 只能是 {' / '.join(VALID_SCAN_MODES)}")
     if default_stage is not None and default_stage not in STAGE_ZH:
         raise ValueError("未知的词条阶段")
+    if type(workers) is not int or not 1 <= workers <= MAX_LOOKUP_WORKERS:
+        raise ValueError(f"workers 必须是 1 到 {MAX_LOOKUP_WORKERS} 之间的整数")
     if not queries:
         raise ValueError("查询清单不能为空")
     if len(queries) > max_queries:
@@ -390,6 +673,9 @@ def lookup_strings_batch(
     scan_indices: list[int] = [i for i, q in enumerate(normalized) if "id" not in q]
 
     hits: list[list[dict[str, Any]]] = [[] for _ in normalized]
+    scanned_total = 0
+    pages_total = 0
+    strategy = "id_only"
 
     if id_indices:
         uniq_ids = list(dict.fromkeys(normalized[i]["id"] for i in id_indices))
@@ -400,8 +686,11 @@ def lookup_strings_batch(
         }
         fetched_by_id = {
             int(row["id"]): row
-            for row in fetch_rows_for_ids(client, uniq_ids, file_ids=id_fids or None, strict=True)
+            for row in fetch_rows_for_ids(
+                client, uniq_ids, file_ids=id_fids or None, workers=workers, strict=True
+            )
         }
+        scanned_total += len(fetched_by_id)
         for i in id_indices:
             q = normalized[i]
             row = fetched_by_id.get(q["id"])
@@ -424,30 +713,134 @@ def lookup_strings_batch(
         stages = {q.get("stage") for q in scan_queries}
         scope_stage = next(iter(stages)) if len(stages) == 1 else None
 
-        # 按 key 建索引以加速纯 key 查证；无 key 的查询线性遍历匹配
-        by_key: dict[str, list[int]] = {}
-        no_key: list[int] = []
-        for idx in scan_indices:
-            k = normalized[idx].get("key")
-            if k is not None:
-                by_key.setdefault(k, []).append(idx)
-            else:
-                no_key.append(idx)
-
-        allowed_files = set(scope_files) if scope_files is not None else None
-        for item in client.iter_strings(file=scope_files, stage=scope_stage, strict=True):
-            if allowed_files is not None and item.file_id not in allowed_files:
-                raise ValueError("平台返回的词条不属于指定文件")
-            candidates = list(by_key.get(item.key, ())) + no_key
-            if not candidates:
-                continue
+        def _row_view(item: StringItem) -> dict[str, Any]:
             row = string_view(item)
             fname = file_names.get(int(row.get("file_id") or 0), "")
             if fname and (not row["file_name"] or row["file_name"].startswith("#")):
                 row["file_name"] = fname
-            for idx in candidates:
-                if _row_matches_query(row, normalized[idx]):
-                    hits[idx].append(row)
+            return row
+
+        prefetched_first: tuple[list[StringItem], dict[str, Any]] | None = None
+        used_server_filter = False
+
+        # 自适应超大项目快路径：先探测第 1 页；仅当无 file_id、项目总页数远超查询数且全部查询可安全窄化时启用
+        if (
+            mode == "auto"
+            and scope_files is None
+            and callable(getattr(client, "page_strings", None))
+        ):
+            filter_buckets: dict[tuple[str, str, int | None], list[int]] = {}
+            all_filterable = True
+            for idx in scan_indices:
+                flt = _server_filter_for_query(normalized[idx])
+                if flt is None:
+                    all_filterable = False
+                    break
+                bkey = (flt[0], flt[1], normalized[idx].get("stage"))
+                filter_buckets.setdefault(bkey, []).append(idx)
+
+            if all_filterable and 0 < len(filter_buckets) <= MAX_SERVER_FILTER_QUERIES:
+                first_batch, first_meta = client.page_strings(page=1, page_size=500, stage=scope_stage)
+                page_count = first_meta.get("pageCount") if isinstance(first_meta, dict) else None
+                if isinstance(page_count, int) and page_count > max(12, len(filter_buckets) * 4):
+                    # 探针首条服务端过滤：必须使用与基线首页完全一致的 stage=scope_stage，
+                    # 防止混合阶段查询把 stage 缩小误判为 key/original 过滤生效。
+                    bucket_list = list(filter_buckets.items())
+                    (p0_field, p0_val, p0_stage), _ = bucket_list[0]
+                    p0_batch, p0_meta = client.page_strings(
+                        page=1, page_size=500, stage=scope_stage, **{p0_field: p0_val}
+                    )
+                    p0_pages = p0_meta.get("pageCount") if isinstance(p0_meta, dict) else None
+                    if isinstance(p0_pages, int) and p0_pages < page_count:
+                        used_server_filter = True
+                        pages_total += 1
+                        reuse_probe = p0_stage == scope_stage
+                        if not reuse_probe:
+                            pages_total += 1
+                        pool_n = min(workers, len(bucket_list))
+                        inner_workers = max(1, workers // max(1, pool_n))
+
+                        def _run_bucket(
+                            idx_and_entry: tuple[int, tuple[tuple[str, str, int | None], list[int]]],
+                        ) -> tuple[list[int], list[dict[str, Any]], dict[str, Any]]:
+                            b_idx, ((field_name, field_val, f_stage), q_indices) = idx_and_entry
+                            kw = {field_name: field_val}
+                            sub_stats: dict[str, Any] = {"pages": 0, "scanned": 0}
+                            pref = (p0_batch, p0_meta) if (b_idx == 0 and reuse_probe) else None
+                            rows = [
+                                _row_view(it)
+                                for it in iter_strings_parallel(
+                                    client,
+                                    stage=f_stage,
+                                    workers=inner_workers,
+                                    stats=sub_stats,
+                                    prefetched_first=pref,
+                                    **kw,
+                                )
+                            ]
+                            return q_indices, rows, sub_stats
+
+                        indexed_buckets = list(enumerate(bucket_list))
+                        if pool_n == 1:
+                            bucket_outs = [_run_bucket(b) for b in indexed_buckets]
+                        else:
+                            with ThreadPoolExecutor(max_workers=pool_n) as pool:
+                                futs = [pool.submit(_run_bucket, b) for b in indexed_buckets]
+                                try:
+                                    bucket_outs = [f.result() for f in futs]
+                                except BaseException:
+                                    for f in futs:
+                                        f.cancel()
+                                    raise
+
+                        for q_indices, rows, sub_stats in bucket_outs:
+                            pages_total += int(sub_stats["pages"])
+                            scanned_total += int(sub_stats["scanned"])
+                            for row in rows:
+                                for idx in q_indices:
+                                    if _row_matches_query(row, normalized[idx]):
+                                        hits[idx].append(row)
+                        strategy = "server_filtered"
+                    else:
+                        pages_total += 1
+                        prefetched_first = (first_batch, first_meta)
+                else:
+                    prefetched_first = (first_batch, first_meta)
+
+        if not used_server_filter:
+            by_key: dict[str, list[int]] = {}
+            no_key: list[int] = []
+            for idx in scan_indices:
+                k = normalized[idx].get("key")
+                if k is not None:
+                    by_key.setdefault(k, []).append(idx)
+                else:
+                    no_key.append(idx)
+
+            allowed_files = set(scope_files) if scope_files is not None else None
+            scan_stats: dict[str, Any] = {
+                "pages": 0, "scanned": 0, "workers": workers, "strategy": "sequential",
+            }
+            for item in iter_strings_parallel(
+                client,
+                file=scope_files,
+                stage=scope_stage,
+                workers=workers,
+                stats=scan_stats,
+                prefetched_first=prefetched_first,
+            ):
+                if allowed_files is not None and item.file_id not in allowed_files:
+                    raise ValueError("平台返回的词条不属于指定文件")
+                candidates = list(by_key.get(item.key, ())) + no_key
+                if not candidates:
+                    continue
+                row = _row_view(item)
+                for idx in candidates:
+                    if _row_matches_query(row, normalized[idx]):
+                        hits[idx].append(row)
+            scanned_total += int(scan_stats["scanned"])
+            pages_total += int(scan_stats["pages"])
+            strategy = str(scan_stats["strategy"])
 
     results: list[dict[str, Any]] = []
     matched_cnt = 0
@@ -476,5 +869,10 @@ def lookup_strings_batch(
         "matched": matched_cnt,
         "ambiguous": ambiguous_cnt,
         "not_found": not_found_cnt,
+        "scanned": scanned_total,
+        "pages": pages_total,
+        "workers": workers,
+        "strategy": strategy,
+        "elapsed_ms": int((_time.monotonic() - t0) * 1000),
         "results": results,
     }

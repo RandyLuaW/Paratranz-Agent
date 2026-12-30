@@ -271,6 +271,28 @@ def test_sync_terms_and_strings_catch_missing_rowcount_on_last_page(client, stor
     with pytest.raises(ValueError, match="总数不一致"):
         list(client.iter_strings(strict=True))
 
+    # 中间页缺失 pageCount 且首页无 rowCount：严格分页须按首页声明的 pageCount 读完末页，末页空则报错
+    def terms_middle_missing_meta(page: int = 1, page_size: int = 500):
+        if page == 1:
+            return [Term(id=101, term="Alpha", translation="甲")], {"page": 1, "pageCount": 3}
+        if page == 2:
+            return [Term(id=102, term="Beta", translation="乙")], {}
+        return [Term(id=103, term="Gamma", translation="丙")], {"page": 3, "pageCount": 3}
+
+    monkeypatch.setattr(client, "_terms_page", terms_middle_missing_meta)
+    assert [t.id for t in client.iter_terms(strict=True)] == [101, 102, 103]
+
+    def terms_page3_empty(page: int = 1, page_size: int = 500):
+        if page == 1:
+            return [Term(id=101, term="Alpha", translation="甲")], {"page": 1, "pageCount": 3}
+        if page == 2:
+            return [Term(id=102, term="Beta", translation="乙")], {}
+        return [], {}
+
+    monkeypatch.setattr(client, "_terms_page", terms_page3_empty)
+    with pytest.raises(ValueError, match="提前结束"):
+        list(client.iter_terms(strict=True))
+
 
 def test_sync_terms_two_connections_concurrent_ownership_transfer(tmp_path):
     """双 SQLite 连接并发写：连接 B 持写锁把词条归属改到项目 B 后，等待锁的连接 A 不得将其误退为 stale。"""

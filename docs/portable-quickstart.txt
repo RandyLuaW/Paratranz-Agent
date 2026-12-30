@@ -21,7 +21,7 @@ Paratranz Agent · Windows 免安装版
     .\ptz.bat init
     .\ptz.bat extractors --json
 将在线指南中的 ptz 换成 .\ptz.bat 即可：
-https://github.com/RandyLuaW/Paratranz-Agent/blob/v0.6.1/docs/headless.md
+https://github.com/RandyLuaW/Paratranz-Agent/blob/v0.6.2/docs/headless.md
 
 需要可视化控制台时，双击 web.bat，浏览器会打开 http://127.0.0.1:8787。
 

@@ -24,7 +24,7 @@
 
 外部工程已有五字段镜像时，直接用 `ptz import-local`、`ptz sync-local` 和 `ptz export-local`。写入默认预览。按文件、原键和原文查证译文可用 `ptz strings`，再用 `ptz string` 和 `ptz qa` 复核。参见[镜像工程与只读查询](docs/headless.md#直接接入外部五字段工程)。
 
-由译者或外部 Harness 拟稿时，用 `ptz translate export-batch` 导出待译条目，填好译文后用 `validate-batch` 离线检查，再用 `apply-batch` 预览和提交。只写空白未译条目，提交后为阶段 1。参见[外部翻译批次与中断续跑](docs/headless.md#外部翻译批次)。
+由译者或外部 Harness 拟稿时，用 `ptz translate export-batch` 导出待译条目，填好译文后用 `validate-batch` 离线检查，再用 `apply-batch` 预览和提交。只写空白未译条目，提交后为阶段 1。参见[外部翻译批次与中断续跑](docs/headless.md#外部翻译批次)。需要批量核对或受控修订已有译文时，使用 `ptz lookup-strings`（大项目支持无 `file_id` 并发窄化/分页）与 `ptz revise`（独立 `ptz.revision.v1` 基线校验、断线恢复与脱敏审计）。参见[已译词条受控修订批次](docs/headless.md#已译词条受控修订批次)。
 
 要使用已配置的模型，可用 `ptz translate --config <settings.json>` 预览，再决定是否加 `--yes` 提交。预览仍可能产生模型费用。`ptz project-memory` 提供本地任务交接文件。参见 [API 商源翻译与项目接力](docs/headless.md#api-商源翻译与项目接力)。
 

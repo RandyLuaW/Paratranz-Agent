@@ -14,6 +14,7 @@ import typer
 
 from .cli_blocked import blocked_app
 from .cli_context import CLI_EXIT_EXCEPTIONS, Ctx, _ctx, _emit, console
+from .cli_revise import revise_app
 from .mirror import LocalMirror, checked_path, export_local
 from .models import STAGE_ZH, FileItem, Term, history_rows, string_view
 from .pipelines.term_sync import sync_terms_from_platform
@@ -22,13 +23,20 @@ from .qa import candidate_qa, name_terms
 from .server.redact import redact_diagnostic
 from .server.usage import UsageStore
 from .store import Store
-from .string_query import MAX_LOCAL_HOURS, lookup_strings_batch, query_local_uploaded
+from .string_query import (
+    DEFAULT_LOOKUP_WORKERS,
+    MAX_LOCAL_HOURS,
+    MAX_LOOKUP_WORKERS,
+    lookup_strings_batch,
+    query_local_uploaded,
+)
 
 harness = typer.Typer()
 translation = typer.Typer()
 tm = typer.Typer()
 harness.add_typer(tm, name="tm", help="只读翻译记忆")
 harness.add_typer(blocked_app, name="blocked", help="查询和处理待复核队列")
+harness.add_typer(revise_app, name="revise", help="导出、校验和受控修订已译词条")
 
 Config = Annotated[str | None, typer.Option("--config", help="共享 settings.json 或旧版 YAML")]
 Mock = Annotated[bool, typer.Option("--mock")]
@@ -171,6 +179,8 @@ def lookup_strings_cmd(
     originals: Annotated[list[str] | None, typer.Option("--original", help="按原文精确查证，可重复")] = None,
     file_id: FileID = None,
     stage: int | None = None,
+    workers: Annotated[int, typer.Option("--workers", min=1, max=MAX_LOOKUP_WORKERS, help="跨页扫描并发线程数（1-8）")] = DEFAULT_LOOKUP_WORKERS,
+    scan_mode: Annotated[str, typer.Option("--scan-mode", help="无 file_id 扫描模式：auto（大项目自动并发服务端窄化）或 full（全量并发分页）")] = "auto",
     config: Config = None,
     mock: Mock = False,
     as_json: Json = False,
@@ -198,6 +208,7 @@ def lookup_strings_cmd(
             queries.append({"original": orig})
         result.update(lookup_strings_batch(
             ctx.client, queries, default_file_id=file_id, default_stage=stage,
+            workers=workers, scan_mode=scan_mode,
         ))
 
 

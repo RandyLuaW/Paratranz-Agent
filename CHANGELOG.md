@@ -2,6 +2,15 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.6.2
+
+> 2026-12-30。新增独立于空白翻译批次的已译词条受控修订与回放审计、超大项目无 `file_id` 并发严格查证，并加固跨页分页完整性检查。
+
+- **已译词条受控修订批次与回放审计**：新增 `pipelines/revision_batch.py` 与 `ptz revise` 命令组（`export-batch` / `validate-batch` / `apply-batch` / `audit`），采用独立的 `ptz.revision.v1` 格式，完整保留 `ptz translate apply-batch` 的空白 `0 → 1` 硬边界。仅导出已有非空译文且阶段为 `1/2/3/5` 的词条（排除 `0/-1/9`，已审核 `5` 需 `--allow-reviewed`，升阶需 `--allow-stage-upgrade`）；`apply-batch` 默认预览，`--yes` 写前逐条实时回读核对基线与待复核队列状态（任一冲突整批拒写），分块 `idempotent=False` 提交并写后逐条回读确认，支持按 `revision_batch:<batch_id>` 断线恢复；落盘不含原文/译文/理由明文的脱敏审计日志 `<state_dir>/revisions/<batch_id>.jsonl`（拒绝符号链接、Windows 目录联接与硬链接）。
+- **超大项目无 `file_id` 并发严格查证**：`string_query.py` 新增 `iter_strings_parallel`（有界滑动窗口按页序确定性并发）与自适应查询路由，`ptz lookup-strings` 新增 `--workers`（1–8，默认 6）与 `--scan-mode auto|full` 并输出 `scanned`/`pages`/`workers`/`strategy`/`elapsed_ms`。无 `file_id` 且全部查询提供精确 `key` 或精确 `original` 时，大项目在 `auto` 模式下先做同阶段探针校验，确认服务端支持过滤后并发窄化并本地精确复核；纯片段 `original_contains` 或服务端忽略过滤参数时自动回退单次全量并发分页，防止漏匹配。
+- **跨页严格分页加固**：`client.py` `iter_strings(strict=True)`、`iter_terms(strict=True)` 与 `iter_strings_parallel` 跨页保留并校验 `expected_pages` 与 `rowCount`，杜绝中间页缺失 `pageCount` 导致提前截断，以及多页场景空页丢失元信息被静默放过；`lookup_strings_batch` 将 `--workers` 透传至 ID 批量拉取路径。
+- **无头契约回归与 CI 扩展**：新增 `tests/test_revision_batch.py` 与 `tests/test_v062_cli_contracts.py` 并纳入 GitHub Actions Linux / Windows × Python 3.11 / 3.13 无 Web 回归矩阵（11 套无 Web/Click 套件），同步更新中英文 README 与 `docs/headless.md`。
+
 ## v0.6.1
 
 > 2026-12-30。补齐无头 CLI 的只读批量查证、待复核安全闭环、本地提取/回写运维与共享设置管理，并加固跨进程并发与路径安全守卫。

@@ -145,6 +145,25 @@ ptz history --pipeline translate --mock --json
 
 保留原批次文件和状态目录，先用原命令去掉 `--yes` 重新预览。若平台已有相同的阶段 1 译文且本机保留了未确认记录，预览会列入 `recoverable`。确认执行后只补记 TM 和账本，结果列入 `recovered`。仍在 `ready` 的词条才会提交。遇到冲突先用 `ptz string <ID>` 核对现译，勿修改快照字段强行通过。文件进度刷新失败时检查 `warnings`，以词条本身为准。
 
+## 已译词条受控修订批次
+
+`ptz translate apply-batch` 始终只向空白未译条目写入阶段 1。需要批量修订已有译文时，使用独立的 `ptz revise` 命令组与 `ptz.revision.v1` 格式：
+
+```powershell
+$rev = "./修订 01.json"
+ptz revise export-batch --id 1002 --out $rev --yes --mock --json
+# 仅编辑每条的 new_translation、target_stage（可选）和 reason（可选），保留基线与 batch_id
+ptz revise validate-batch $rev --mock --json
+ptz revise apply-batch $rev --mock --dry-run --json
+ptz revise apply-batch $rev --mock --yes --json
+ptz revise audit --limit 20 --mock --json
+```
+
+- `export-batch` 支持 `--id`（可重复）、`--input <queries.json>` 或 `--file-id`/`--stage`/`-q` 精确选条，仅导出已有非空译文且阶段为 `1/2/3/5` 的词条（排除未译 `0`、隐藏 `-1` 与锁定 `9`；已审核 `5` 默认排除，需显式 `--allow-reviewed`）。每条锁定基线（`id`/`file_id`/`file_name`/`key`/`original`/`context`/`base_translation`/`base_stage`）与防误改 `batch_id`。
+- `validate-batch` 离线检查格式、`batch_id`、目标阶段（默认不高于 `base_stage`，升阶需 `--allow-stage-upgrade`）、空译文与无改动项，并以导出术语快照执行完整 QA。
+- `apply-batch` 默认预览，加 `--yes` 才提交。写前逐条实时回读核对身份、原文、当前译文、当前阶段与待复核队列状态，任一冲突整批拒写；分块提交使用 `idempotent=False` 并逐条写后回读确认，断线中断后保留原批次重跑可按 `revision_batch:<batch_id>` 检查点恢复。平台未提供原子条件更新，写前回读与写入之间仍存在并发修改窗口；若后续分块发现冲突，已确认写入的块不会回滚。
+- 每次确认写入会记录本机账本、更新 TM 并落盘脱敏审计日志 `<state_dir>/revisions/<batch_id>.jsonl`（不含原文、译文与理由明文，拒绝符号链接/目录联接/硬链接）；`ptz revise audit` 按时间倒序只读查看。
+
 ## 只读复核
 
 以下命令均不调用模型、不改平台阶段。只读查询使用与写入命令相同的配置和状态目录。真实平台查询需 Token。本机账本、TM、复核队列和用量可离线读取，无须 Token。
@@ -165,7 +184,8 @@ ptz usage --days 7 --mock --json
 ```
 
 - 列表用 `--limit`、`--offset` 分页。若 `truncated=true`，还有匹配项。查询失败、未查完或匹配多条时，先通过文件 ID、原 key 与原文核对身份。单条详情分别返回平台 `history` 和本机 `local_history`，平台历史可能缺少批量写入。
-- `strings --local-only` 按本机账本筛出本机上传过的词条，可配合 `--local-hours`（1–8760）限定最近时间窗，无数据库时不初始化空库。需要一次性核对多条已知键或词条 ID 时，用 `ptz lookup-strings`（支持 `--input <queries.json>` 及重复 `--id`/`--key`/`--original`），通过单次严格分页扫描返回每条查询的 `matched`、`ambiguous` 或 `not_found`；在数万至数十万词条的大型项目中，建议尽量在查询里附带 `file_id` 或精确 `id`，避免全项目逐页扫描耗时过长。
+- `strings --local-only` 按本机账本筛出本机上传过的词条，可配合 `--local-hours`（1–8760）限定最近时间窗，无数据库时不初始化空库。需要一次性核对多条已知键或词条 ID 时，用 `ptz lookup-strings`（支持 `--input <queries.json>` 及重复 `--id`/`--key`/`--original`），返回每条查询的 `matched`、`ambiguous` 或 `not_found`，以及 `scanned`、`pages`、`workers`、`strategy` 与 `elapsed_ms`。
+- `lookup-strings` 支持 `--workers`（1–8，默认 6，受平台 420 次/分钟限流约束；`--workers 1` 强制串行）与 `--scan-mode auto|full`：在无 `file_id`、全部查询均提供精确 `key` 或精确 `original` 且项目页数远超查询数时，`auto` 模式先在同阶段范围内探测服务端过滤，确认有效后并发窄化并本地精确复核（纯片段 `original_contains` 或服务端忽略过滤参数时自动退回单次全量并发分页）；`--scan-mode full` 显式执行全量严格并发分页。
 - `strings`、`lookup-strings` 和 `terms` 会校验已读页的页码、重复 ID 与跨页声明总数。预览通过仅表示写入前检查通过。平台明确以 HTTP 401 或 403 拒绝批次写入时，`apply-batch` 返回 `http_status`，请检查账号权限与项目的 API 写入设置。
 - `qa` 不传候选译文时检查当前译文。`ok` 表示查询是否完成，`passed` 才是检查结论。术语来自当前项目本机缓存，可检查 `cached_terms`。查询 `terms` 不写缓存，需要刷新时使用下节的 `sync-terms`。
 - 缺少数据库时返回 `database_exists=false`，不初始化数据库。`usage` 汇总当前状态目录中已记录的调用，跨项目统计，`days` 控制每日序列，`total` 为累计值。历史共享记录的项目编号可能是 0。模拟平台项目编号为 6896，请隔离模拟和真实状态。
@@ -215,7 +235,7 @@ ptz sync-terms --config $configPath --json
 
 ```powershell
 python -c "import importlib.util as u; assert not any(u.find_spec(k) for k in ('fastapi', 'starlette', 'uvicorn'))"
-python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py
+python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py tests/test_revision_batch.py tests/test_v062_cli_contracts.py
 ```
 
 测试在临时目录中运行内置提取器，使用模拟平台准备疑问与已检查译文，再回写到独立副本。商源测试模拟 HTTP 响应和用量，不请求真实模型。完整开发测试使用 `.[dev]`。

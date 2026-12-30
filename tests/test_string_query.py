@@ -12,7 +12,12 @@ from paratranz_agent.cli import app
 from paratranz_agent.client import ParaTranzError
 from paratranz_agent.models import StringItem
 from paratranz_agent.store import Store
-from paratranz_agent.string_query import fetch_rows_for_ids, lookup_strings_batch, query_local_uploaded
+from paratranz_agent.string_query import (
+    fetch_rows_for_ids,
+    iter_strings_parallel,
+    lookup_strings_batch,
+    query_local_uploaded,
+)
 
 runner = CliRunner()
 
@@ -204,4 +209,320 @@ def test_local_only_large_ledger_raises_on_duplicate_page_in_strict_scan(client,
     monkeypatch.setattr(client, "_strings_page", dup_page)
     with pytest.raises(ValueError, match="分页重复"):
         query_local_uploaded(client, store, project=client.project_id, stage=1)
+
+
+# ------------------------------------------------------- 3) 超大项目严格并发分页查证
+def test_iter_strings_parallel_multi_page_strict_concurrent_and_ordered(client, monkeypatch):
+    """多页扫描启用并发线程池且严格按页序产出，无遗漏与重复。"""
+    import threading
+
+    pages_data: dict[int, list[StringItem]] = {}
+    total_pages = 8
+    per_page = 5
+    for p in range(1, total_pages + 1):
+        base = (p - 1) * per_page + 1
+        pages_data[p] = [
+            StringItem(id=sid, key=f"k_{sid}", original=f"Src {sid}", translation=f"译 {sid}", stage=1, fileId=10)
+            for sid in range(base, base + per_page)
+        ]
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def fake_page(page: int = 1, page_size: int = 500, **kwargs):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            if page > 1:
+                time.sleep(0.03)
+            return pages_data[page], {
+                "page": page, "pageSize": per_page, "pageCount": total_pages, "rowCount": total_pages * per_page,
+            }
+        finally:
+            with lock:
+                in_flight -= 1
+
+    monkeypatch.setattr(client, "_strings_page", fake_page)
+    stats: dict = {}
+    items = list(iter_strings_parallel(client, workers=4, stats=stats))
+    assert [it.id for it in items] == list(range(1, total_pages * per_page + 1))
+    assert max_in_flight >= 2
+    assert stats["pages"] == total_pages
+    assert stats["scanned"] == total_pages * per_page
+    assert stats["strategy"] == "concurrent_pages"
+
+    out = lookup_strings_batch(
+        client,
+        [{"label": "first", "key": "k_1"}, {"label": "last", "key": "k_40"}, {"label": "miss", "key": "k_999"}],
+        workers=4,
+    )
+    assert out["matched"] == 2 and out["not_found"] == 1
+    assert out["scanned"] == 40 and out["pages"] == 8 and out["strategy"] == "concurrent_pages"
+    assert out["workers"] == 4 and out["elapsed_ms"] >= 0
+
+    out_seq = lookup_strings_batch(
+        client,
+        [{"label": "first", "key": "k_1"}, {"label": "last", "key": "k_40"}],
+        workers=1,
+    )
+    assert out_seq["matched"] == 2 and out_seq["scanned"] == 40 and out_seq["strategy"] == "sequential"
+
+
+def test_iter_strings_parallel_rejects_anomalies_and_falls_back_for_bare_arrays(client, monkeypatch):
+    """并发分页必须拒绝重复 ID、pageCount 漂移、rowCount 漂移、总数不足、超页限与 HTTP 错；裸数组无损退回顺序。"""
+    with pytest.raises(ValueError, match="workers"):
+        list(iter_strings_parallel(client, workers=0))
+    with pytest.raises(ValueError, match="workers"):
+        list(iter_strings_parallel(client, workers=9))
+    with pytest.raises(ValueError, match="workers"):
+        list(iter_strings_parallel(client, workers=True))  # type: ignore[arg-type]
+
+    # 1) 跨页重复 ID
+    def dup_across_pages(page: int = 1, page_size: int = 500, **kwargs):
+        sid = 1 if page in (1, 2) else page
+        return [StringItem(id=sid, key=f"k{sid}", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": page, "pageCount": 3, "rowCount": 3,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", dup_across_pages)
+    with pytest.raises(ValueError, match="分页重复"):
+        list(iter_strings_parallel(client, workers=3))
+
+    # 2) pageCount 前后漂移
+    def page_count_drift(page: int = 1, page_size: int = 500, **kwargs):
+        return [StringItem(id=page, key=f"k{page}", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": page, "pageCount": 3 if page == 1 else 4, "rowCount": 3,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", page_count_drift)
+    with pytest.raises(ValueError, match="总页数前后不一致"):
+        list(iter_strings_parallel(client, workers=3))
+
+    # 3) rowCount 前后漂移
+    def row_count_drift(page: int = 1, page_size: int = 500, **kwargs):
+        return [StringItem(id=page, key=f"k{page}", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": page, "pageCount": 3, "rowCount": 3 if page < 3 else 4,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", row_count_drift)
+    with pytest.raises(ValueError, match="总数前后不一致"):
+        list(iter_strings_parallel(client, workers=3))
+
+    # 4) 声明总数与实际不符
+    def total_mismatch(page: int = 1, page_size: int = 500, **kwargs):
+        return [StringItem(id=page, key=f"k{page}", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": page, "pageCount": 2, "rowCount": 5,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", total_mismatch)
+    with pytest.raises(ValueError, match="与声明总数不一致"):
+        list(iter_strings_parallel(client, workers=2))
+
+    # 5) 超页数上限
+    def too_many_pages(page: int = 1, page_size: int = 500, **kwargs):
+        return [StringItem(id=1, key="k1", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": 1, "pageCount": 50, "rowCount": 50,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", too_many_pages)
+    with pytest.raises(ValueError, match="超过读取页数上限"):
+        list(iter_strings_parallel(client, workers=4, max_pages=10))
+
+    # 6) 中途 HTTP 500 上抛
+    def page2_boom(page: int = 1, page_size: int = 500, **kwargs):
+        if page == 2:
+            raise ParaTranzError(500, "boom", "/strings")
+        return [StringItem(id=page, key=f"k{page}", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": page, "pageCount": 4, "rowCount": 4,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", page2_boom)
+    with pytest.raises(ParaTranzError):
+        list(iter_strings_parallel(client, workers=3))
+
+    # 7) 裸数组无 pageCount：无损回退顺序
+    def bare_array(page: int = 1, page_size: int = 500, **kwargs):
+        return [StringItem(id=10, key="k10", original="A", translation="甲", stage=1, fileId=1)], {}
+
+    monkeypatch.setattr(client, "_strings_page", bare_array)
+    st: dict = {}
+    got = list(iter_strings_parallel(client, workers=4, stats=st))
+    assert [x.id for x in got] == [10] and st["strategy"] == "sequential" and st["pages"] == 1
+
+
+def test_cli_lookup_strings_workers_option_and_telemetry(tmp_path):
+    cfg = _cfg(tmp_path)
+    ok = runner.invoke(app, ["lookup-strings", "--key", "m1", "--workers", "4", "--config", str(cfg), "--mock", "--json"])
+    assert ok.exit_code == 0, ok.output
+    data = json.loads(ok.output)
+    assert data["ok"] is True and data["matched"] == 1
+    assert data["workers"] == 4 and data["scanned"] > 0 and data["pages"] >= 1
+    assert data["strategy"] in ("sequential", "concurrent_pages") and data["elapsed_ms"] >= 0
+
+    bad = runner.invoke(app, ["lookup-strings", "--key", "m1", "--workers", "9", "--config", str(cfg), "--mock", "--json"])
+    assert bad.exit_code != 0
+
+    bad_mode = runner.invoke(app, ["lookup-strings", "--key", "m1", "--scan-mode", "bogus", "--config", str(cfg), "--mock", "--json"])
+    assert bad_mode.exit_code == 2 and json.loads(bad_mode.output)["ok"] is False
+
+
+def test_lookup_strings_auto_server_filter_on_large_project_and_full_override(client, monkeypatch):
+    """超大项目（如 544 页）无 file_id 时，auto 自动走并发服务端窄化；--scan-mode full 走全量并发分页。"""
+    seen_calls: list[dict] = []
+
+    def fake_page(page: int = 1, page_size: int = 500, key: str | None = None, original: str | None = None, **kwargs):
+        seen_calls.append({"page": page, "key": key, "original": original})
+        if key == "item_42|":
+            return [
+                StringItem(id=101, key="1item_42|", original="Other", translation="其他", stage=1, fileId=1),
+                StringItem(id=102, key="item_42|", original="Alice walks past.", translation="爱丽丝走过。", stage=1, fileId=2),
+            ], {"page": 1, "pageCount": 1, "rowCount": 2}
+        if original == "You notice Bob is here.":
+            return [
+                StringItem(id=201, key="item_88|", original="You notice Bob is here.", translation="你注意到鲍勃在这里。", stage=1, fileId=3),
+            ], {"page": 1, "pageCount": 1, "rowCount": 1}
+        # 全量探测第 1 页宣称 544 页（超大项目）
+        return [
+            StringItem(id=page, key=f"other_{page}", original="x", translation="", stage=0, fileId=1),
+        ], {"page": page, "pageCount": 544, "rowCount": 544}
+
+    monkeypatch.setattr(client, "_strings_page", fake_page)
+    out = lookup_strings_batch(
+        client,
+        [
+            {"label": "k1", "key": "item_42|", "original_contains": "Alice walks"},
+            {"label": "o1", "original": "You notice Bob is here."},
+        ],
+        workers=4,
+        scan_mode="auto",
+    )
+    assert out["strategy"] == "server_filtered"
+    assert out["matched"] == 2 and out["pages"] == 3 and out["scanned"] == 3
+    by_label = {r["query"]["label"]: r for r in out["results"]}
+    assert by_label["k1"]["items"][0]["id"] == 102
+    assert by_label["o1"]["items"][0]["id"] == 201
+
+    # 纯片段 original_contains（无精确 key/original）即使遇超大项目也必须走全扫，防止精确匹配服务端漏掉含该片段的更长原文
+    def fake_exact_original_server(
+        page: int = 1, page_size: int = 500, key: str | None = None, original: str | None = None, **kwargs
+    ):
+        all_rows = [
+            StringItem(id=1, key="k1", original="Open", translation="打开", stage=1, fileId=1),
+            StringItem(id=2, key="k2", original="Open the door", translation="开门", stage=1, fileId=1),
+        ] + [
+            StringItem(id=i, key=f"k{i}", original=f"Other {i}", translation="其他", stage=1, fileId=1)
+            for i in range(3, 21)
+        ]
+        if original is not None:
+            exact_hits = [r for r in all_rows if r.original == original]
+            return exact_hits, {"page": 1, "pageCount": 1, "rowCount": len(exact_hits)}
+        row = all_rows[page - 1]
+        return [row], {"page": page, "pageCount": len(all_rows), "rowCount": len(all_rows)}
+
+    monkeypatch.setattr(client, "_strings_page", fake_exact_original_server)
+    frag = lookup_strings_batch(client, [{"original_contains": "Open"}], workers=4, scan_mode="auto")
+    assert frag["strategy"] == "concurrent_pages"
+    assert frag["ambiguous"] == 1 and frag["results"][0]["count"] == 2
+
+    # scan_mode="full" 强制走全量并发分页（在 6 页小集上验证不传 key/original）
+    seen_calls.clear()
+
+    def fake_6pages(page: int = 1, page_size: int = 500, key: str | None = None, original: str | None = None, **kwargs):
+        seen_calls.append({"page": page, "key": key, "original": original})
+        return [
+            StringItem(id=page, key=f"k_{page}", original=f"Src {page}", translation="译", stage=1, fileId=1),
+        ], {"page": page, "pageCount": 6, "rowCount": 6}
+
+    monkeypatch.setattr(client, "_strings_page", fake_6pages)
+    full = lookup_strings_batch(client, [{"key": "k_6"}], workers=3, scan_mode="full")
+    assert full["strategy"] == "concurrent_pages" and full["matched"] == 1 and full["pages"] == 6
+    assert all(c["key"] is None and c["original"] is None for c in seen_calls)
+
+    # 若服务端实际忽略 key/original 参数（首条过滤探针 pageCount 未缩小），自动退回单次全量并发扫描
+    def fake_ignores_filter(page: int = 1, page_size: int = 500, **kwargs):
+        return [
+            StringItem(id=page, key=f"k_{page}", original=f"Src {page}", translation="译", stage=1, fileId=1),
+        ], {"page": page, "pageCount": 15, "rowCount": 15}
+
+    monkeypatch.setattr(client, "_strings_page", fake_ignores_filter)
+    fallback = lookup_strings_batch(client, [{"key": "k_1"}, {"key": "k_15"}], workers=4, scan_mode="auto")
+    assert fallback["strategy"] == "concurrent_pages" and fallback["matched"] == 2 and fallback["scanned"] == 15
+
+
+def test_iter_strings_parallel_and_strict_reject_empty_page_with_missing_meta(client, monkeypatch):
+    """审计回归：首页声明 20 页但无 rowCount、第 2 页返回空数组且丢失分页元信息时，串行/并发与 iter_strings 均须报错。"""
+    def empty_page2_no_meta(page: int = 1, page_size: int = 500, **kwargs):
+        if page == 1:
+            return [StringItem(id=1, key="dup", original="A", translation="甲", stage=1, fileId=1)], {
+                "page": 1, "pageCount": 20,
+            }
+        if page == 2:
+            return [], {}
+        return [StringItem(id=page, key="dup" if page == 3 else f"k{page}", original="A", translation="甲", stage=1, fileId=1)], {
+            "page": page, "pageCount": 20,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", empty_page2_no_meta)
+    for w in (1, 4):
+        with pytest.raises(ValueError, match="提前结束"):
+            list(iter_strings_parallel(client, workers=w))
+    with pytest.raises(ValueError, match="提前结束"):
+        list(client.iter_strings(strict=True))
+
+
+def test_lookup_strings_workers_passed_to_id_fetch_and_mixed_stage_probe_uses_same_stage(client, monkeypatch):
+    """审计回归：ID 查询遵守 --workers 1 串行；混合阶段查询探测 key 过滤时须使用相同 stage 范围，避免退化放大请求。"""
+    import threading
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def slow_get(sid: int):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            time.sleep(0.02)
+            return StringItem(id=sid, key=f"k{sid}", original=f"S{sid}", translation="译", stage=1, fileId=1)
+        finally:
+            with lock:
+                in_flight -= 1
+
+    monkeypatch.setattr(client, "get_string", slow_get)
+    id_res = lookup_strings_batch(client, [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}], workers=1)
+    assert id_res["matched"] == 4 and max_in_flight == 1
+
+    # 混合 stage 查询（stage=1 与 stage=3），服务端只按 stage 缩页（10 页）而忽略 key 参数：
+    # 探针必须用同一 scope_stage=None 与 20 页比较，识别出 key 过滤无效后退回单次 20 页全扫（共 21 次请求而非 62 次）。
+    calls = 0
+
+    def stage_only_server(page: int = 1, page_size: int = 500, stage: int | None = None, **kwargs):
+        nonlocal calls
+        calls += 1
+        if stage in (1, 3):
+            base = 0 if stage == 1 else 10
+            sid = base + page
+            return [StringItem(id=sid, key=f"k_{sid}", original="S", translation="译", stage=stage, fileId=1)], {
+                "page": page, "pageCount": 10, "rowCount": 10,
+            }
+        st = 1 if page <= 10 else 3
+        return [StringItem(id=page, key=f"k_{page}", original="S", translation="译", stage=st, fileId=1)], {
+            "page": page, "pageCount": 20, "rowCount": 20,
+        }
+
+    monkeypatch.setattr(client, "_strings_page", stage_only_server)
+    mixed = lookup_strings_batch(
+        client,
+        [{"key": "k_1", "stage": 1}, {"key": "k_15", "stage": 3}],
+        workers=4,
+        scan_mode="auto",
+    )
+    assert mixed["strategy"] == "concurrent_pages"
+    assert mixed["matched"] == 2
+    assert calls == 21
 

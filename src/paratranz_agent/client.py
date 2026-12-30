@@ -766,6 +766,8 @@ class ParaTranzClient:
         task: int | None = None,
         stage: Stage | int | None = None,
         detailed: bool = False,
+        key: str | None = None,
+        original: str | None = None,
     ) -> tuple[list[StringItem], dict[str, Any]]:
         """一页词条 + 平台给的分页元信息（`pageCount` 用来判断到底）。"""
         params: list[tuple[str, Any]] = [("page", page), ("pageSize", page_size)]
@@ -777,6 +779,10 @@ class ParaTranzClient:
             params.append(("stage", int(stage)))
         if detailed:
             params.append(("detailed", 1))
+        if key is not None:
+            params.append(("key", key))
+        if original is not None:
+            params.append(("original", original))
         data = self.request("GET", "/projects/{projectId}/strings", params=params)
         rows, meta = unwrap_page_meta(data, path="/projects/*/strings")
         return [StringItem.model_validate(x) for x in rows], meta
@@ -790,6 +796,8 @@ class ParaTranzClient:
         task: int | None = None,
         stage: Stage | int | None = None,
         detailed: bool = False,
+        key: str | None = None,
+        original: str | None = None,
     ) -> tuple[list[StringItem], dict[str, Any]]:
         """一页词条 + 分页元信息。
 
@@ -797,8 +805,19 @@ class ParaTranzClient:
         所以把带元信息的那一层公开出来；`list_strings` 只是它的薄封装，
         分页解包仍然只有 `unwrap_page_meta` 一处实现。
         """
+        extra: dict[str, Any] = {}
+        if key is not None:
+            extra["key"] = key
+        if original is not None:
+            extra["original"] = original
         return self._strings_page(
-            page=page, page_size=page_size, file=file, task=task, stage=stage, detailed=detailed
+            page=page,
+            page_size=page_size,
+            file=file,
+            task=task,
+            stage=stage,
+            detailed=detailed,
+            **extra,
         )
 
     def list_strings(
@@ -864,6 +883,7 @@ class ParaTranzClient:
             page = 1
             chunk_start = yielded
             expected_total: int | None = None
+            expected_pages: int | None = None
             while pages_used < hard_cap:
                 try:
                     batch, meta = self._strings_page(
@@ -878,11 +898,18 @@ class ParaTranzClient:
                     raise
                 pages_used += 1
                 if strict:
+                    if "pageCount" in meta:
+                        pc = meta["pageCount"]
+                        if expected_pages is not None and pc != expected_pages:
+                            raise ValueError("平台分页总页数前后不一致，结果不完整")
+                        expected_pages = pc
                     _check_query_page(batch, meta, page, seen)
                     expected_total = _merge_query_total(expected_total, meta)
                 if not batch:
                     if strict:
                         _check_query_total(meta, yielded - chunk_start, expected_total)
+                        if expected_pages is not None and expected_pages > 1 and page <= expected_pages:
+                            raise ValueError("平台分页提前结束，结果不完整")
                     break
                 fresh = [s for s in batch if s.id not in seen]
                 if not fresh:
@@ -894,7 +921,7 @@ class ParaTranzClient:
                     yielded += 1
                     if max_items and yielded >= max_items:
                         return
-                page_count = meta.get("pageCount")
+                page_count = expected_pages if (strict and expected_pages is not None) else meta.get("pageCount")
                 if (page >= page_count if page_count is not None else len(batch) < page_size):
                     if strict:
                         _check_query_total(meta, yielded - chunk_start, expected_total)
@@ -1078,14 +1105,22 @@ class ParaTranzClient:
         page = 1
         seen: set[int] = set()
         expected_total: int | None = None
+        expected_pages: int | None = None
         while page <= max_pages:
             batch, meta = self._terms_page(page=page, page_size=page_size)
             if strict:
+                if "pageCount" in meta:
+                    pc = meta["pageCount"]
+                    if expected_pages is not None and pc != expected_pages:
+                        raise ValueError("平台分页总页数前后不一致，结果不完整")
+                    expected_pages = pc
                 _check_query_page(batch, meta, page, seen)
                 expected_total = _merge_query_total(expected_total, meta)
             if not batch:
                 if strict:
                     _check_query_total(meta, len(seen), expected_total)
+                    if expected_pages is not None and expected_pages > 1 and page <= expected_pages:
+                        raise ValueError("平台分页提前结束，结果不完整")
                 return
             fresh = [t for t in batch if t.id not in seen]
             if not fresh:
@@ -1094,7 +1129,7 @@ class ParaTranzClient:
             for t in fresh:
                 seen.add(t.id)
             yield from fresh
-            page_count = meta.get("pageCount")
+            page_count = expected_pages if (strict and expected_pages is not None) else meta.get("pageCount")
             if (page >= page_count if page_count is not None else len(batch) < page_size):
                 if strict:
                     _check_query_total(meta, len(seen), expected_total)
