@@ -143,6 +143,7 @@ class BlockedReviewStats:
     dry_run: bool = False
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    conflicts: list[dict] = field(default_factory=list)
     samples: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -161,6 +162,7 @@ class BlockedReviewStats:
             "dry_run": self.dry_run,
             "errors": self.errors,
             "warnings": self.warnings,
+            "conflicts": self.conflicts,
             "samples": self.samples[:20],
         }
 
@@ -180,6 +182,7 @@ class BlockedReviewPipeline:
         cancel_check: Callable[[], bool] | None = None,
         budget_check: Callable[[], None] | None = None,
         write_lock: Any = None,
+        strict_commit: bool = False,
     ):
         self.client = client
         self.cfg = cfg
@@ -190,6 +193,7 @@ class BlockedReviewPipeline:
         self.cancel_check = cancel_check
         self.budget_check = budget_check
         self.write_lock = write_lock
+        self.strict_commit = bool(strict_commit)
 
     def _build_messages(
         self, batch: Sequence[dict], *, terms: dict[str, dict] | None = None
@@ -427,85 +431,219 @@ class BlockedReviewPipeline:
     ) -> None:
         if not pending_writes:
             return
+        import sqlite3
+
+        from .blocked_ops import _get, _identity, _set_if_pending, _snapshot_matches
+
+        project = self.client.project_id
+
+        def _record_conflict(row: dict, sid: int, reason: str, warning: str) -> None:
+            stats.failed += 1
+            stats.conflicts.append({"id": int(row["id"]), "string_id": sid, "reason": reason})
+            stats.warnings.append(warning)
+
+        def _precheck(w: dict) -> tuple[Any | None, str]:
+            row = w["row"]
+            sid = int(w["id"])
+            if self.strict_commit and int(row.get("project") or 0) != project:
+                return None, "missing"
+            item = _get(self.client, sid)
+            if item is None:
+                return None, "string_missing"
+            if self.strict_commit:
+                reason = _identity(row, item, project)
+                if reason:
+                    return None, reason
+            else:
+                if item.original != row["original"]:
+                    return None, "source_changed"
+                if row.get("file_id") and item.file_id and item.file_id != row["file_id"]:
+                    return None, "file_changed"
+                key = str(row.get("key_name") or "")
+                if key and item.key != key and not (
+                    len(key) == 200 and len(item.key) > 200 and item.key.startswith(key)
+                ):
+                    return None, "key_changed"
+            if item.stage != Stage.UNTRANSLATED or item.translation:
+                return None, "translation_or_stage_changed"
+            return item, ""
+
         if dry_run:
-            stats.would_write += len(pending_writes)
+            checked_dry: list[dict] = []
+            for w in pending_writes:
+                row = w["row"]
+                sid = int(w["id"])
+                try:
+                    _before, reason = _precheck(w)
+                except Exception as exc:  # noqa: BLE001
+                    _record_conflict(row, sid, "preread_failed", f"词条 {sid} 写前复核失败（{type(exc).__name__}: {exc}）")
+                    continue
+                if reason:
+                    _record_conflict(row, sid, reason, f"词条 {sid} 未通过写前校验（{reason}），跳过写入")
+                else:
+                    checked_dry.append(w)
+            if checked_dry:
+                latest_dry = {
+                    r["id"]: r
+                    for r in self.store.blocked_get_by_ids(
+                        [int(w["row"]["id"]) for w in checked_dry], project=project
+                    )
+                }
+                for w in checked_dry:
+                    row = w["row"]
+                    sid = int(w["id"])
+                    if not _snapshot_matches(row, latest_dry.get(int(row["id"]))):
+                        _record_conflict(
+                            row, sid, "queue_changed", f"词条 {sid} 本地待复核记录已变更（queue_changed），跳过写入"
+                        )
+                    else:
+                        stats.would_write += 1
             return
+
         for start in range(0, len(pending_writes), WRITE_CHUNK):
             part = pending_writes[start : start + WRITE_CHUNK]
-            payload = [
-                {"id": int(w["id"]), "translation": w["translation"], "stage": int(w["stage"])}
-                for w in part
-            ]
-            try:
-                lock_ctx = self.write_lock if self.write_lock is not None else contextlib.nullcontext()
-                with lock_ctx:
-                    done = self.client.batch_edit_strings(payload, chunk=WRITE_CHUNK)
-            except Exception as exc:  # noqa: BLE001 - 单块写入失败保留队列状态
-                stats.failed += len(part)
-                stats.warnings.append(
-                    f"复核写回平台失败（{type(exc).__name__}: {exc}），{len(part)} 条仍保留在待复核队列"
-                )
-                break
-            confirmed = set(int(x) for x in done) if done else set()
-            if not confirmed and done.reported >= len(part):
-                confirmed = {int(w["id"]) for w in part}
-            if not confirmed:
-                stats.failed += len(part)
-                stats.warnings.append(
-                    f"平台未确认复核写入（报告更新 {done.reported} 条），{len(part)} 条仍保留在待复核队列"
-                )
-                continue
-            unconfirmed_n = len(part) - len(confirmed)
-            if unconfirmed_n > 0:
-                stats.failed += unconfirmed_n
-                stats.warnings.append(
-                    f"复核写回不完整：提交 {len(part)} 条，平台确认 {len(confirmed)} 条，其余保留在待复核队列"
-                )
-            tm_rows: list[tuple[str, str]] = []
-            written_events: list[dict] = []
-            for w in part:
-                sid = int(w["id"])
-                if sid not in confirmed:
+            lock_ctx = self.write_lock if self.write_lock is not None else contextlib.nullcontext()
+            with lock_ctx:
+                checked: list[tuple[dict, Any]] = []
+                row_ids = [int(w["row"]["id"]) for w in part]
+                latest_pre = {r["id"]: r for r in self.store.blocked_get_by_ids(row_ids, project=project)}
+                for w in part:
+                    row = w["row"]
+                    sid = int(w["id"])
+                    if not _snapshot_matches(row, latest_pre.get(int(row["id"]))):
+                        _record_conflict(
+                            row, sid, "queue_changed", f"词条 {sid} 本地待复核记录已变更（queue_changed），跳过写入"
+                        )
+                        continue
+                    try:
+                        before, reason = _precheck(w)
+                    except Exception as exc:  # noqa: BLE001
+                        _record_conflict(row, sid, "preread_failed", f"词条 {sid} 写前复核失败（{type(exc).__name__}: {exc}）")
+                        continue
+                    if reason:
+                        _record_conflict(row, sid, reason, f"词条 {sid} 未通过写前校验（{reason}），跳过写入")
+                        continue
+                    checked.append((w, before))
+
+                if not checked:
                     continue
-                row = w["row"]
-                is_fix = w["decision"] == "fix"
-                self.store.blocked_set_review(
-                    int(row["id"]),
-                    decision=w["decision"],
-                    note=w["note"],
-                    translation=w["translation"] if is_fix else None,
-                    status="approved",
-                    project=self.client.project_id,
-                )
-                if (w["original"] or "").strip() and (w["translation"] or "").strip():
-                    tm_rows.append((w["original"], w["translation"]))
-                fid = int(row.get("file_id") or 0)
-                if fid > 0 and touched_files is not None:
-                    touched_files.add(fid)
-                self.store.ledger_mark(
-                    self.name,
-                    str(sid),
-                    "write",
-                    f"blocked_review_{w['decision']}",
-                    replace=True,
-                    project=self.client.project_id,
-                    file_id=fid,
-                )
-                written_events.append(
-                    {
-                        "id": sid,
-                        "translation": w["translation"],
-                        "status": "written",
-                        "stage": int(w["stage"]),
-                    }
-                )
-            if tm_rows:
-                self.store.tm_add_many(tm_rows, project=self.client.project_id, origin="blocked_review")
-            self.store.ledger_commit()
-            stats.written += len(written_events)
-            if on_items is not None and written_events:
-                for i in range(0, len(written_events), ITEM_EVENT_CHUNK):
-                    on_items(written_events[i : i + ITEM_EVENT_CHUNK])
+
+                # 平台预读期间独立进程可能已编辑或丢弃该记录；发出写入前再次核对完整队列快照
+                latest_now = {
+                    r["id"]: r
+                    for r in self.store.blocked_get_by_ids(
+                        [int(w["row"]["id"]) for w, _ in checked], project=project
+                    )
+                }
+                ready: list[tuple[dict, Any]] = []
+                for w, before in checked:
+                    row = w["row"]
+                    sid = int(w["id"])
+                    if not _snapshot_matches(row, latest_now.get(int(row["id"]))):
+                        _record_conflict(
+                            row, sid, "queue_changed", f"词条 {sid} 写前本地待复核记录已变更（queue_changed），跳过写入"
+                        )
+                        continue
+                    ready.append((w, before))
+
+                if not ready:
+                    continue
+
+                payload = [
+                    {"id": int(w["id"]), "translation": w["translation"], "stage": int(w["stage"])}
+                    for w, _ in ready
+                ]
+                try:
+                    self.client.batch_edit_strings(payload, chunk=WRITE_CHUNK, idempotent=False)
+                except Exception as exc:  # noqa: BLE001 - 响应可能丢失，仍逐条回读确认实际落地状态
+                    stats.warnings.append(
+                        f"复核写回平台异常（{type(exc).__name__}: {exc}），将逐条回读核对结果"
+                    )
+
+                tm_rows: list[tuple[str, str]] = []
+                written_events: list[dict] = []
+                unconfirmed_n = 0
+                for w, before in ready:
+                    sid = int(w["id"])
+                    row = w["row"]
+                    try:
+                        saved = _get(self.client, sid)
+                        matched = (
+                            saved is not None
+                            and saved.original == row["original"]
+                            and saved.translation == w["translation"]
+                            and int(saved.stage) == int(w["stage"])
+                            and (
+                                not self.strict_commit
+                                or (not _identity(row, saved, project) and saved.key == before.key)
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        stats.warnings.append(f"词条 {sid} 写后回读失败（{type(exc).__name__}: {exc}）")
+                        matched = False
+                    if not matched:
+                        unconfirmed_n += 1
+                        continue
+                    # 平台写入已回读确认：先记录不可撤销的平台侧账本/TM/进度，再以条件快照更新本地队列
+                    if (w["original"] or "").strip() and (w["translation"] or "").strip():
+                        tm_rows.append((w["original"], w["translation"]))
+                    fid = int(row.get("file_id") or getattr(before, "file_id", 0) or 0)
+                    if fid > 0 and touched_files is not None:
+                        touched_files.add(fid)
+                    self.store.ledger_mark(
+                        self.name,
+                        str(sid),
+                        "write",
+                        f"blocked_review_{w['decision']}",
+                        replace=True,
+                        project=project,
+                        file_id=fid,
+                    )
+                    written_events.append(
+                        {
+                            "id": sid,
+                            "translation": w["translation"],
+                            "status": "written",
+                            "stage": int(w["stage"]),
+                        }
+                    )
+                    is_fix = w["decision"] == "fix"
+                    try:
+                        updated = _set_if_pending(
+                            self.store,
+                            row,
+                            status="approved",
+                            translation=w["translation"] if is_fix else None,
+                            review_decision=w["decision"],
+                            review_note=w["note"],
+                        )
+                    except sqlite3.Error as exc:
+                        _record_conflict(
+                            row,
+                            sid,
+                            "queue_update_failed",
+                            f"词条 {sid} 已写入平台，但本地待复核队列更新失败：{exc}",
+                        )
+                        continue
+                    if updated is None:
+                        _record_conflict(
+                            row,
+                            sid,
+                            "queue_changed_after_write",
+                            f"词条 {sid} 已写入平台，但期间本地待复核记录已被其他进程修改（queue_changed_after_write），已保留本地变更",
+                        )
+                if unconfirmed_n > 0:
+                    stats.failed += unconfirmed_n
+                    stats.warnings.append(
+                        f"复核写回未全部确认：提交 {len(ready)} 条，回读确认 {len(written_events)} 条，其余保留在待复核队列"
+                    )
+                if tm_rows:
+                    self.store.tm_add_many(tm_rows, project=project, origin="blocked_review")
+                self.store.ledger_commit()
+                stats.written += len(written_events)
+                if on_items is not None and written_events:
+                    for i in range(0, len(written_events), ITEM_EVENT_CHUNK):
+                        on_items(written_events[i : i + ITEM_EVENT_CHUNK])
 
     def run(
         self,
@@ -661,12 +799,34 @@ class BlockedReviewPipeline:
                         stats.manual += 1
                         row = m["row"]
                         if not dry_run:
-                            self.store.blocked_set_review(
-                                int(row["id"]),
-                                decision="manual",
-                                note=m["note"],
-                                project=proj,
-                            )
+                            import sqlite3
+
+                            from .blocked_ops import _set_if_pending
+
+                            sid = int(row["string_id"])
+                            try:
+                                updated = _set_if_pending(
+                                    self.store,
+                                    row,
+                                    status="pending",
+                                    review_decision="manual",
+                                    review_note=m["note"],
+                                )
+                            except sqlite3.Error as exc:
+                                stats.failed += 1
+                                stats.conflicts.append(
+                                    {"id": int(row["id"]), "string_id": sid, "reason": "queue_update_failed"}
+                                )
+                                stats.warnings.append(f"词条 {sid} 标记人工复核失败（{exc}）")
+                            else:
+                                if updated is None:
+                                    stats.failed += 1
+                                    stats.conflicts.append(
+                                        {"id": int(row["id"]), "string_id": sid, "reason": "queue_changed"}
+                                    )
+                                    stats.warnings.append(
+                                        f"词条 {sid} 判为人工复核时本地记录已被其他进程修改（queue_changed），已保留本地变更"
+                                    )
                         if len(stats.samples) < 20:
                             stats.samples.append(
                                 {

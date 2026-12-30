@@ -153,6 +153,8 @@ ptz history --pipeline translate --mock --json
 ptz files -q Map --mock --json
 ptz strings --file-id 101 --stage 1 -q coins --mock --json
 ptz strings --key m2 --original 'You got \V[2] coins.' --mock --json
+ptz strings --local-only --local-hours 24 --mock --json
+ptz lookup-strings --key m1 --key m2 --mock --json
 ptz string 1001 --mock --json
 ptz terms -q farm --mock --json
 ptz tm lookup "Open" --mock --json
@@ -163,9 +165,39 @@ ptz usage --days 7 --mock --json
 ```
 
 - 列表用 `--limit`、`--offset` 分页。若 `truncated=true`，还有匹配项。查询失败、未查完或匹配多条时，先通过文件 ID、原 key 与原文核对身份。单条详情分别返回平台 `history` 和本机 `local_history`，平台历史可能缺少批量写入。
-- `strings` 和 `terms` 会校验已读页的页码和重复 ID。读到末页时，若平台给出总数，也会核对已读取的条数。预览通过仅表示写入前检查通过。平台明确以 HTTP 401 或 403 拒绝批次写入时，`apply-batch` 返回 `http_status`，请检查账号权限与项目的 API 写入设置。
+- `strings --local-only` 按本机账本筛出本机上传过的词条，可配合 `--local-hours`（1–8760）限定最近时间窗，无数据库时不初始化空库。需要一次性核对多条已知键或词条 ID 时，用 `ptz lookup-strings`（支持 `--input <queries.json>` 及重复 `--id`/`--key`/`--original`），通过单次严格分页扫描返回每条查询的 `matched`、`ambiguous` 或 `not_found`；在数万至数十万词条的大型项目中，建议尽量在查询里附带 `file_id` 或精确 `id`，避免全项目逐页扫描耗时过长。
+- `strings`、`lookup-strings` 和 `terms` 会校验已读页的页码、重复 ID 与跨页声明总数。预览通过仅表示写入前检查通过。平台明确以 HTTP 401 或 403 拒绝批次写入时，`apply-batch` 返回 `http_status`，请检查账号权限与项目的 API 写入设置。
 - `qa` 不传候选译文时检查当前译文。`ok` 表示查询是否完成，`passed` 才是检查结论。术语来自当前项目本机缓存，可检查 `cached_terms`。查询 `terms` 不写缓存，需要刷新时使用下节的 `sync-terms`。
 - 缺少数据库时返回 `database_exists=false`，不初始化数据库。`usage` 汇总当前状态目录中已记录的调用，跨项目统计，`days` 控制每日序列，`total` 为累计值。历史共享记录的项目编号可能是 0。模拟平台项目编号为 6896，请隔离模拟和真实状态。
+
+## 处理待复核队列
+
+```powershell
+ptz blocked list --status pending --mock --json
+ptz blocked edit 1 --translation "早上好，农夫。" --mock --yes --json
+ptz blocked approve 1 --mock --dry-run --json
+ptz blocked approve 1 --mock --yes --json
+ptz blocked discard 2 --mock --yes --json
+ptz blocked review --mock --dry-run --json
+```
+
+- `edit`、`approve`、`discard` 与 `review` 均默认预览，显式加 `--yes` 才执行。`review` 会调用已配置的模型（预览也可能产生模型费用）。
+- `approve` 与 `review --yes` 在写入平台前均会逐条回读核对项目编号、文件归属、原键、原文与平台仍为空白未译状态（`stage=0` 且译文为空），并在发出写入前二次核对本地待复核快照；写后逐条回读确认并以条件快照原子更新本地队列、TM 与账本（并发修改/丢弃时保留本地变更并报告冲突，不以批量写接口计数推定成功）。`--force` 仅跳过 QA，不跳过身份、原文与冲突校验。平台未提供原子条件更新，写前回读与写入之间仍存在并发修改窗口。
+
+## 本地运维与无头设置
+
+```powershell
+ptz settings init --project-id 6896 --json
+ptz settings show --config ./.ptz-state/settings.json --json
+ptz settings validate --config ./.ptz-state/settings.json --json
+ptz doctor --config ./.ptz-state/settings.json --mock --json
+ptz extraction-show <提取记录ID> --json
+ptz extractions-clean --failed-only --dry-run --json
+ptz writeback-clean --orphans --scope all --dry-run --json
+```
+
+- `settings init` 生成不含明文凭据的共享 `settings.json`（已有文件需 `--force` 才替换并备份）；`settings show` 全字段脱敏输出；`settings validate` 严格校验未知键、字段类型、HTTP(S) `base_url` 与运行配置转换，并列出五个核心槽位的路由状态。
+- `extractions-clean` 与 `writeback-clean` 默认只预览待删列表与预计释放字节数，加 `--yes` 才删除磁盘记录；两条命令均按实际目录名核对记录并拒绝跟随符号链接或 Windows 目录联接。
 
 ## 刷新本地术语缓存
 
@@ -183,7 +215,7 @@ ptz sync-terms --config $configPath --json
 
 ```powershell
 python -c "import importlib.util as u; assert not any(u.find_spec(k) for k in ('fastapi', 'starlette', 'uvicorn'))"
-python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py
+python -m pytest tests/test_headless_cli.py tests/test_harness.py tests/test_provider_cli.py tests/test_term_sync.py tests/test_cli_json_contract.py tests/test_string_query.py tests/test_blocked_ops.py tests/test_cli_ops.py tests/test_cli_settings.py
 ```
 
 测试在临时目录中运行内置提取器，使用模拟平台准备疑问与已检查译文，再回写到独立副本。商源测试模拟 HTTP 响应和用量，不请求真实模型。完整开发测试使用 `.[dev]`。

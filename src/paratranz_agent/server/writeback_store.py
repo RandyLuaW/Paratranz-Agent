@@ -10,11 +10,15 @@ WebUI 里「最近一次回写结果」要能在刷新页面后还看得到，�
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
 from pathlib import Path
 from typing import Any
+
+from .extraction.errors import ExtractionError
+from .extraction.paths import assert_no_reparse_inside, is_reparse_or_link, resolve_state_child
 
 # 纯点号是**目录穿越**的标准写法：`_safe("..")` 如果原样返回，`... / ".." / "last.json"`
 # 就落到了 state 根目录。写侧目前进不来（`run_writeback` 会先过 `check_id`），
@@ -134,19 +138,24 @@ def load_analysis(state_dir: Path, extraction_id: str) -> dict[str, Any] | None:
 
 
 def _dir_size_and_files(path: Path) -> tuple[int, int]:
+    """统计目录总字节与文件数（不跟随符号链接与 Windows 目录联接）。"""
     total = 0
     files = 0
     try:
-        if not path.exists() or path.is_symlink():
+        if not path.exists() or is_reparse_or_link(path) or not path.is_dir():
             return 0, 0
-        for item in path.rglob("*"):
-            try:
-                if item.is_symlink() or not item.is_file():
+        for cur_dir, dirs, filenames in os.walk(path, followlinks=False):
+            cur_path = Path(cur_dir)
+            dirs[:] = [d for d in dirs if not is_reparse_or_link(cur_path / d)]
+            for fname in filenames:
+                fp = cur_path / fname
+                try:
+                    if is_reparse_or_link(fp) or not fp.is_file():
+                        continue
+                    total += int(fp.stat().st_size)
+                    files += 1
+                except OSError:
                     continue
-                total += int(item.stat().st_size)
-                files += 1
-            except OSError:
-                continue
     except OSError:
         return total, files
     return total, files
@@ -165,18 +174,15 @@ def _wb_root_dir(state_dir: Path) -> Path:
 
 def _resolve_wb_entry_dir(state_dir: Path, extraction_id: str) -> Path:
     _check_id(extraction_id)
-    wb_root = _wb_root_dir(state_dir).resolve()
-    target = wb_root / _safe(extraction_id)
-    if target.is_symlink():
-        raise ValueError(f"拒绝访问符号链接回写目录：{extraction_id}")
-    if target.resolve().parent != wb_root:
-        raise ValueError(f"非法的回写目录路径：{extraction_id}")
-    return target
+    try:
+        return resolve_state_child(state_dir, "writeback", _safe(extraction_id), what="回写目录")
+    except ExtractionError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _cleanup_empty_dir(path: Path) -> None:
     try:
-        if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+        if path.is_dir() and not is_reparse_or_link(path) and not any(path.iterdir()):
             path.rmdir()
     except OSError:
         pass
@@ -193,12 +199,16 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
     total_backups = 0
     orphan_count = 0
 
-    if wb_root.is_dir():
+    if wb_root.is_dir() and not is_reparse_or_link(wb_root):
         for entry in sorted(wb_root.iterdir(), key=lambda p: p.name, reverse=True):
-            if not entry.is_dir() or entry.is_symlink():
+            if not entry.is_dir() or is_reparse_or_link(entry):
                 continue
             eid = entry.name
-            ext_exists = (ext_root / eid / "meta.json").is_file()
+            ext_exists = (
+                not is_reparse_or_link(ext_root)
+                and not is_reparse_or_link(ext_root / eid)
+                and (ext_root / eid / "meta.json").is_file()
+            )
             report_bytes = 0
             has_report = False
             has_issues = False
@@ -207,7 +217,7 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
 
             for fname in _REPORT_FILES:
                 fp = entry / fname
-                if fp.is_file() and not fp.is_symlink():
+                if fp.is_file() and not is_reparse_or_link(fp):
                     try:
                         report_bytes += int(fp.stat().st_size)
                     except OSError:
@@ -228,7 +238,7 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
             backups: list[dict[str, Any]] = []
             backup_bytes = 0
             for sub in sorted(entry.iterdir(), key=lambda p: p.name, reverse=True):
-                if not sub.is_dir() or sub.is_symlink() or not sub.name.startswith("backup-"):
+                if not sub.is_dir() or is_reparse_or_link(sub) or not sub.name.startswith("backup-"):
                     continue
                 sz, fcnt = _dir_size_and_files(sub)
                 try:
@@ -279,6 +289,38 @@ def list_writeback_storage(state_dir: Path) -> dict[str, Any]:
     }
 
 
+def assert_writeback_entry_safe(target: Path, scope: str) -> None:
+    """在预览与清理前检查回写目录及其目标子项不含符号链接或 Windows 目录联接。"""
+    sc = (scope or "all").strip().lower()
+    if sc not in VALID_WB_CLEAN_SCOPES:
+        raise ValueError(f"非法的清理范围：{scope!r}（可选 all / reports / backups）")
+    if is_reparse_or_link(target):
+        raise ValueError(f"拒绝清理符号链接或目录联接回写目录：{target.name}")
+    if not target.exists() or not target.is_dir():
+        return
+    if sc == "all":
+        try:
+            assert_no_reparse_inside(target, what="回写目录")
+        except ExtractionError as exc:
+            raise ValueError(str(exc)) from exc
+    elif sc == "reports":
+        for fname in _REPORT_FILES:
+            fp = target / fname
+            if is_reparse_or_link(fp):
+                raise ValueError(f"拒绝删除符号链接报告文件：{fname}")
+    elif sc == "backups":
+        for sub in target.iterdir():
+            if not sub.name.startswith("backup-"):
+                continue
+            if is_reparse_or_link(sub):
+                raise ValueError(f"拒绝删除符号链接或目录联接备份：{sub.name}")
+            if sub.is_dir():
+                try:
+                    assert_no_reparse_inside(sub, what="备份目录")
+                except ExtractionError as exc:
+                    raise ValueError(str(exc)) from exc
+
+
 def delete_writeback_storage(
     state_dir: Path,
     extraction_id: str,
@@ -307,6 +349,8 @@ def delete_writeback_storage(
             "removed_backups": 0,
         }
 
+    assert_writeback_entry_safe(target, sc)
+
     freed = 0
     removed_reports = 0
     removed_backups = 0
@@ -323,7 +367,7 @@ def delete_writeback_storage(
     elif sc == "reports":
         for fname in _REPORT_FILES:
             fp = target / fname
-            if fp.is_file() and not fp.is_symlink():
+            if fp.is_file():
                 try:
                     freed += int(fp.stat().st_size)
                 except OSError:
@@ -333,7 +377,9 @@ def delete_writeback_storage(
         _cleanup_empty_dir(target)
     elif sc == "backups":
         for sub in list(target.iterdir()):
-            if sub.is_dir() and not sub.is_symlink() and sub.name.startswith("backup-"):
+            if not sub.name.startswith("backup-"):
+                continue
+            if sub.is_dir():
                 sz, _ = _dir_size_and_files(sub)
                 shutil.rmtree(sub)
                 freed += sz
@@ -358,13 +404,16 @@ def delete_writeback_backup(
     """精准删除某条提取记录下的单份原地备份目录 `backup-...`。"""
     bname = _check_backup_name(backup_name)
     entry_dir = _resolve_wb_entry_dir(state_dir, extraction_id)
-    target = entry_dir / bname
-    if target.is_symlink():
-        raise ValueError(f"拒绝删除符号链接备份：{bname}")
-    if target.resolve().parent != entry_dir.resolve():
-        raise ValueError(f"非法的备份目录路径：{bname}")
+    try:
+        target = resolve_state_child(state_dir, "writeback", _safe(extraction_id), bname, what="备份目录")
+    except ExtractionError as exc:
+        raise ValueError(str(exc)) from exc
     if not target.exists() or not target.is_dir():
         raise FileNotFoundError(f"备份目录不存在：{bname}")
+    try:
+        assert_no_reparse_inside(target, what="备份目录")
+    except ExtractionError as exc:
+        raise ValueError(str(exc)) from exc
 
     freed, files = _dir_size_and_files(target)
     shutil.rmtree(target)
@@ -389,6 +438,17 @@ def cleanup_writeback_storage(
     sc = (scope or "all").strip().lower()
     if sc not in VALID_WB_CLEAN_SCOPES:
         raise ValueError(f"非法的清理范围：{scope!r}（可选 all / reports / backups）")
+    try:
+        wb_root = resolve_state_child(state_dir, "writeback", what="回写根目录")
+        ext_root = resolve_state_child(state_dir, "extractions", what="提取记录根目录") if orphans_only else None
+    except ExtractionError as exc:
+        raise ValueError(str(exc)) from exc
+    if orphans_only and wb_root.is_dir():
+        for entry in wb_root.iterdir():
+            if is_reparse_or_link(entry):
+                raise ValueError(f"拒绝清理含符号链接或目录联接的回写目录：{entry.name}")
+            if ext_root is not None and is_reparse_or_link(ext_root / entry.name):
+                raise ValueError(f"拒绝在提取目录为符号链接或目录联接时按孤儿清理回写目录：{entry.name}")
 
     busy = {str(x) for x in (skip_ids or set()) if x}
     targets: list[str] = []

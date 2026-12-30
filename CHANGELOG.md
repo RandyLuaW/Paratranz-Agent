@@ -2,6 +2,16 @@
 
 本文件记录各版本的对外改动。完整发布说明见 [Releases](https://github.com/RandyLuaW/Paratranz-Agent/releases)。
 
+## v0.6.1
+
+> 2026-12-30。补齐无头 CLI 的只读批量查证、待复核安全闭环、本地提取/回写运维与共享设置管理，并加固跨进程并发与路径安全守卫。
+
+- **只读批量查证与本机上传筛选**：新增无 Web 依赖的共享查证服务 `string_query.py`，CLI 新增 `ptz lookup-strings`（支持 `--input` 查询文件与多条 `--id`/`--key`/`--original`，区分 `matched`/`ambiguous`/`not_found`）及 `ptz strings --local-only/--local-hours`（大账本扫描强制严格分页），WebUI 路由复用同一实现。
+- **待复核队列无头闭环与并发护栏**：将待复核核心逻辑抽离至无 Web 依赖的 `pipelines/blocked_ops.py`，CLI 新增 `ptz blocked list/edit/approve/discard/review`（写操作默认 `--dry-run`，需 `--yes` 执行）。`approve` 与 `review --yes` 均执行写前回读（核对项目、文件、原键、原文与空白未译态）、写前二次本地快照校验、写后逐条回读确认与原子 CAS 队列更新，并发编辑或丢弃时保留本地变更并报告冲突（`queue_changed` / `queue_changed_after_write`）；`--force` 仅跳过 QA。
+- **提取/回写本地运维与目录联接防线**：新增 `ptz extraction-show`、`ptz extractions-clean` 与 `ptz writeback-clean`（默认预览待删项与释放字节，`--yes` 执行）。清理链路按实际目录名核验 `meta.json["job_id"]`，并在全清理范围统一拦截符号链接与 Windows 目录联接（`FILE_ATTRIBUTE_REPARSE_POINT`），防止越出状态目录删除外部文件。
+- **无头共享设置管理与全槽位体检**：新增 `ptz settings init/show/validate`（生成无凭据模板、全字段深度脱敏展示、严格校验未知键/字段类型/HTTP(S) `base_url` 与运行配置转换）；`ptz doctor` 使用共享 `settings.json` 时补齐五个核心槽位路由体检。
+- **CI 与文档同步**：将 4 组新增无头测试纳入 GitHub Actions Linux / Windows × Python 3.11 / 3.13 无 Web 回归矩阵，同步更新 `docs/headless.md`。
+
 ## v0.6.0
 
 > 2026-12-30。无头 CLI 成为主入口；基础源码安装不依赖 Web 组件，Windows 免安装包同时附带 `ptz.bat` 与 `web.bat`。

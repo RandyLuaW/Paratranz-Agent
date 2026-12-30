@@ -30,100 +30,10 @@ def _rows_for_ids(
     workers: int = 8,
     strict: bool = False,
 ) -> list[dict]:
-    """把这批 id 拉成词条行：优先按涉及文件整文件批量拉取，零散遗漏才回退逐条 GET。
+    """委托给无 Web 依赖的 `string_query.fetch_rows_for_ids`，保持路由层向后兼容。"""
+    from ...string_query import fetch_rows_for_ids
 
-    原实现无论多少条都逐条 `GET /strings/{id}`：192 条实测 25.7 秒（受 420 次/分限速）。
-    平台有整文件不分页接口 `GET /files/{fid}/translation`：若 200 条分布在 3 个文件里，
-    只需 3 次请求（<1 秒）就能全部取回，大幅规避限速瓶颈。
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from ...client import ParaTranzError
-    from .strings import _case
-
-    client = ctx.client
-    want = set(ids)
-    found: dict[int, dict] = {}
-
-    # 1) 账本带了 file_id 时，先按涉及的去重文件集合整文件拉取（每次请求换回整个文件的词条）
-    hint_fids: list[int] = []
-    if file_ids:
-        seen_f: set[int] = set()
-        for sid in ids:
-            fid = int(file_ids.get(sid) or 0)
-            if fid > 0 and fid not in seen_f:
-                seen_f.add(fid)
-                hint_fids.append(fid)
-
-    # 只有涉及文件数少于目标条数时才走整文件批量，否则直接逐条更省请求数
-    if hint_fids and len(hint_fids) < len(ids):
-        file_names: dict[int, str] = {}
-        try:
-            file_names = {f.id: f.name for f in client.list_files()}
-        except Exception:  # noqa: BLE001 - 文件名补全失败不影响整文件拉取
-            pass
-
-        def _fetch_file(fid: int) -> None:
-            try:
-                rows = client.get_file_strings(fid)
-            except Exception:  # noqa: BLE001 - 单文件拉取失败时交给后续逐条兜底
-                return
-            fname = file_names.get(fid, "")
-            for s in rows:
-                if s.id in want:
-                    row = _case(s)
-                    if fname and (not row["file_name"] or row["file_name"].startswith("#")):
-                        row["file_name"] = fname
-                    found[s.id] = row
-
-        with ThreadPoolExecutor(max_workers=min(workers, max(1, len(hint_fids)))) as pool:
-            list(pool.map(_fetch_file, hint_fids))
-
-    # 2) 老账本没有 file_id 但目标条数较多时：若项目总文件数明显少于剩余条数，扫文件更省额度
-    missing = [sid for sid in ids if sid not in found]
-    if len(missing) >= 12 and not hint_fids:
-        try:
-            all_files = client.list_files()
-        except Exception:  # noqa: BLE001
-            all_files = []
-        if all_files and len(all_files) <= max(12, len(missing) // 3):
-            rem = set(missing)
-            for f in all_files:
-                if not rem:
-                    break
-                try:
-                    rows = client.get_file_strings(f.id)
-                except Exception:  # noqa: BLE001
-                    continue
-                for s in rows:
-                    if s.id in rem:
-                        row = _case(s)
-                        if f.name and (not row["file_name"] or row["file_name"].startswith("#")):
-                            row["file_name"] = f.name
-                        found[s.id] = row
-                        rem.discard(s.id)
-
-    # 3) 逐条 GET 是最后一次取数。历史下钻允许部分结果，精确筛选只允许跳过 404。
-    still_missing = [sid for sid in ids if sid not in found]
-    if still_missing:
-        def fetch(sid: int):
-            try:
-                return sid, _case(client.get_string(sid))
-            except ParaTranzError as exc:
-                if strict and exc.status != 404:
-                    raise
-                return sid, None
-            except Exception:  # noqa: BLE001 - 单条失败不该拖垮整个下钻
-                if strict:
-                    raise
-                return sid, None
-
-        with ThreadPoolExecutor(max_workers=min(workers, len(still_missing))) as pool:
-            for sid, row in pool.map(fetch, still_missing):
-                if row is not None:
-                    found[sid] = row
-
-    return [found[sid] for sid in ids if sid in found]
+    return fetch_rows_for_ids(ctx.client, ids, file_ids=file_ids, workers=workers, strict=strict)
 
 
 def register(app: FastAPI, d: Deps) -> None:

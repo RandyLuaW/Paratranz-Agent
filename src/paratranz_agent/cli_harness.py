@@ -12,6 +12,7 @@ from typing import Annotated
 import httpx
 import typer
 
+from .cli_blocked import blocked_app
 from .cli_context import CLI_EXIT_EXCEPTIONS, Ctx, _ctx, _emit, console
 from .mirror import LocalMirror, checked_path, export_local
 from .models import STAGE_ZH, FileItem, Term, history_rows, string_view
@@ -20,14 +21,14 @@ from .pipelines.translation_batch import apply_batch, export_batch, read_batch, 
 from .qa import candidate_qa, name_terms
 from .server.redact import redact_diagnostic
 from .server.usage import UsageStore
-from .store import BLOCKED_KINDS, Store
+from .store import Store
+from .string_query import MAX_LOCAL_HOURS, lookup_strings_batch, query_local_uploaded
 
 harness = typer.Typer()
 translation = typer.Typer()
 tm = typer.Typer()
-blocked = typer.Typer()
 harness.add_typer(tm, name="tm", help="只读翻译记忆")
-harness.add_typer(blocked, name="blocked", help="只读复核队列")
+harness.add_typer(blocked_app, name="blocked", help="查询和处理待复核队列")
 
 Config = Annotated[str | None, typer.Option("--config", help="共享 settings.json 或旧版 YAML")]
 Mock = Annotated[bool, typer.Option("--mock")]
@@ -126,12 +127,25 @@ def files(query: Query = "", limit: Limit = 100, offset: Offset = 0,
 @harness.command()
 def strings(file_id: FileID = None, query: Query = "", stage: int | None = None,
             key: str | None = None, original: str | None = None,
+            local_only: Annotated[bool, typer.Option("--local-only", help="仅查本机账本记录上传过的词条")] = False,
+            local_hours: Annotated[int | None, typer.Option("--local-hours", min=1, max=MAX_LOCAL_HOURS, help="配合 --local-only，仅查最近 N 小时内的本机上传")] = None,
             limit: Limit = 100, offset: Offset = 0, config: Config = None,
             mock: Mock = False, as_json: Json = False):
-    """查词条。--key 和 --original 精确匹配，-q 搜索键、原译文和上下文。"""
+    """查词条。--key 和 --original 精确匹配，-q 搜索键、原译文和上下文，--local-only 按本机上传账本筛选。"""
     with _command(config, mock, as_json) as (ctx, result):
         if stage is not None and stage not in STAGE_ZH:
             raise ValueError("未知的词条阶段")
+        if local_hours is not None and not local_only:
+            raise ValueError("--local-hours 需要与 --local-only 配合使用")
+        if local_only:
+            with _local(ctx, result) as store:
+                result.update(query_local_uploaded(
+                    ctx.client, store, project=result["project_id"],
+                    file_id=file_id, stage=stage, query=query, key=key, original=original,
+                    hours=local_hours, limit=limit, offset=offset,
+                ))
+            return
+
         def matches():
             for row in ctx.client.iter_strings(file=[file_id] if file_id else None,
                                                stage=stage, strict=True):
@@ -147,6 +161,44 @@ def strings(file_id: FileID = None, query: Query = "", stage: int | None = None,
                                     (row.key, row.original, row.translation, row.context or "")):
                     yield string_view(row)
         result.update(_page(matches(), limit, offset))
+
+
+@harness.command("lookup-strings")
+def lookup_strings_cmd(
+    batch_file: Annotated[Path | None, typer.Option("--input", "--file-in", help="查询清单 JSON 文件（数组或 {\"queries\": [...]}）")] = None,
+    ids: Annotated[list[int] | None, typer.Option("--id", help="按词条 ID 精确查证，可重复")] = None,
+    keys: Annotated[list[str] | None, typer.Option("--key", help="按原 key 精确查证，可重复")] = None,
+    originals: Annotated[list[str] | None, typer.Option("--original", help="按原文精确查证，可重复")] = None,
+    file_id: FileID = None,
+    stage: int | None = None,
+    config: Config = None,
+    mock: Mock = False,
+    as_json: Json = False,
+):
+    """批量只读精确查证词条，区分唯一命中、多条歧义与未命中，不修改平台数据。"""
+    with _command(config, mock, as_json) as (ctx, result):
+        queries: list[dict] = []
+        if batch_file is not None:
+            try:
+                raw = json.loads(batch_file.read_text("utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"无法读取查询清单：{exc}") from exc
+            if isinstance(raw, dict) and isinstance(raw.get("queries"), list):
+                items = raw["queries"]
+            elif isinstance(raw, list):
+                items = raw
+            else:
+                raise ValueError("查询清单必须是 JSON 数组或包含 queries 数组的对象")
+            queries.extend(items)
+        for sid in ids or []:
+            queries.append({"id": sid})
+        for k in keys or []:
+            queries.append({"key": k})
+        for orig in originals or []:
+            queries.append({"original": orig})
+        result.update(lookup_strings_batch(
+            ctx.client, queries, default_file_id=file_id, default_stage=stage,
+        ))
 
 
 @contextmanager
@@ -212,22 +264,6 @@ def lookup(source: str, limit: Limit = 5, min_score: Annotated[float, typer.Opti
         hits = store.tm_search(source, project=result["project_id"], top_k=limit,
                                min_score=min_score) if store else []
         result["items"] = [asdict(h) for h in hits]
-
-
-@blocked.command("list")
-def blocked_list(query: Query = "", status: str = "pending", kind: str = "all",
-                 limit: Limit = 100, offset: Offset = 0, config: Config = None,
-                 mock: Mock = False, as_json: Json = False):
-    """查询本机待复核队列。"""
-    with _command(config, mock, as_json, platform=False) as (ctx, result), _local(ctx, result) as store:
-        if status not in ("pending", "approved", "discarded", "all"):
-            raise ValueError("status 可选 pending、approved、discarded、all")
-        if kind not in BLOCKED_KINDS:
-            raise ValueError(f"未知分类，可选 {BLOCKED_KINDS}")
-        result.update(store.blocked_list(project=result["project_id"], q=query, status=status,
-                                         kind=kind, limit=limit, offset=offset)
-                      if store else dict(items=[], total=0, pending_count=0))
-        result.update(offset=offset, limit=limit, truncated=offset + limit < result["total"])
 
 
 @harness.command()

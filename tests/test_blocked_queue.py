@@ -168,28 +168,38 @@ def test_blocked_api_edit_verify_approve_force_and_discard(tmp_path: Path) -> No
         # 非法值返回 422
         assert c.put("/api/settings", json={"blocked_mode": "invalid"}).status_code == 422
 
-        # 造 3 条待复核记录指向假平台已有词条 1000 / 1001 / 1002
+        # 在假平台新建 3 条空白未译词条并造对应待复核记录，确保身份与平台一致
         pid = ctx.client.project_id
+        created = ctx.client.create_strings(
+            [
+                {"key": "k_blk_1", "original": "Hello {{girl.pronouns.Subject}}!"},
+                {"key": "k_blk_2", "original": "Take {{item.name}}."},
+                {"key": "k_blk_3", "original": "Drop {{item.name}}."},
+            ],
+            file_id=101,
+            concurrency=1,
+        )["created"]
+        sid1, sid2, sid3 = created
         ctx.store.blocked_upsert(
-            project=pid, string_id=1000,
+            project=pid, string_id=sid1, file_id=101,
             original="Hello {{girl.pronouns.Subject}}!",
             translation="你好 {{girl.pronouns.subject}}！",
             reason="译文丢失占位符/控制符: {{girl.pronouns.Subject}}",
-            key_name="k1000",
+            key_name="k_blk_1",
         )
         ctx.store.blocked_upsert(
-            project=pid, string_id=1001,
+            project=pid, string_id=sid2, file_id=101,
             original="Take {{item.name}}.",
             translation="拿走物品。",
             reason="译文丢失占位符/控制符: {{item.name}}",
-            key_name="k1001",
+            key_name="k_blk_2",
         )
         ctx.store.blocked_upsert(
-            project=pid, string_id=1002,
+            project=pid, string_id=sid3, file_id=101,
             original="Drop {{item.name}}.",
             translation="丢弃物品。",
             reason="译文丢失占位符/控制符: {{item.name}}",
-            key_name="k1002",
+            key_name="k_blk_3",
         )
 
         # 列表接口带 qa_ok / pending_count
@@ -198,17 +208,17 @@ def test_blocked_api_edit_verify_approve_force_and_discard(tmp_path: Path) -> No
         body = r_list.json()
         assert body["pending_count"] == 3
         by_sid = {it["string_id"]: it for it in body["items"]}
-        assert by_sid[1000]["qa_ok"] is False
+        assert by_sid[sid1]["qa_ok"] is False
 
-        row1000 = by_sid[1000]["id"]
-        row1001 = by_sid[1001]["id"]
-        row1002 = by_sid[1002]["id"]
+        row1000 = by_sid[sid1]["id"]
+        row1001 = by_sid[sid2]["id"]
+        row1002 = by_sid[sid3]["id"]
 
         # 未修正前直接普通放行被拒（400）
         r_fail = c.post("/api/blocked/approve", json={"ids": [row1000], "force": False})
         assert r_fail.status_code == 400
 
-        # 修正 1000 的大小写 → qa_ok 变为 True → 普通放行写回平台 stage=1 并回填 TM
+        # 修正 sid1 的大小写 → qa_ok 变为 True → 普通放行写回平台 stage=1 并回填 TM
         r_patch = c.patch(f"/api/blocked/{row1000}", json={"translation": "你好 {{girl.pronouns.Subject}}！"})
         assert r_patch.status_code == 200
         assert r_patch.json()["item"]["qa_ok"] is True
@@ -216,26 +226,39 @@ def test_blocked_api_edit_verify_approve_force_and_discard(tmp_path: Path) -> No
         r_ok = c.post("/api/blocked/approve", json={"ids": [row1000], "force": False})
         assert r_ok.status_code == 200
         assert r_ok.json()["approved"] == 1
-        s1000 = ctx.client.get_string(1000)
+        s1000 = ctx.client.get_string(sid1)
         assert s1000.stage == Stage.TRANSLATED
         assert s1000.translation == "你好 {{girl.pronouns.Subject}}！"
         assert ctx.store.tm_exact("Hello {{girl.pronouns.Subject}}!", project=pid) == "你好 {{girl.pronouns.Subject}}！"
 
-        # 1001 未过 QA，但强制放行 force=True 可写回平台
+        # sid2 未过 QA，但强制放行 force=True 可写回平台
         r_force = c.post("/api/blocked/approve", json={"ids": [row1001], "force": True})
         assert r_force.status_code == 200
         assert r_force.json()["approved"] == 1
-        assert ctx.client.get_string(1001).stage == Stage.TRANSLATED
+        assert ctx.client.get_string(sid2).stage == Stage.TRANSLATED
 
-        # 1002 丢弃 → 状态变为 discarded，平台不变
+        # sid3 丢弃 → 状态变为 discarded，平台不变
         r_disc = c.post("/api/blocked/discard", json={"ids": [row1002]})
         assert r_disc.status_code == 200
         assert r_disc.json()["discarded"] == 1
 
+        # 平台已有译文/非空白词条（如 #1000）即使身份一致也必须被写前回读拦截返回 409
+        existing = ctx.client.get_string(1000)
+        ctx.store.blocked_upsert(
+            project=pid, string_id=existing.id, file_id=existing.file_id,
+            key_name=existing.key, original=existing.original,
+            translation="覆盖旧译", reason="test",
+        )
+        conflict_rid = c.get("/api/blocked?status=pending").json()["items"][0]["id"]
+        r_conflict = c.post("/api/blocked/approve", json={"ids": [conflict_rid], "force": True})
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["conflicts"][0]["reason"] == "translation_or_stage_changed"
+        assert c.post("/api/blocked/discard", json={"ids": [conflict_rid]}).status_code == 200
+
         # 待复核计数归零
         assert c.get("/api/blocked?status=pending").json()["pending_count"] == 0
         assert c.get("/api/blocked?status=approved").json()["total"] == 2
-        assert c.get("/api/blocked?status=discarded").json()["total"] == 1
+        assert c.get("/api/blocked?status=discarded").json()["total"] == 2
 
 
 # --------------------------------------------------------------- 5. Agent 拦截复核安全护栏
@@ -587,36 +610,45 @@ def test_blocked_api_kind_filter_and_review_note_search(tmp_path: Path) -> None:
     with TestClient(app, base_url="http://127.0.0.1") as c:
         ctx = app.state.ctx
         pid = ctx.client.project_id
+        s1, s2, s3 = ctx.client.create_strings(
+            [
+                {"key": "k_link_1", "original": "<<link [[Ignore|$passage]]>><</link>>"},
+                {"key": "k_link_2", "original": "<<link [[Next|Beach]]>><</link>>"},
+                {"key": "k_omit_3", "original": "<<He>> shakes <<his>> head."},
+            ],
+            file_id=101,
+            concurrency=1,
+        )["created"]
         # 1) 护栏拦截 + link 本地化误拦
         ctx.store.blocked_upsert(
-            project=pid, string_id=1000,
+            project=pid, string_id=s1, file_id=101, key_name="k_link_1",
             original="<<link [[Ignore|$passage]]>><</link>>",
             translation="<<link [[无视|$passage]]>><</link>>",
             reason="译文丢失占位符/控制符: [[…|$passage]]; 译文多出原文没有的占位符/控制符: <link [[无视|$passage]]>",
         )
         # 2) 未复核 + link 本地化误拦
         ctx.store.blocked_upsert(
-            project=pid, string_id=1001,
+            project=pid, string_id=s2, file_id=101, key_name="k_link_2",
             original="<<link [[Next|Beach]]>><</link>>",
             translation="<<link [[继续|Beach]]>><</link>>",
             reason="译文丢失占位符/控制符: <link [[Next|Beach]]>; 译文多出原文没有的占位符/控制符: <link [[继续|Beach]]>",
         )
         # 3) 护栏拦截 + 非 link（省略 <his>）
         ctx.store.blocked_upsert(
-            project=pid, string_id=1002,
+            project=pid, string_id=s3, file_id=101, key_name="k_omit_3",
             original="<<He>> shakes <<his>> head.",
             translation="<<He>>摇了摇头。",
             reason="译文丢失占位符/控制符: <his>",
         )
         by_sid = {r["string_id"]: r["id"] for r in ctx.store.blocked_list(project=pid)["items"]}
         ctx.store.blocked_set_review(
-            by_sid[1000],
+            by_sid[s1],
             decision="manual",
             note="安全护栏拦截放行：存在多出/大小写不匹配的占位符(generic): <link [[无视|$passage]]>；丢失不可省略的控制/格式标签: [[…|$passage]]（模型意见：链接文本本地化，变量完整无误）",
             project=pid,
         )
         ctx.store.blocked_set_review(
-            by_sid[1002],
+            by_sid[s3],
             decision="manual",
             note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：物主代词自然省略）",
             project=pid,
@@ -634,28 +666,28 @@ def test_blocked_api_kind_filter_and_review_note_search(tmp_path: Path) -> None:
 
         # 精确筛选 guard_link_localized（新规则下历史记录 qa_ok 已为 True，可校验直接放行）
         r_gl = c.get("/api/blocked?status=pending&kind=guard_link_localized").json()
-        assert [it["string_id"] for it in r_gl["items"]] == [1000]
+        assert [it["string_id"] for it in r_gl["items"]] == [s1]
         assert r_gl["items"][0]["is_link_false_positive"] is True
         assert r_gl["items"][0]["qa_ok"] is True
 
         # 精确筛选 link_localized（含未复核）
         r_la = c.get("/api/blocked?status=pending&kind=link_localized").json()
-        assert {it["string_id"] for it in r_la["items"]} == {1000, 1001}
+        assert {it["string_id"] for it in r_la["items"]} == {s1, s2}
 
         # 精确筛选 guard_blocked（全部护栏拦截）
         r_gb = c.get("/api/blocked?status=pending&kind=guard_blocked").json()
-        assert {it["string_id"] for it in r_gb["items"]} == {1000, 1002}
+        assert {it["string_id"] for it in r_gb["items"]} == {s1, s3}
 
         # 搜索关键词 q 可命中 review_note
         r_q = c.get("/api/blocked?status=pending&q=链接文本本地化").json()
-        assert [it["string_id"] for it in r_q["items"]] == [1000]
+        assert [it["string_id"] for it in r_q["items"]] == [s1]
 
         # 非法 kind 返回 400
         assert c.get("/api/blocked?kind=nope").status_code == 400
 
-        # 校验放行（force=False）筛选出的 1000（dry_run=False）
+        # 校验放行（force=False）筛选出的 s1（dry_run=False）
         assert c.put("/api/settings", json={"dry_run": False}).status_code == 200
-        r_app = c.post("/api/blocked/approve", json={"ids": [by_sid[1000]], "force": False}).json()
+        r_app = c.post("/api/blocked/approve", json={"ids": [by_sid[s1]], "force": False}).json()
         assert r_app["ok"] is True
         assert r_app["approved"] == 1
         r_after = c.get("/api/blocked?status=pending").json()
@@ -863,44 +895,53 @@ def test_blocked_guard_natural_omission_filter_and_batch_force(tmp_path: Path) -
     with TestClient(app, base_url="http://127.0.0.1") as c:
         ctx = app.state.ctx
         pid = ctx.client.project_id
+        s1, s2, s3 = ctx.client.create_strings(
+            [
+                {"key": "k_nat_1", "original": "<<He>> shakes <<his>> head."},
+                {"key": "k_nat_2", "original": "<<bHe>> nods <<bhis>> head."},
+                {"key": "k_nat_3", "original": "<<He>> has <<pShes>>."},
+            ],
+            file_id=101,
+            concurrency=1,
+        )["created"]
         ctx.store.blocked_upsert(
-            project=pid, string_id=1000,
+            project=pid, string_id=s1, file_id=101, key_name="k_nat_1",
             original="<<He>> shakes <<his>> head.",
             translation="<<He>>摇了摇头。",
             reason="译文丢失占位符/控制符: <his>",
         )
         ctx.store.blocked_upsert(
-            project=pid, string_id=1001,
+            project=pid, string_id=s2, file_id=101, key_name="k_nat_2",
             original="<<bHe>> nods <<bhis>> head.",
             translation="<<bHe>>点点头。",
             reason="译文丢失占位符/控制符: <bhis>",
         )
         ctx.store.blocked_upsert(
-            project=pid, string_id=1002,
+            project=pid, string_id=s3, file_id=101, key_name="k_nat_3",
             original="<<He>> has <<pShes>>.",
             translation="<<He>>有<<pShes>><<extra>>。",
             reason="译文多出占位符/控制符: <extra>",
         )
         by_sid = {r["string_id"]: r["id"] for r in ctx.store.blocked_list(project=pid)["items"]}
         ctx.store.blocked_set_review(
-            by_sid[1000], decision="manual",
+            by_sid[s1], decision="manual",
             note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <his>（模型意见：自然省略物主代词）",
             project=pid,
         )
         ctx.store.blocked_set_review(
-            by_sid[1001], decision="manual",
+            by_sid[s2], decision="manual",
             note="安全护栏拦截放行：丢失不可省略的控制/格式标签: <bhis>（模型意见：重复主语用“自己”替代）",
             project=pid,
         )
         ctx.store.blocked_set_review(
-            by_sid[1002], decision="manual",
+            by_sid[s3], decision="manual",
             note="安全护栏拦截修正稿：丢失不可省略的控制/格式标签: <his>（模型意见：删去多余标签）",
             project=pid,
         )
 
         res = c.get("/api/blocked?status=pending&kind=guard_natural_omission").json()
         assert res["total"] == 2
-        assert {it["string_id"] for it in res["items"]} == {1000, 1001}
+        assert {it["string_id"] for it in res["items"]} == {s1, s2}
         assert all(it["is_guard_natural_omission"] is True for it in res["items"])
         assert res["kind_counts"]["guard_natural_omission"] == 2
         assert res["kind_counts"]["guard_blocked"] == 3

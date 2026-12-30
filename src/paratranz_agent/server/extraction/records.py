@@ -5,28 +5,40 @@
 """
 import heapq
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
 
 from .errors import ExtractionError
 from .jsonl import read_jsonl
-from .paths import _job_root, check_id
+from .paths import (
+    JOB_DIR,
+    _job_root,
+    assert_no_reparse_inside,
+    check_id,
+    is_reparse_or_link,
+    resolve_state_child,
+)
 
 
 def _dir_size_bytes(path: Path) -> int:
-    """统计目录总字节数（不跟随符号链接，单个文件 stat 失败跳过）。"""
+    """统计目录总字节数（不跟随符号链接与 Windows 目录联接，单个文件 stat 失败跳过）。"""
     total = 0
     try:
-        if not path.exists() or path.is_symlink():
+        if not path.exists() or is_reparse_or_link(path) or not path.is_dir():
             return 0
-        for item in path.rglob("*"):
-            try:
-                if item.is_symlink() or not item.is_file():
+        for cur_dir, dirs, files in os.walk(path, followlinks=False):
+            cur_path = Path(cur_dir)
+            dirs[:] = [d for d in dirs if not is_reparse_or_link(cur_path / d)]
+            for fname in files:
+                fp = cur_path / fname
+                try:
+                    if is_reparse_or_link(fp) or not fp.is_file():
+                        continue
+                    total += int(fp.stat().st_size)
+                except OSError:
                     continue
-                total += int(item.stat().st_size)
-            except OSError:
-                continue
     except OSError:
         return total
     return total
@@ -34,14 +46,7 @@ def _dir_size_bytes(path: Path) -> int:
 
 def _resolve_job_dir(state_dir: Path, job_id: str) -> Path:
     jid = check_id(job_id, "提取记录 id")
-    root = _job_root(state_dir).resolve()
-    target = root / jid
-    if target.is_symlink():
-        raise ExtractionError(f"拒绝访问符号链接目录：{job_id}")
-    resolved = target.resolve()
-    if resolved.parent != root:
-        raise ExtractionError(f"非法的提取记录路径：{job_id}")
-    return target
+    return resolve_state_child(state_dir, JOB_DIR, jid, what="提取记录目录")
 
 
 def list_jobs(state_dir: Path, limit: int = 50) -> list[dict]:
@@ -53,11 +58,14 @@ def list_jobs(state_dir: Path, limit: int = 50) -> list[dict]:
     root = _job_root(state_dir)
     if not root.exists():
         return []
-    candidates = heapq.nlargest(max(limit * 2, limit), (d for d in root.iterdir() if d.is_dir()))
+    candidates = heapq.nlargest(
+        max(limit * 2, limit),
+        (d for d in root.iterdir() if d.is_dir() and not is_reparse_or_link(d)),
+    )
     rows: list[dict] = []
     for d in candidates:
         mf = d / "meta.json"
-        if not mf.exists():
+        if not mf.exists() or is_reparse_or_link(mf):
             continue
         try:
             meta = json.loads(mf.read_text(encoding="utf-8"))
@@ -82,6 +90,15 @@ def delete_job(
     target = _resolve_job_dir(state_dir, jid)
     if not target.exists() or not target.is_dir():
         raise ExtractionError(f"提取记录不存在：{jid}")
+    assert_no_reparse_inside(target, what="提取记录目录")
+    if with_writeback:
+        from ..writeback_store import _safe, assert_writeback_entry_safe
+
+        wb_target = resolve_state_child(state_dir, "writeback", _safe(jid), what="回写目录")
+        try:
+            assert_writeback_entry_safe(wb_target, "all")
+        except ValueError as exc:
+            raise ExtractionError(str(exc)) from exc
 
     ext_bytes = _dir_size_bytes(target)
     try:
@@ -108,6 +125,47 @@ def delete_job(
     }
 
 
+def scan_failed_job_dirs(state_dir: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """以实际目录名扫描失败提取记录，拒绝目录联接与元数据 job_id 不一致的目录。"""
+    root = resolve_state_child(state_dir, JOB_DIR, what="提取记录根目录")
+    if not root.exists():
+        return [], []
+    if not root.is_dir():
+        raise ExtractionError("提取记录根目录不是有效目录")
+    targets: list[str] = []
+    errors: list[dict[str, str]] = []
+    for d in sorted(root.iterdir(), reverse=True):
+        if is_reparse_or_link(d):
+            errors.append({"job_id": d.name, "error": f"拒绝清理符号链接或目录联接：{d.name}"})
+            continue
+        if not d.is_dir():
+            continue
+        mf = d / "meta.json"
+        if not mf.is_file() or is_reparse_or_link(mf):
+            continue
+        try:
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(meta, dict) or meta.get("status") == "done":
+            continue
+        try:
+            jid = check_id(d.name, "提取记录 id")
+        except ExtractionError as exc:
+            errors.append({"job_id": d.name, "error": str(exc)})
+            continue
+        meta_jid = meta.get("job_id")
+        if meta_jid is not None and str(meta_jid) != jid:
+            errors.append({
+                "job_id": jid,
+                "error": f"元数据 job_id（{meta_jid}）与目录名不一致，拒绝删除",
+            })
+            continue
+        if jid not in targets:
+            targets.append(jid)
+    return targets, errors
+
+
 def delete_jobs(
     state_dir: Path,
     job_ids: list[str] | None = None,
@@ -119,23 +177,10 @@ def delete_jobs(
     """批量删除提取记录（支持按 IDs 或一键清理全部失败记录，跳过运行中占用记录）。"""
     busy = {str(x) for x in (skip_ids or set()) if x}
     targets: list[str] = []
+    errors: list[dict[str, str]] = []
     if failed_only:
-        root = _job_root(state_dir)
-        if root.exists():
-            for d in sorted(root.iterdir(), reverse=True):
-                if not d.is_dir() or d.is_symlink():
-                    continue
-                mf = d / "meta.json"
-                if not mf.is_file():
-                    continue
-                try:
-                    meta = json.loads(mf.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError):
-                    continue
-                if isinstance(meta, dict) and meta.get("status") != "done":
-                    jid = str(meta.get("job_id") or d.name)
-                    if jid not in targets:
-                        targets.append(jid)
+        targets, scan_errors = scan_failed_job_dirs(state_dir)
+        errors.extend(scan_errors)
     else:
         for raw in job_ids or []:
             jid = check_id(str(raw), "提取记录 id")
@@ -145,7 +190,6 @@ def delete_jobs(
     deleted: list[str] = []
     skipped_busy: list[str] = []
     not_found: list[str] = []
-    errors: list[dict[str, str]] = []
     freed_bytes = 0
     wb_freed_bytes = 0
 
@@ -158,7 +202,7 @@ def delete_jobs(
             deleted.append(jid)
             freed_bytes += int(res["freed_bytes"])
             wb_freed_bytes += int(res["writeback_bytes"])
-        except ExtractionError as exc:
+        except (ExtractionError, ValueError) as exc:
             if "不存在" in str(exc):
                 not_found.append(jid)
             else:

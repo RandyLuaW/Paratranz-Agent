@@ -21,8 +21,17 @@ from rich.table import Table
 
 from . import __version__
 from .cli_context import CLI_EXIT_EXCEPTIONS, _ctx, _emit, console
-from .cli_extract import extract, extractions, extractors, validate_extraction
+from .cli_extract import (
+    extract,
+    extraction_show,
+    extractions,
+    extractions_clean,
+    extractors,
+    validate_extraction,
+    writeback_clean,
+)
 from .cli_harness import harness, translation
+from .cli_settings import settings_app
 from .cli_translate import translate_with_provider
 from .client import ParaTranzError
 from .config import DEFAULT_CONFIG, default_state_dir
@@ -49,6 +58,7 @@ app = typer.Typer(
     help="ParaTranz 汉化执行工具：提取 / 校验 / 同步 / 翻译 / 校对 / 回写",
 )
 app.add_typer(harness)
+app.add_typer(settings_app, name="settings")
 # 进度/诊断走 stderr：`--json` 的 stdout 必须保持是纯 JSON，方便上层编排解析
 err_console = Console(stderr=True)
 
@@ -73,6 +83,9 @@ def _guard(ctx, as_json: bool):
 
 app.command("extractors")(extractors)
 app.command("extractions")(extractions)
+app.command("extraction-show")(extraction_show)
+app.command("extractions-clean")(extractions_clean)
+app.command("writeback-clean")(writeback_clean)
 app.command("extract")(extract)
 app.command("validate-extraction")(validate_extraction)
 
@@ -219,6 +232,26 @@ def doctor(
             llm = ctx.llm_for("translate")
             check("llm", llm.available(), ctx.redact(llm.message if isinstance(llm, UnavailableLLM) else llm.name))
             report["config_path"] = str(ctx.source)
+            if ctx.settings is not None:
+                from .server.settings import join_ref
+
+                routes = []
+                for slot in ("translate", "review", "blocked_review", "glossary", "styleguide"):
+                    got, reason = ctx.settings.resolve_reason(slot)
+                    chain = ctx.settings.chain_for(slot)
+                    configured = ctx.settings.routing.by_tool.get(slot) or ctx.settings.routing.default
+                    routes.append({
+                        "slot": slot,
+                        "ok": got is not None,
+                        "reason": reason,
+                        "configured": ctx.redact(configured),
+                        "resolved": ctx.redact(join_ref(got[0].id, got[1].id)) if got else None,
+                        "chain": [ctx.redact(join_ref(p.id, m.id)) for p, m in chain],
+                        "problem": "" if got else ctx.redact(ctx.settings.routing_problem(slot)),
+                    })
+                report["routes"] = routes
+                if any(not route["ok"] for route in routes):
+                    report["ok"] = False
 
             if not mock and ctx.cfg.api.token and ctx.cfg.project.id:
                 try:
@@ -255,6 +288,16 @@ def doctor(
                 for c in report["checks"]:
                     t.add_row(c["name"], "[green]OK[/green]" if c["ok"] else "[red]FAIL[/red]", c["detail"])
                 console.print(t)
+                if report.get("routes"):
+                    rt = Table(title="模型路由")
+                    rt.add_column("槽位")
+                    rt.add_column("结果")
+                    rt.add_column("原因")
+                    rt.add_column("路由链")
+                    for item in report["routes"]:
+                        status = "[green]OK[/green]" if item["ok"] else "[red]FAIL[/red]"
+                        rt.add_row(item["slot"], status, item["reason"], " → ".join(item["chain"]) or "—")
+                    console.print(rt)
             if not report["ok"]:
                 raise typer.Exit(1)
     finally:

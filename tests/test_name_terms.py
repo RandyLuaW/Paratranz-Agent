@@ -108,7 +108,13 @@ def test_manual_approval_and_natural_omission_filter(tmp_path):
     with TestClient(app, base_url="http://127.0.0.1") as c:
         ctx = app.state.ctx
         ctx.store.term_upsert("Niki", "尼奇", note="人名")
-        ctx.store.blocked_upsert(project=ctx.client.project_id, string_id=1000,
+        sid = ctx.client.create_strings(
+            [{"key": "k_niki", "original": "Niki sees <<his>> car."}],
+            file_id=101,
+            concurrency=1,
+        )["created"][0]
+        ctx.store.blocked_upsert(project=ctx.client.project_id, string_id=sid, file_id=101,
+                                 key_name="k_niki",
                                  original="Niki sees <<his>> car.", translation="尼基看见车。",
                                  reason="缺失代词")
         row = c.get("/api/blocked").json()["items"][0]
