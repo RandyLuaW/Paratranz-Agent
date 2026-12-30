@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import partial
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from paratranz_agent.store import Store
 
 PROJECT = 6896  # Built-in mock fixture
 SECRET = "fixture-credential-do-not-echo"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 @pytest.fixture
@@ -79,7 +81,9 @@ def test_typer_rejects_local_hours_outside_range(workspace, hours):
     config, state = workspace
     result = _run("strings", "--local-only", "--local-hours", hours, "--mock", config=config)
     assert result.exit_code == 2
-    assert "--local-hours" in result.stderr
+    plain_stderr = _ANSI_RE.sub("", result.stderr)
+    assert "--local-hours" in plain_stderr
+    assert SECRET not in plain_stderr
     assert not result.stdout
     assert not state.exists()
 
